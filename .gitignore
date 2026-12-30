@@ -1,0 +1,9 @@
+# Windows image files (never commit)
+*.iso
+*.wim
+*.esd
+*.swm
+
+# Local caches and QA output
+iso-cache/
+qa-runs/
