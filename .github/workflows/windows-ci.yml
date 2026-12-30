@@ -28,10 +28,10 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Python
-        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
@@ -42,6 +42,7 @@ jobs:
           python -m pip install pytest
 
       - name: Guard against tracked or staged Windows image files
+        id: guard
         shell: powershell
         run: |
           $rdir = Join-Path $env:RUNNER_TEMP 'qa-report-windows'
@@ -51,6 +52,7 @@ jobs:
           python tests/ci/check-no-windows-images.py --json-out "$env:REPORT_DIR\guard.json"
 
       - name: Windows PowerShell 5.1 AST parse and PSScriptAnalyzer gate
+        id: ps_lint
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
@@ -67,14 +69,15 @@ jobs:
             }
           }
           Write-Output "PS 5.1 AST parse OK ($($files.Count) files)"
-          $findings = @(Invoke-ScriptAnalyzer -Path scripts, iso-overlay, tests/ci -Recurse -Severity Error)
+          $findings = @(foreach ($p in 'scripts', 'iso-overlay', 'tests/ci') { Invoke-ScriptAnalyzer -Path $p -Recurse -Severity Error })
           if ($findings.Count -gt 0) {
-            $findings | Format-Table ScriptName, Line, RuleName, Message -AutoSize
+            $findings | Format-Table ScriptPath, Line, RuleName, Message -AutoSize
             throw "PSScriptAnalyzer found $($findings.Count) Error(s)"
           }
           Write-Output "PSScriptAnalyzer Error gate: PASS (0 errors)"
 
       - name: Install Windows ADK Deployment Tools (oscdimg.exe)
+        id: adk
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
@@ -93,6 +96,7 @@ jobs:
           Write-Output "Found oscdimg.exe: $cand"
 
       - name: Optionally download and verify Win11 Enterprise Eval ISO
+        id: eval_iso
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.download_eval_iso }}
         shell: powershell
         run: |
@@ -112,6 +116,7 @@ jobs:
           "EDITION_ARG=Windows 11 Enterprise Evaluation" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Build with oscdimg (standard, -Edition, -TrimEditions, -DriversPath)
+        id: oscdimg_build
         shell: powershell
         run: |
           $ed = if ($env:EDITION_ARG) { $env:EDITION_ARG } else { 'Windows 11 Pro' }
@@ -123,6 +128,7 @@ jobs:
             -JsonOut "$env:REPORT_DIR\oscdimg.json"
 
       - name: Real install and uninstall round-trip (Windows PowerShell 5.1)
+        id: roundtrip
         shell: powershell
         run: |
           & .\tests\ci\Test-WindowsInstallUninstallRoundtrip.ps1 `
@@ -130,11 +136,13 @@ jobs:
             -JsonOut "$env:REPORT_DIR\roundtrip.json"
 
       - name: Run tests/windows_vm elevated (Admin / High integrity)
+        id: pytest_elevated
         shell: powershell
         run: |
           python -m pytest -q -rs tests/windows_vm
 
       - name: Run tests/windows_vm unelevated (Standard user / Medium integrity)
+        id: pytest_unelevated
         shell: powershell
         run: |
           $py = (Get-Command python).Source
@@ -144,23 +152,75 @@ jobs:
             -TestPath 'tests/windows_vm'
 
       - name: Run third-party license inventory check
+        id: license_check
         if: always()
         shell: powershell
         run: |
           python tests/ci/check-license-inventory.py --json-out "$env:REPORT_DIR\license.json"
 
       - name: Generate per-build report and enforce no-image guard
+        id: windows-ci-report
         if: always()
         shell: powershell
+        env:
+          OUTCOME_GUARD: ${{ steps.guard.outcome }}
+          OUTCOME_PS_LINT: ${{ steps.ps_lint.outcome }}
+          OUTCOME_ADK: ${{ steps.adk.outcome }}
+          OUTCOME_EVAL_ISO: ${{ steps.eval_iso.outcome }}
+          OUTCOME_OSCDIMG_BUILD: ${{ steps.oscdimg_build.outcome }}
+          OUTCOME_ROUNDTRIP: ${{ steps.roundtrip.outcome }}
+          OUTCOME_PYTEST_ELEVATED: ${{ steps.pytest_elevated.outcome }}
+          OUTCOME_PYTEST_UNELEVATED: ${{ steps.pytest_unelevated.outcome }}
+          OUTCOME_LICENSE: ${{ steps.license_check.outcome }}
         run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not $env:REPORT_DIR) {
+            $env:REPORT_DIR = Join-Path $env:RUNNER_TEMP 'qa-report-windows'
+          }
+          New-Item -ItemType Directory -Force -Path "$env:REPORT_DIR" | Out-Null
+          $requiredSteps = [ordered]@{
+            'guard'             = $env:OUTCOME_GUARD
+            'ps_lint'           = $env:OUTCOME_PS_LINT
+            'adk'               = $env:OUTCOME_ADK
+            'oscdimg_build'     = $env:OUTCOME_OSCDIMG_BUILD
+            'roundtrip'         = $env:OUTCOME_ROUNDTRIP
+            'pytest_elevated'   = $env:OUTCOME_PYTEST_ELEVATED
+            'pytest_unelevated' = $env:OUTCOME_PYTEST_UNELEVATED
+            'license_check'     = $env:OUTCOME_LICENSE
+          }
+          $failedSteps = @()
+          foreach ($k in $requiredSteps.Keys) {
+            $v = $requiredSteps[$k]
+            if ($v -ne 'success') {
+              $failedSteps += "${k}=${v}"
+            }
+          }
+          if ($env:OUTCOME_EVAL_ISO -and $env:OUTCOME_EVAL_ISO -notin @('success', 'skipped')) {
+            $failedSteps += "eval_iso=$env:OUTCOME_EVAL_ISO"
+          }
+          $stepSummary = @{
+            suite  = 'windows-ci-steps'
+            status = if ($failedSteps.Count -eq 0) { 'pass' } else { 'fail' }
+            reason = if ($failedSteps.Count -eq 0) { 'all required steps succeeded' } else { 'failed or skipped steps: ' + ($failedSteps -join ', ') }
+            steps  = $requiredSteps
+          }
+          $stepSummary | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath "$env:REPORT_DIR\ci-steps.json" -Encoding UTF8
           python tests/ci/make-report.py `
             --output-dir "$env:REPORT_DIR" `
             --engine oscdimg `
+            --suite-json "$env:REPORT_DIR\ci-steps.json" `
             --suite-json "$env:REPORT_DIR\guard.json" `
             --suite-json "$env:REPORT_DIR\oscdimg.json" `
             --suite-json "$env:REPORT_DIR\roundtrip.json" `
             --suite-json "$env:REPORT_DIR\license.json"
+          $reportExit = $LASTEXITCODE
           python tests/ci/check-no-windows-images.py --dir "$env:REPORT_DIR"
+          $guardExit = $LASTEXITCODE
+          if ($guardExit -ne 0) { exit $guardExit }
+          if ($failedSteps.Count -gt 0 -or $reportExit -ne 0) {
+            Write-Error ("windows-ci-report: FAIL (" + ($failedSteps -join ', ') + ")")
+            exit 1
+          }
 
       - name: Clean up any temporary Windows images
         if: always()
@@ -173,7 +233,7 @@ jobs:
 
       - name: Upload per-build QA report (logs and report only; never images)
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-ci-report
           path: ${{ runner.temp }}/qa-report-windows
