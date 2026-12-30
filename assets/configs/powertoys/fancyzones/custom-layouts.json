@@ -1,0 +1,104 @@
+{
+  "custom-zone-sets": [
+    {
+      "uuid": "{A1B2C3D4-1111-4000-8000-000000000001}",
+      "name": "Halves",
+      "type": "grid",
+      "info": {
+        "rows": 1,
+        "columns": 2,
+        "rows-percentage": [
+          10000
+        ],
+        "columns-percentage": [
+          5000,
+          5000
+        ],
+        "cell-child-map": [
+          [
+            0,
+            1
+          ]
+        ],
+        "show-spacing": true,
+        "spacing": 12,
+        "sensitivity-radius": 20
+      }
+    },
+    {
+      "uuid": "{A1B2C3D4-2222-4000-8000-000000000002}",
+      "name": "Thirds",
+      "type": "grid",
+      "info": {
+        "rows": 1,
+        "columns": 3,
+        "rows-percentage": [
+          10000
+        ],
+        "columns-percentage": [
+          3333,
+          3334,
+          3333
+        ],
+        "cell-child-map": [
+          [
+            0,
+            1,
+            2
+          ]
+        ],
+        "show-spacing": true,
+        "spacing": 12,
+        "sensitivity-radius": 20
+      }
+    },
+    {
+      "uuid": "{A1B2C3D4-3333-4000-8000-000000000003}",
+      "name": "Quadrants",
+      "type": "grid",
+      "info": {
+        "rows": 2,
+        "columns": 2,
+        "rows-percentage": [
+          5000,
+          5000
+        ],
+        "columns-percentage": [
+          5000,
+          5000
+        ],
+        "cell-child-map": [
+          [
+            0,
+            1
+          ],
+          [
+            2,
+            3
+          ]
+        ],
+        "show-spacing": true,
+        "spacing": 12,
+        "sensitivity-radius": 20
+      }
+    },
+    {
+      "uuid": "{A1B2C3D4-4444-4000-8000-000000000004}",
+      "name": "Centered",
+      "type": "canvas",
+      "info": {
+        "ref-width": 10000,
+        "ref-height": 10000,
+        "zones": [
+          {
+            "X": 2000,
+            "Y": 1500,
+            "width": 6000,
+            "height": 7000
+          }
+        ],
+        "sensitivity-radius": 20
+      }
+    }
+  ]
+}

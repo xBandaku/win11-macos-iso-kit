@@ -1,0 +1,16 @@
+{
+  "AppTheme": "Default",
+  "DefaultFlyout": "ModernFlyouts",
+  "FlyoutTimeout": 2500,
+  "TopBarVisibility": "AutoHide",
+  "AudioModuleEnabled": true,
+  "BrightnessModuleEnabled": true,
+  "AirplaneModeModuleEnabled": true,
+  "LockKeysModuleEnabled": true,
+  "ShowMediaSessionControls": true,
+  "UseColoredTrayIcon": false,
+  "FlyoutCornerRadius": 14,
+  "FlyoutBackgroundOpacity": 88,
+  "DefaultPosition": "TopCenter",
+  "Alignment": "Center"
+}

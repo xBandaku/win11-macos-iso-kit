@@ -1,9 +1,14 @@
-# Windows image files (never commit)
+tests/fixtures/real-boot/
 *.iso
 *.wim
 *.esd
 *.swm
+/iso-cache/
+drivers/
 
-# Local caches and QA output
-iso-cache/
-qa-runs/
+# Build outputs and local caches (publish the kit zip as a release asset, not in git)
+artifacts/*.zip
+artifacts/*.zip.sha256
+.pytest_cache/
+__pycache__/
+*.pyc

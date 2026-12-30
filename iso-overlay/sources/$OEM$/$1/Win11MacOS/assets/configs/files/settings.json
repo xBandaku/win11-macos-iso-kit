@@ -1,0 +1,22 @@
+{
+  "DefaultLayoutMode": "ColumnsView",
+  "ShowFileExtensions": true,
+  "ShowHiddenItems": false,
+  "ShowDotFiles": false,
+  "OpenFoldersInNewTab": false,
+  "AlwaysOpenDualPaneInNewTab": false,
+  "ShowFavoritesSection": true,
+  "ShowLibrarySection": false,
+  "ShowDrivesSection": true,
+  "ShowCloudDrivesSection": true,
+  "ShowNetworkDrivesSection": true,
+  "ShowFileTagsSection": true,
+  "AreFileTagsEnabled": true,
+  "ShowThumbnails": true,
+  "ShowFolderSize": false,
+  "BackdropMaterial": "MicaAlt",
+  "AppThemeMode": "Default",
+  "CompactSpacing": false,
+  "ShowStatusBar": true,
+  "ShowToolbar": true
+}

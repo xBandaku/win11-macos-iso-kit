@@ -1,0 +1,102 @@
+{
+	"telemetryEnabled": false,
+	"rules": [
+		{
+			"type": "global",
+			"titleBarColor": "System",
+			"backdropPreference": "Mica"
+		},
+		{
+			"type": "process",
+			"processName": "steam"
+		},
+		{
+			"type": "process",
+			"processName": "steamwebhelper"
+		},
+		{
+			"type": "process",
+			"processName": "EpicGamesLauncher"
+		},
+		{
+			"type": "process",
+			"processName": "Battle.net"
+		},
+		{
+			"type": "process",
+			"processName": "EADesktop"
+		},
+		{
+			"type": "process",
+			"processName": "GalaxyClient"
+		},
+		{
+			"type": "process",
+			"processName": "RiotClientServices"
+		},
+		{
+			"type": "process",
+			"processName": "explorer"
+		},
+		{
+			"type": "process",
+			"processName": "Taskmgr"
+		},
+		{
+			"type": "process",
+			"processName": "WINWORD"
+		},
+		{
+			"type": "process",
+			"processName": "EXCEL"
+		},
+		{
+			"type": "process",
+			"processName": "POWERPNT"
+		},
+		{
+			"type": "process",
+			"processName": "OUTLOOK"
+		},
+		{
+			"type": "process",
+			"processName": "ONENOTE"
+		},
+		{
+			"type": "process",
+			"processName": "Code"
+		},
+		{
+			"type": "process",
+			"processName": "Discord"
+		},
+		{
+			"type": "process",
+			"processName": "Slack"
+		},
+		{
+			"type": "process",
+			"processName": "Teams"
+		},
+		{
+			"type": "process",
+			"processName": "ms-teams"
+		},
+		{
+			"type": "process",
+			"processName": "Spotify"
+		},
+		{
+			"type": "process",
+			"processName": "mstsc"
+		},
+		{
+			"type": "process",
+			"processName": "vmconnect"
+		},
+		{
+			"type": "process",
+			"processName": "WindowsTerminal"
+		}
+	]
+}

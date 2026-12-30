@@ -1,0 +1,63 @@
+"""Backend protocol and shared data structures."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Callable, Protocol, runtime_checkable
+
+
+@dataclass
+class ExecResult:
+    exit_code: int
+    stdout: str
+    stderr: str
+    timed_out: bool = False
+
+
+@runtime_checkable
+class BackendProtocol(Protocol):
+    def is_elevated(self) -> bool: ...
+
+    def shell_exec(
+        self,
+        shell: str,
+        command: str,
+        elevated: bool,
+        timeout: float,
+        cwd: str | None = None,
+        on_pid: Callable[[int], None] | None = None,
+    ) -> ExecResult: ...
+
+    def screenshot(self, window_id: str | None = None) -> bytes: ...
+
+    def mouse(self, action: str, **kw: Any) -> dict[str, Any]: ...
+
+    def keyboard(self, action: str, **kw: Any) -> dict[str, Any]: ...
+
+    def windows(self, action: str, **kw: Any) -> Any: ...
+
+    def uia_tree(self, window_id: str, depth: int = 3) -> dict[str, Any]: ...
+
+    def uia_invoke(self, element_id: str, action: str, value: str | None = None) -> Any: ...
+
+    def fs_read(self, path: str, max_bytes: int = 1048576) -> dict[str, Any]: ...
+
+    def fs_write(self, path: str, content: str, encoding: str = "utf-8", create_parents: bool = False) -> dict[str, Any]: ...
+
+    def fs_list(self, path: str) -> list[dict[str, Any]]: ...
+
+    def fs_search(self, root: str, pattern: str, max_results: int = 100) -> list[str]: ...
+
+    def fs_delete(self, path: str) -> dict[str, Any]: ...
+
+    def processes(self, action: str, **kw: Any) -> Any: ...
+
+    def services(self, action: str, **kw: Any) -> Any: ...
+
+    def registry(self, action: str, **kw: Any) -> Any: ...
+
+    def notify(self, title: str, message: str, level: str = "info", sound: bool = False) -> None: ...
+
+    def request_approval(self, title: str, message: str, action_summary: str, timeout: float = 60.0) -> str: ...
+
+    def metrics(self) -> dict[str, float]: ...

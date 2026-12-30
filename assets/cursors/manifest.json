@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "project": "ful1e5/apple_cursor",
+  "version": "v2.0.1",
+  "license": "GPL-3.0",
+  "release_url": "https://github.com/ful1e5/apple_cursor/releases/tag/v2.0.1",
+  "install_policy": "Copy chosen Regular/Large/Extra-Large cursor files to C:\\Win11MacOS\\assets\\cursors\\macos\\ and set HKCU\\Control Panel\\Cursors directly. Do NOT run vendor install.inf.",
+  "assets": [
+    {
+      "name": "macOS-Windows.zip",
+      "variant": "dark",
+      "url": "https://github.com/ful1e5/apple_cursor/releases/download/v2.0.1/macOS-Windows.zip",
+      "sha256": "64a2c74780908954a2ec497f67919709280ebb8ebdf3e3b9336bac071589c9de",
+      "size_bytes": 2813335,
+      "default": true
+    },
+    {
+      "name": "macOS-White-Windows.zip",
+      "variant": "light",
+      "url": "https://github.com/ful1e5/apple_cursor/releases/download/v2.0.1/macOS-White-Windows.zip",
+      "sha256": "241585cf0f2476fc89b1fc6f6a773e06749ae35cff55f6a0daed5722a3b1c794",
+      "size_bytes": 2640363,
+      "default": false
+    }
+  ]
+}

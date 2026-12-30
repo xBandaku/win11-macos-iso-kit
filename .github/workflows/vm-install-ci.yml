@@ -1,0 +1,182 @@
+name: Win11 VM Install CI (KVM)
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_baseline:
+        description: "Run stock untouched ISO baseline comparison"
+        required: false
+        type: boolean
+        default: true
+      run_v12_cases:
+        description: "Run v1.2 edition, trim-editions, and drivers VM checks"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  vm-install:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        engine:
+          - genisoimage
+          - xorriso
+    env:
+      EVAL_ISO_URL: "https://go.microsoft.com/fwlink/?LinkId=2382600&clcid=0x409&culture=en-us&country=us"
+      EVAL_ISO_SHA256: "BC3F24086EBADC94489066B5AD78089E2CF5C3491E90E790BB81A2B199C10E38"
+      EVAL_EDITION: "Windows 11 Enterprise Evaluation"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Guard against tracked or staged Windows image files
+        run: |
+          ISO_WORK="$RUNNER_TEMP/iso-work"
+          REPORT_DIR="$RUNNER_TEMP/qa-report-vm-${{ matrix.engine }}"
+          echo "ISO_WORK=$ISO_WORK" >> "$GITHUB_ENV"
+          echo "REPORT_DIR=$REPORT_DIR" >> "$GITHUB_ENV"
+          mkdir -p "$REPORT_DIR"
+          python3 tests/ci/check-no-windows-images.py --json-out "$REPORT_DIR/guard.json"
+
+      - name: Enable KVM on ubuntu-latest
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -la /dev/kvm
+
+      - name: Install QEMU, OVMF, swtpm, ISO builders, and inspection tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            qemu-system-x86 qemu-utils ovmf swtpm swtpm-tools \
+            xorriso genisoimage p7zip-full wimtools \
+            tesseract-ocr ntfs-3g
+
+      - name: Download and verify official Win11 Enterprise Eval ISO
+        run: |
+          set -euo pipefail
+          mkdir -p "$ISO_WORK"
+          FINAL=$(curl --fail --silent --show-error --head --location \
+            --proto '=https' --proto-redir '=https' \
+            --connect-timeout 30 --max-time 60 \
+            --output /dev/null --write-out '%{url_effective}' "$EVAL_ISO_URL")
+          case "$FINAL" in
+            https://software-static.download.prss.microsoft.com/*) ;;
+            *) echo "::error::Unexpected Microsoft redirect URL: $FINAL"; exit 1 ;;
+          esac
+          curl --fail --silent --show-error --location \
+            --proto '=https' --proto-redir '=https' \
+            --retry 3 --retry-delay 10 --connect-timeout 30 \
+            --output "$ISO_WORK/input.iso" "$FINAL"
+          printf '%s  %s\n' "$EVAL_ISO_SHA256" "$ISO_WORK/input.iso" | sha256sum --check --strict -
+
+      - name: Build standard kit ISO and run hands-off VM install
+        run: |
+          set -euo pipefail
+          bash scripts/build-iso.sh \
+            --engine "${{ matrix.engine }}" \
+            --input "$ISO_WORK/input.iso" \
+            --output "$ISO_WORK/kit-std.iso" \
+            --sha256 "$EVAL_ISO_SHA256" \
+            --no-prompt
+          KIT_SHA="$(sha256sum "$ISO_WORK/kit-std.iso" | awk '{print $1}')"
+          echo "OUTPUT_ISO_SHA256=$KIT_SHA" >> "$GITHUB_ENV"
+          bash tests/ci/run-vm-install.sh \
+            --iso "$ISO_WORK/kit-std.iso" \
+            --out-dir "$REPORT_DIR/vm-kit" \
+            --json-out "$REPORT_DIR/vm-kit.json" \
+            --engine "${{ matrix.engine }}" \
+            --label kit
+          rm -f -- "$ISO_WORK/kit-std.iso" "$ISO_WORK/kit-std.iso.sha256"
+
+      - name: Run stock untouched ISO baseline and diff
+        if: ${{ inputs.run_baseline }}
+        run: |
+          set -euo pipefail
+          bash tests/ci/run-vm-install.sh \
+            --iso "$ISO_WORK/input.iso" \
+            --out-dir "$REPORT_DIR/vm-baseline" \
+            --json-out "$REPORT_DIR/vm-baseline.json" \
+            --engine stock \
+            --label baseline
+          python3 tests/ci/diff-baseline.py \
+            --baseline "$REPORT_DIR/vm-baseline.json" \
+            --kit "$REPORT_DIR/vm-kit.json" \
+            --json-out "$REPORT_DIR/baseline-diff.json" \
+            --md-out "$REPORT_DIR/baseline-diff.md"
+
+      - name: Run v1.2 edition, trim-editions (>4 GB WIM), and drivers VM cases
+        if: ${{ inputs.run_v12_cases }}
+        run: |
+          set -euo pipefail
+          bash scripts/build-iso.sh \
+            --engine "${{ matrix.engine }}" \
+            --input "$ISO_WORK/input.iso" \
+            --output "$ISO_WORK/kit-v12-ed-drv.iso" \
+            --edition "$EVAL_EDITION" \
+            --drivers "tests/fixtures/test-driver" \
+            --no-prompt
+          python3 tests/ci/check-edition-autounattend.py \
+            --iso "$ISO_WORK/kit-v12-ed-drv.iso" \
+            --edition "$EVAL_EDITION" \
+            --json-out "$REPORT_DIR/edition-static.json"
+          bash tests/ci/run-vm-install.sh \
+            --iso "$ISO_WORK/kit-v12-ed-drv.iso" \
+            --out-dir "$REPORT_DIR/vm-edition-drivers" \
+            --json-out "$REPORT_DIR/vm-edition-drivers.json" \
+            --engine "${{ matrix.engine }}" \
+            --label edition-drivers \
+            --expect-driver "win11macos_qa_dummy.inf"
+          rm -f -- "$ISO_WORK/kit-v12-ed-drv.iso" "$ISO_WORK/kit-v12-ed-drv.iso.sha256"
+
+          bash scripts/build-iso.sh \
+            --engine "${{ matrix.engine }}" \
+            --input "$ISO_WORK/input.iso" \
+            --output "$ISO_WORK/kit-v12-trim.iso" \
+            --edition "$EVAL_EDITION" \
+            --trim-editions \
+            --no-prompt
+          bash tests/ci/run-vm-install.sh \
+            --iso "$ISO_WORK/kit-v12-trim.iso" \
+            --out-dir "$REPORT_DIR/vm-trim" \
+            --json-out "$REPORT_DIR/vm-trim.json" \
+            --engine "${{ matrix.engine }}" \
+            --label trim-editions
+          rm -f -- "$ISO_WORK/kit-v12-trim.iso" "$ISO_WORK/kit-v12-trim.iso.sha256"
+
+      - name: Generate per-build QA report and enforce no-image guard
+        if: always()
+        run: |
+          python3 tests/ci/make-report.py \
+            --output-dir "$REPORT_DIR" \
+            --engine "${{ matrix.engine }}" \
+            --source-iso-sha256 "$EVAL_ISO_SHA256" \
+            --output-iso-sha256 "${OUTPUT_ISO_SHA256:-not-built}" \
+            --suite-json "$REPORT_DIR/guard.json" \
+            --suite-json "$REPORT_DIR/edition-static.json" \
+            --suite-json "$REPORT_DIR/vm-edition-drivers.json" \
+            --suite-json "$REPORT_DIR/vm-trim.json" \
+            --vm-json "$REPORT_DIR/vm-kit.json" \
+            --baseline-diff-json "$REPORT_DIR/baseline-diff.json"
+          python3 tests/ci/check-no-windows-images.py --dir "$REPORT_DIR"
+
+      - name: Delete all temporary ISO/WIM/qcow2 files
+        if: always()
+        run: |
+          rm -rf -- "$ISO_WORK"
+
+      - name: Upload VM logs, screenshots, and report (never images)
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: vm-install-report-${{ matrix.engine }}
+          path: ${{ runner.temp }}/qa-report-vm-${{ matrix.engine }}
+          retention-days: 14

@@ -1,0 +1,24 @@
+; Harmless QA test driver INF for Win11 macOS-Edition ISO $WinPEDriver$ verification.
+[Version]
+Signature="$WINDOWS NT$"
+Class=System
+ClassGuid={4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider=%MfgName%
+DriverVer=12/30/2026,1.0.0.0
+CatalogFile=win11macos_qa_dummy.cat
+
+[Manufacturer]
+%MfgName%=Standard,NTamd64
+
+[Standard.NTamd64]
+%DeviceDesc%=DummyInstall, ROOT\WIN11MACOS_QA_DUMMY
+
+[DummyInstall.NT]
+; Intentionally empty: harmless null driver for Setup $WinPEDriver$ scan verification.
+
+[DummyInstall.NT.Services]
+AddService=,2
+
+[Strings]
+MfgName="Win11MacOS-QA"
+DeviceDesc="Win11MacOS QA Harmless Test Driver"

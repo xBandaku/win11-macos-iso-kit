@@ -1,0 +1,9 @@
+{
+  "enabled": true,
+  "corners": {
+    "top_left": "task_view",
+    "bottom_right": "show_desktop"
+  },
+  "threshold_px": 4,
+  "dwell_ms": 250
+}

@@ -1,0 +1,1184 @@
+<#
+.SYNOPSIS
+  Builds a UEFI + BIOS bootable Win11-macOS-Edition ISO from an official Windows 11 x64 ISO.
+
+.DESCRIPTION
+  Injects iso-overlay\autounattend.xml and iso-overlay\sources\$OEM$\ into the source ISO.
+  Primary engine: oscdimg.exe from the Windows ADK (-u2 -udfver102, UDF 1.02 bridge).
+  Fallback engines: xorriso or genisoimage (for example from MSYS2 or Cygwin).
+  Works on Windows PowerShell 5.1 and PowerShell 7+.
+
+.EXAMPLE
+  .\Build-Win11MacOSIso.ps1 -InputIso C:\ISO\Win11_x64.iso
+
+.EXAMPLE
+  .\Build-Win11MacOSIso.ps1 -InputIso C:\ISO\Win11_x64.iso -OutputIso C:\ISO\Win11-macOS-Edition.iso -NoPrompt -Verify
+#>
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory = $true, Position = 0)]
+    [ValidateNotNullOrEmpty()]
+    [string]$InputIso,
+
+    [Parameter(Position = 1)]
+    [string]$OutputIso,
+
+    [string]$OverlayDir,
+
+    [ValidateSet('auto', 'oscdimg', 'xorriso', 'genisoimage')]
+    [string]$Engine = 'auto',
+
+    [switch]$NoPrompt,
+
+    [switch]$Verify,
+
+    [ValidatePattern('^[A-Fa-f0-9]{64}$')]
+    [string]$Sha256,
+
+    [ValidatePattern('^[A-Za-z0-9._-]{1,20}$')]
+    [string]$Username,
+
+    [ValidatePattern('^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*$')]
+    [string]$Locale,
+
+    [ValidateSet('dark', 'light')]
+    [string]$Theme,
+
+    [switch]$AgentControl,
+
+    [switch]$NoAgentControl,
+
+    [string]$DriversPath,
+
+    [string]$Edition,
+
+    [switch]$TrimEditions
+)
+
+Set-StrictMode -Version 2.0
+$ErrorActionPreference = 'Stop'
+
+$script:KitRoot = Split-Path -Parent $PSScriptRoot
+$script:Work = $null
+$script:MountedImages = New-Object System.Collections.ArrayList
+$script:EfiImageRel = 'efi\microsoft\boot\efisys.bin'
+$script:VolumeLabel = 'WIN11_MACOS'
+
+function Write-Log {
+    param([string]$Message)
+    Write-Host "[Build-Win11MacOSIso] $Message"
+}
+
+function Write-Warn2 {
+    param([string]$Message)
+    Write-Warning "[Build-Win11MacOSIso] $Message"
+}
+
+function Resolve-FullPath {
+    param([string]$Path)
+    if ([System.IO.Path]::IsPathRooted($Path)) {
+        return [System.IO.Path]::GetFullPath($Path)
+    }
+    return [System.IO.Path]::GetFullPath((Join-Path (Get-Location).ProviderPath $Path))
+}
+
+function Get-Sha256 {
+    param([string]$Path)
+    return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+}
+
+function Clear-ReadOnlyRecursive {
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    Get-ChildItem -LiteralPath $Path -Recurse -Force -ErrorAction SilentlyContinue | ForEach-Object {
+        if ($_.Attributes -band [System.IO.FileAttributes]::ReadOnly) {
+            $_.Attributes = $_.Attributes -band (-bnot [System.IO.FileAttributes]::ReadOnly)
+        }
+    }
+}
+
+function Find-ChildCaseInsensitive {
+    param([string]$Parent, [string]$Name)
+    if (-not (Test-Path -LiteralPath $Parent -PathType Container)) { return $null }
+    $hit = Get-ChildItem -LiteralPath $Parent -Force -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -ieq $Name } | Select-Object -First 1
+    if ($hit) { return $hit.FullName }
+    return $null
+}
+
+function Find-RelativeCaseInsensitive {
+    param([string]$Root, [string]$RelativePath)
+    $current = $Root
+    foreach ($part in ($RelativePath -split '[\\/]')) {
+        if ([string]::IsNullOrEmpty($part)) { continue }
+        $current = Find-ChildCaseInsensitive -Parent $current -Name $part
+        if (-not $current) { return $null }
+    }
+    return $current
+}
+
+function Find-Oscdimg {
+    $cmd = Get-Command 'oscdimg.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($cmd) { return $cmd.Source }
+    $roots = @()
+    foreach ($pf in @(${env:ProgramFiles(x86)}, $env:ProgramFiles)) {
+        if ($pf) { $roots += (Join-Path $pf 'Windows Kits') }
+    }
+    foreach ($root in $roots) {
+        if (-not (Test-Path -LiteralPath $root)) { continue }
+        foreach ($kit in @('10', '11', '8.1')) {
+            foreach ($arch in @('amd64', 'x86', 'arm64')) {
+                $candidate = Join-Path $root (Join-Path $kit (Join-Path 'Assessment and Deployment Kit' (Join-Path 'Deployment Tools' (Join-Path $arch 'Oscdimg\oscdimg.exe'))))
+                if (Test-Path -LiteralPath $candidate) { return $candidate }
+            }
+        }
+    }
+    return $null
+}
+
+function Find-SevenZip {
+    foreach ($n in @('7z.exe', '7z')) {
+        $cmd = Get-Command $n -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($cmd) { return $cmd.Source }
+    }
+    foreach ($pf in @($env:ProgramFiles, ${env:ProgramFiles(x86)})) {
+        if (-not $pf) { continue }
+        $candidate = Join-Path $pf '7-Zip\7z.exe'
+        if (Test-Path -LiteralPath $candidate) { return $candidate }
+    }
+    return $null
+}
+
+function Find-OnPath {
+    param([string]$Name)
+    $c = Get-Command $Name -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $c) { $c = Get-Command ($Name + '.exe') -ErrorAction SilentlyContinue | Select-Object -First 1 }
+    if ($c) { return $c.Source }
+    return $null
+}
+
+function Select-Engine {
+    param([string]$Requested)
+    $oscdimg = Find-Oscdimg
+    switch ($Requested) {
+        'oscdimg' {
+            if (-not $oscdimg) { throw 'oscdimg.exe requested but not found. Install the Windows ADK Deployment Tools, or use -Engine xorriso / genisoimage.' }
+            return @{ Name = 'oscdimg'; Path = $oscdimg }
+        }
+        'xorriso' {
+            $c = Find-OnPath 'xorriso'
+            if (-not $c) { throw 'xorriso requested but not found on PATH.' }
+            return @{ Name = 'xorriso'; Path = $c }
+        }
+        'genisoimage' {
+            $c = Find-OnPath 'genisoimage'
+            if (-not $c) { throw 'genisoimage requested but not found on PATH.' }
+            return @{ Name = 'genisoimage'; Path = $c }
+        }
+        default {
+            if ($oscdimg) { return @{ Name = 'oscdimg'; Path = $oscdimg } }
+            foreach ($name in @('xorriso', 'genisoimage')) {
+                $c = Find-OnPath $name
+                if ($c) {
+                    Write-Warn2 "oscdimg.exe not found; falling back to $name."
+                    return @{ Name = $name; Path = $c }
+                }
+            }
+            throw 'No ISO engine found. Install the Windows ADK Deployment Tools (oscdimg.exe), or put xorriso/genisoimage on PATH.'
+        }
+    }
+}
+
+function Expand-SourceIso {
+    param([string]$Iso, [string]$Destination)
+    New-Item -ItemType Directory -Path $Destination -Force | Out-Null
+    $extracted = $false
+    try {
+        Write-Log 'Mounting ISO with Mount-DiskImage'
+        $image = Mount-DiskImage -ImagePath $Iso -PassThru -ErrorAction Stop
+        [void]$script:MountedImages.Add($Iso)
+        $volume = $null
+        for ($i = 0; $i -lt 20 -and -not $volume; $i++) {
+            $volume = $image | Get-Volume -ErrorAction SilentlyContinue | Where-Object { $_.DriveLetter } | Select-Object -First 1
+            if (-not $volume) { Start-Sleep -Milliseconds 500 }
+        }
+        if (-not $volume) { throw 'Mounted ISO has no drive letter.' }
+        $source = ('{0}:\' -f $volume.DriveLetter)
+        Get-ChildItem -LiteralPath $source -Force | ForEach-Object {
+            Copy-Item -LiteralPath $_.FullName -Destination $Destination -Recurse -Force
+        }
+        $extracted = $true
+    }
+    catch {
+        Write-Warn2 ("Mount-DiskImage extraction failed: {0}" -f $_.Exception.Message)
+    }
+    finally {
+        if ($script:MountedImages -contains $Iso) {
+            Dismount-DiskImage -ImagePath $Iso -ErrorAction SilentlyContinue | Out-Null
+            [void]$script:MountedImages.Remove($Iso)
+        }
+    }
+
+    if (-not $extracted) {
+        $sevenZip = Find-SevenZip
+        if (-not $sevenZip) { throw 'Could not extract the ISO. Mount-DiskImage failed and 7-Zip was not found.' }
+        Write-Log 'Extracting ISO with 7-Zip'
+        & $sevenZip 'x' '-y' '-bso0' '-bsp0' ('-o' + $Destination) $Iso | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "7-Zip failed to extract $Iso (exit $LASTEXITCODE)." }
+    }
+    Clear-ReadOnlyRecursive -Path $Destination
+}
+
+function Set-BuildParameters {
+    param([string]$UnattendPath, [string]$KitJsonPath)
+    $agent = ''
+    if ($AgentControl) { $agent = 'true' }
+    if ($NoAgentControl) { $agent = 'false' }
+    if (-not ($Username -or $Locale -or $Theme -or $agent)) { return }
+
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+    $xml = [System.IO.File]::ReadAllText($UnattendPath)
+
+    if ($Username) {
+        if ($xml.Contains('{{KIT_USERNAME}}')) {
+            $xml = $xml.Replace('{{KIT_USERNAME}}', $Username)
+        }
+        else {
+            $pattern = '(<LocalAccount\b[^>]*>.*?<Name>)[^<]*(</Name>)'
+            $regex = New-Object System.Text.RegularExpressions.Regex($pattern, [System.Text.RegularExpressions.RegexOptions]::Singleline)
+            if (-not $regex.IsMatch($xml)) { throw 'autounattend.xml has no <LocalAccount><Name> to set -Username.' }
+            $xml = $regex.Replace($xml, ('${1}' + $Username + '${2}'), 1)
+        }
+    }
+
+    if ($Locale) {
+        if ($xml.Contains('{{KIT_LOCALE}}')) {
+            $xml = $xml.Replace('{{KIT_LOCALE}}', $Locale)
+        }
+        else {
+            $tags = 'SetupUILanguage|InputLocale|SystemLocale|UILanguage|UserLocale'
+            $pattern = '(<(' + $tags + ')>)[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*(</\2>)'
+            $regex = New-Object System.Text.RegularExpressions.Regex($pattern)
+            if (-not $regex.IsMatch($xml)) { throw 'autounattend.xml has no locale elements to set -Locale.' }
+            $xml = $regex.Replace($xml, ('${1}' + $Locale + '${4}'))
+        }
+    }
+    [System.IO.File]::WriteAllText($UnattendPath, $xml, $utf8)
+
+    if ($Theme -or $agent) {
+        if (Test-Path -LiteralPath $KitJsonPath -PathType Leaf) {
+            $raw = [System.IO.File]::ReadAllText($KitJsonPath)
+            if ($Theme) { $raw = $raw.Replace('{{KIT_THEME}}', $Theme) }
+            if ($agent) { $raw = $raw.Replace('{{KIT_AGENT_CONTROL}}', $agent) }
+            $kit = $raw | ConvertFrom-Json
+            if ($Theme) {
+                if ($kit.PSObject.Properties['theme']) { $kit.theme = $Theme }
+                else { $kit | Add-Member -NotePropertyName 'theme' -NotePropertyValue $Theme }
+            }
+            if ($agent) {
+                $enabled = ($agent -eq 'true')
+                if (-not $kit.PSObject.Properties['agentControl'] -or -not $kit.agentControl) {
+                    $kit | Add-Member -NotePropertyName 'agentControl' -NotePropertyValue ([pscustomobject]@{ enabled = $enabled }) -Force
+                }
+                elseif ($kit.agentControl.PSObject.Properties['enabled']) { $kit.agentControl.enabled = $enabled }
+                else { $kit.agentControl | Add-Member -NotePropertyName 'enabled' -NotePropertyValue $enabled }
+            }
+            [System.IO.File]::WriteAllText($KitJsonPath, ($kit | ConvertTo-Json -Depth 20), $utf8)
+        }
+        else {
+            Write-Warn2 'kit.json not found in overlay; -Theme / -AgentControl / -NoAgentControl not applied.'
+        }
+    }
+    Write-Log 'Build parameters applied to the temporary copy only.'
+}
+
+function Merge-Overlay {
+    param([string]$Work, [string]$Overlay)
+    $unattend = Join-Path $Overlay 'autounattend.xml'
+    if (-not (Test-Path -LiteralPath $unattend -PathType Leaf)) { throw "Overlay is missing autounattend.xml: $unattend" }
+    $overlayOem = Join-Path $Overlay 'sources\$OEM$'
+    if (-not (Test-Path -LiteralPath $overlayOem -PathType Container)) { throw "Overlay is missing sources\`$OEM`$: $overlayOem" }
+
+    Copy-Item -LiteralPath $unattend -Destination (Join-Path $Work 'autounattend.xml') -Force
+
+    $sources = Find-RelativeCaseInsensitive -Root $Work -RelativePath 'sources'
+    if (-not $sources) {
+        $sources = Join-Path $Work 'sources'
+        New-Item -ItemType Directory -Path $sources -Force | Out-Null
+    }
+    $destOem = Find-ChildCaseInsensitive -Parent $sources -Name '$OEM$'
+    if ($destOem) {
+        Write-Log 'Source ISO already has sources\$OEM$; merging without deleting existing content.'
+    }
+    else {
+        $destOem = Join-Path $sources '$OEM$'
+        New-Item -ItemType Directory -Path $destOem -Force | Out-Null
+    }
+    Get-ChildItem -LiteralPath $overlayOem -Force | ForEach-Object {
+        Copy-Item -LiteralPath $_.FullName -Destination $destOem -Recurse -Force
+    }
+    Clear-ReadOnlyRecursive -Path $destOem
+
+    $kitJson = Find-RelativeCaseInsensitive -Root $destOem -RelativePath '$1\Win11MacOS\kit.json'
+    if (-not $kitJson) { $kitJson = Join-Path $destOem '$1\Win11MacOS\kit.json' }
+    Set-BuildParameters -UnattendPath (Join-Path $Work 'autounattend.xml') -KitJsonPath $kitJson
+}
+
+function Test-LargeFile {
+    param([string]$Path)
+    $big = Get-ChildItem -LiteralPath $Path -Recurse -File -Force -ErrorAction SilentlyContinue |
+        Where-Object { $_.Length -gt 4294967295 } | Select-Object -First 1
+    return [bool]$big
+}
+
+function Invoke-Repack {
+    param([hashtable]$SelectedEngine, [string]$Work, [string]$Out)
+    if (Test-Path -LiteralPath $Out) { Remove-Item -LiteralPath $Out -Force }
+    $efi = Join-Path $Work $script:EfiImageRel
+    $bios = Join-Path $Work 'boot\etfsboot.com'
+    $efiRel = $script:EfiImageRel -replace '\\', '/'
+
+    switch ($SelectedEngine.Name) {
+        'oscdimg' {
+            # DESIGN.md 4.3. Boot image paths are quoted so directories with spaces work.
+            $bootData = '-bootdata:2#p0,e,b"{0}"#pEF,e,b"{1}"' -f $bios, $efi
+            $oscdimgArgs = @('-m', '-o', '-u2', '-udfver102', ('-l' + $script:VolumeLabel), $bootData, $Work, $Out)
+            Write-Log ("oscdimg.exe " + ($oscdimgArgs -join ' '))
+            & $SelectedEngine.Path @oscdimgArgs
+            if ($LASTEXITCODE -ne 0) { throw "oscdimg.exe failed (exit $LASTEXITCODE)." }
+        }
+        'genisoimage' {
+            $genArgs = @('-o', $Out, '-iso-level', '3', '-udf')
+            if (Test-LargeFile -Path $Work) {
+                $genArgs += '-allow-limited-size'
+                Write-Log 'File larger than 4 GB detected; adding -allow-limited-size.'
+            }
+            # Never pass -eltorito-platform efi to genisoimage (DESIGN.md 1.4).
+            $genArgs += @('-J', '-joliet-long', '-r', '-V', $script:VolumeLabel,
+                '-b', 'boot/etfsboot.com', '-no-emul-boot', '-boot-load-size', '8',
+                '-eltorito-alt-boot', '-e', $efiRel, '-no-emul-boot',
+                $Work)
+            & $SelectedEngine.Path @genArgs
+            if ($LASTEXITCODE -ne 0) { throw "genisoimage failed (exit $LASTEXITCODE)." }
+        }
+        'xorriso' {
+            Write-Warn2 'xorriso fallback: output is ISO9660 level 3 without a UDF bridge.'
+            $xorArgs = @('-as', 'mkisofs', '-o', $Out, '-iso-level', '3', '-J', '-joliet-long', '-r',
+                '-V', $script:VolumeLabel,
+                '-b', 'boot/etfsboot.com', '-no-emul-boot', '-boot-load-size', '8',
+                '-eltorito-alt-boot', '-e', $efiRel, '-no-emul-boot',
+                $Work)
+            & $SelectedEngine.Path @xorArgs
+            if ($LASTEXITCODE -ne 0) { throw "xorriso failed (exit $LASTEXITCODE)." }
+        }
+    }
+    if (-not (Test-Path -LiteralPath $Out -PathType Leaf)) { throw 'The repacker produced no output.' }
+}
+
+function Test-OutputIso {
+    param([string]$Out, [string]$ReferenceWork, [string]$Overlay, [string]$EngineName)
+    $problems = 0
+    $verifyDir = Join-Path ([System.IO.Path]::GetTempPath()) ('win11macos-verify-' + [guid]::NewGuid().ToString('N'))
+    try {
+        Expand-SourceIso -Iso $Out -Destination $verifyDir
+
+        $unattend = Find-RelativeCaseInsensitive -Root $verifyDir -RelativePath 'autounattend.xml'
+        if ($unattend) {
+            Write-Log 'autounattend.xml present in ISO.'
+            if ($ReferenceWork) {
+                if ((Get-Sha256 $unattend) -eq (Get-Sha256 (Join-Path $ReferenceWork 'autounattend.xml'))) {
+                    Write-Log 'autounattend.xml checksum matches the injected copy.'
+                }
+                else { Write-Warn2 'autounattend.xml checksum differs from the injected copy.'; $problems++ }
+            }
+            try { $parsed = [xml](Get-Content -LiteralPath $unattend -Raw); Write-Log 'autounattend.xml is well-formed XML.' }
+            catch { Write-Warn2 'autounattend.xml is not well-formed XML.'; $problems++ }
+        }
+        else { Write-Warn2 'autounattend.xml missing from ISO.'; $problems++ }
+
+        $oem = Find-RelativeCaseInsensitive -Root $verifyDir -RelativePath 'sources\$OEM$'
+        if ($oem) {
+            Write-Log 'sources\$OEM$ present in ISO.'
+            if (-not (Find-RelativeCaseInsensitive -Root $oem -RelativePath '$$\Setup\Scripts\SetupComplete.cmd')) {
+                Write-Warn2 'SetupComplete.cmd missing under sources\$OEM$\$$\Setup\Scripts.'; $problems++
+            }
+            if (-not (Find-RelativeCaseInsensitive -Root $oem -RelativePath '$1\Win11MacOS')) {
+                Write-Warn2 'sources\$OEM$\$1\Win11MacOS missing.'; $problems++
+            }
+            $overlayOem = Join-Path $Overlay 'sources\$OEM$'
+            if (Test-Path -LiteralPath $overlayOem -PathType Container) {
+                $mismatch = 0
+                $files = @(Get-ChildItem -LiteralPath $overlayOem -Recurse -File -Force)
+                foreach ($f in $files) {
+                    $rel = $f.FullName.Substring($overlayOem.Length).TrimStart('\')
+                    $target = Join-Path $oem $rel
+                    if (-not (Test-Path -LiteralPath $target -PathType Leaf)) {
+                        Write-Warn2 "Missing in ISO: sources\`$OEM`$\$rel"; $mismatch++
+                    }
+                    elseif ((Get-Sha256 $f.FullName) -ne (Get-Sha256 $target)) {
+                        Write-Warn2 "Checksum differs in ISO: sources\`$OEM`$\$rel"; $mismatch++
+                    }
+                }
+                if ($mismatch -eq 0) { Write-Log ("All {0} overlay `$OEM`$ files present with matching checksums." -f $files.Count) }
+                elseif ($Theme -or $AgentControl -or $NoAgentControl) {
+                    Write-Warn2 "$mismatch overlay `$OEM`$ file(s) differ (expected for kit.json when -Theme / -AgentControl / -NoAgentControl is used)."
+                }
+                else { $problems += $mismatch }
+            }
+        }
+        else { Write-Warn2 'sources\$OEM$ missing from ISO.'; $problems++ }
+
+        if ($ReferenceWork) {
+            foreach ($img in @('install.wim', 'install.esd')) {
+                $a = Find-RelativeCaseInsensitive -Root $ReferenceWork -RelativePath "sources\$img"
+                if (-not $a) { continue }
+                $b = Find-RelativeCaseInsensitive -Root $verifyDir -RelativePath "sources\$img"
+                if (-not $b) { Write-Warn2 "sources\$img missing from output ISO."; $problems++ }
+                elseif ((Get-Item -LiteralPath $a).Length -eq (Get-Item -LiteralPath $b).Length) {
+                    Write-Log ("sources\$img size preserved ({0} bytes)." -f (Get-Item -LiteralPath $b).Length)
+                }
+                else { Write-Warn2 "sources\$img size changed."; $problems++ }
+            }
+        }
+
+        foreach ($boot in @('boot\etfsboot.com', $script:EfiImageRel)) {
+            if (-not (Find-RelativeCaseInsensitive -Root $verifyDir -RelativePath $boot)) {
+                Write-Warn2 "Boot image missing from output ISO: $boot"; $problems++
+            }
+        }
+    }
+    finally {
+        if (Test-Path -LiteralPath $verifyDir) {
+            Clear-ReadOnlyRecursive -Path $verifyDir
+            Remove-Item -LiteralPath $verifyDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    $xorriso = Find-OnPath 'xorriso'
+    if ($xorriso) {
+        $report = (& $xorriso '-indev' $Out '-report_el_torito' 'plain' 2>&1 | Out-String)
+        if ($report -match 'El Torito boot img :\s+1\s+BIOS') { Write-Log 'El Torito image 1: BIOS OK.' }
+        else { Write-Warn2 'El Torito BIOS boot entry missing.'; $problems++ }
+        if ($report -match 'El Torito boot img :\s+2\s+UEFI') { Write-Log 'El Torito image 2: UEFI OK.' }
+        else { Write-Warn2 'El Torito UEFI boot entry missing.'; $problems++ }
+    }
+    else {
+        Write-Log 'xorriso not available; El Torito catalog not inspected. Boot images were checked for presence. Test booting in a VM (BIOS and UEFI).'
+    }
+
+    $stream = [System.IO.File]::OpenRead($Out)
+    try {
+        $length = [int][Math]::Min($stream.Length, 1048576)
+        $buffer = New-Object byte[] $length
+        [void]$stream.Read($buffer, 0, $length)
+    }
+    finally { $stream.Dispose() }
+    $ascii = [System.Text.Encoding]::ASCII.GetString($buffer)
+    if ($ascii.Contains('NSR02')) { Write-Log 'UDF bridge present (NSR02 descriptor).' }
+    elseif ($EngineName -eq 'xorriso') { Write-Warn2 'No UDF bridge (expected for the xorriso fallback).' }
+    else { Write-Warn2 'No UDF bridge detected.'; $problems++ }
+
+    return $problems
+}
+
+
+# ---------------------------------------------------------------------------
+# v1.2 feature 13: driver drop-in folder -> $WinPEDriver$ at the ISO root.
+# Drivers are only copied there. install.wim and boot.wim are never modified.
+# ---------------------------------------------------------------------------
+
+$script:DriverPayloadExtensions = @(
+    '.inf', '.sys', '.cat', '.dll', '.bin', '.ini', '.dat', '.exe', '.txt',
+    '.xml', '.json', '.cab', '.mof', '.pnf', '.din', '.vp', '.vxd', '.drv',
+    '.ocx', '.cpl', '.mui', '.nls', '.efi', '.rom', '.hex', '.fw', '.sig',
+    '.cer', '.man', '.mum'
+)
+
+function Test-PathInside {
+    param([string]$Root, [string]$Path)
+    $cmp = [System.StringComparison]::OrdinalIgnoreCase
+    if ($PSVersionTable.PSVersion.Major -ge 6 -and -not $IsWindows) { $cmp = [System.StringComparison]::Ordinal }
+    $rootFull = [System.IO.Path]::GetFullPath($Root).TrimEnd([char[]]@('/', '\'))
+    $pathFull = [System.IO.Path]::GetFullPath($Path).TrimEnd([char[]]@('/', '\'))
+    if ([string]::Equals($rootFull, $pathFull, $cmp)) { return $true }
+    return $pathFull.StartsWith($rootFull + [System.IO.Path]::DirectorySeparatorChar, $cmp)
+}
+
+function Resolve-LinkTargetPath {
+    param([System.IO.FileSystemInfo]$Item)
+    $target = $null
+    try { $target = $Item.ResolveLinkTarget($true) } catch { $target = $null }
+    if ($target) { return $target.FullName }
+    $t = @($Item.Target) | Select-Object -First 1
+    if (-not $t) { return $null }
+    if (-not [System.IO.Path]::IsPathRooted($t)) { $t = Join-Path $Item.Parent.FullName $t }
+    try { return (Resolve-Path -LiteralPath $t -ErrorAction Stop).ProviderPath } catch { return $null }
+}
+
+function Get-DriverFolderScan {
+    param([string]$Root)
+    $rootItem = Get-Item -LiteralPath $Root -Force
+    $rootFull = $rootItem.FullName
+    if ($rootItem.LinkType) {
+        $resolved = Resolve-LinkTargetPath -Item $rootItem
+        if ($resolved) { $rootFull = $resolved }
+    }
+    $scan = [pscustomobject]@{
+        Files = New-Object System.Collections.ArrayList
+        Dirs = New-Object System.Collections.ArrayList
+        InfCount = 0
+        TotalBytes = [long]0
+        Odd = New-Object System.Collections.ArrayList
+    }
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]'
+    $stack = New-Object System.Collections.Stack
+    $stack.Push(@{ Rel = ''; Path = $rootFull })
+    while ($stack.Count -gt 0) {
+        $cur = $stack.Pop()
+        if (-not $seen.Add([string]$cur.Path)) { throw "-DriversPath contains a symlink loop at: $(if ($cur.Rel) { $cur.Rel } else { '.' })" }
+        $entries = @(Get-ChildItem -LiteralPath $cur.Path -Force -ErrorAction Stop | Sort-Object Name)
+        foreach ($e in $entries) {
+            $rel = if ($cur.Rel) { $cur.Rel + '/' + $e.Name } else { $e.Name }
+            if (($rel -split '/') -contains '..') { throw "-DriversPath contains a path traversal component: $rel" }
+            $isLink = [bool]$e.LinkType
+            $realPath = $e.FullName
+            $isDir = $e.PSIsContainer
+            if ($isLink) {
+                $realPath = Resolve-LinkTargetPath -Item $e
+                if (-not $realPath -or -not (Test-Path -LiteralPath $realPath)) { throw "-DriversPath contains a broken symlink: $rel" }
+                if (-not (Test-PathInside -Root $rootFull -Path $realPath)) { throw "-DriversPath contains a symlink that escapes the folder: $rel -> $(@($e.Target) -join ',')" }
+                $isDir = (Get-Item -LiteralPath $realPath -Force).PSIsContainer
+            }
+            elseif (($e.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -and ($PSVersionTable.PSVersion.Major -lt 6 -or $IsWindows)) {
+                throw "-DriversPath contains an unsupported reparse point: $rel"
+            }
+            if ($isDir) {
+                [void]$scan.Dirs.Add($rel)
+                $stack.Push(@{ Rel = $rel; Path = $realPath })
+            }
+            else {
+                $len = (Get-Item -LiteralPath $realPath -Force).Length
+                [void]$scan.Files.Add([pscustomobject]@{ Rel = $rel; Source = $realPath })
+                $scan.TotalBytes += $len
+                $ext = [System.IO.Path]::GetExtension($e.Name).ToLowerInvariant()
+                if ($ext -eq '.inf') { $scan.InfCount++ }
+                elseif ($script:DriverPayloadExtensions -notcontains $ext) { [void]$scan.Odd.Add($rel) }
+            }
+        }
+    }
+    return $scan
+}
+
+function Test-DriversPath {
+    if (-not $DriversPath) { return $null }
+    if (-not (Test-Path -LiteralPath $DriversPath)) { throw "-DriversPath folder not found: $DriversPath" }
+    if (-not (Test-Path -LiteralPath $DriversPath -PathType Container)) { throw "-DriversPath is not a folder: $DriversPath" }
+    $full = (Resolve-Path -LiteralPath $DriversPath).ProviderPath
+    $scan = Get-DriverFolderScan -Root $full
+    if ($scan.InfCount -eq 0) { throw "-DriversPath folder contains no .inf file: $full" }
+    if ($scan.Odd.Count -gt 0) {
+        $shown = (@($scan.Odd) | Select-Object -First 10) -join ', '
+        if ($scan.Odd.Count -gt 10) { $shown += ' ...' }
+        Write-Warn2 ("-DriversPath contains {0} file(s) that are not typical driver payloads: {1}" -f $scan.Odd.Count, $shown)
+    }
+    Write-Log ("Drivers folder OK: {0} .inf file(s), {1} file(s), {2} bytes in {3}" -f $scan.InfCount, $scan.Files.Count, $scan.TotalBytes, $full)
+    return $scan
+}
+
+function Copy-DriversToWinPEDriver {
+    param([string]$Work, $Scan)
+    if (-not $Scan) { return }
+    $dest = Join-Path $Work '$WinPEDriver$'
+    $existing = Find-ChildCaseInsensitive -Parent $Work -Name '$WinPEDriver$'
+    if ($existing) {
+        if (-not (Test-Path -LiteralPath $existing -PathType Container)) { throw '$WinPEDriver$ exists in the source ISO but is not a folder.' }
+        $dest = $existing
+        Write-Log 'Source ISO already has $WinPEDriver$; merging without deleting existing content.'
+    }
+    else {
+        New-Item -ItemType Directory -Path $dest -Force | Out-Null
+    }
+    foreach ($d in $Scan.Dirs) {
+        $p = Join-Path $dest ($d -replace '/', [string][System.IO.Path]::DirectorySeparatorChar)
+        if (-not (Test-Path -LiteralPath $p -PathType Container)) { New-Item -ItemType Directory -Path $p -Force | Out-Null }
+    }
+    foreach ($f in $Scan.Files) {
+        $p = Join-Path $dest ($f.Rel -replace '/', [string][System.IO.Path]::DirectorySeparatorChar)
+        if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force }
+        Copy-Item -LiteralPath $f.Source -Destination $p -Force
+    }
+    Write-Log ("Copied drivers to `$WinPEDriver`$: {0} .inf file(s), {1} file(s), {2} bytes" -f $Scan.InfCount, $Scan.Files.Count, $Scan.TotalBytes)
+}
+
+# ---------------------------------------------------------------------------
+# v1.2 feature 14: edition selection and optional single-edition trim.
+# ---------------------------------------------------------------------------
+
+function Find-Wimlib {
+    return (Find-OnPath 'wimlib-imagex')
+}
+
+function Invoke-Native {
+    param([string]$Exe, [string[]]$Arguments)
+    $out = & $Exe @Arguments 2>&1
+    return @{ Code = $LASTEXITCODE; Text = (($out | ForEach-Object { "$_" }) -join "`n") }
+}
+
+function ConvertFrom-WimXmlText {
+    param([string]$Text)
+    $i = $Text.IndexOf('<WIM')
+    if ($i -lt 0) { throw 'Could not read the WIM XML metadata.' }
+    $doc = New-Object System.Xml.XmlDocument
+    $doc.XmlResolver = $null
+    $doc.LoadXml($Text.Substring($i).Trim([char]0, [char]0xFEFF, [char]13, [char]10, [char]32))
+    return $doc
+}
+
+function Get-WimXmlDocument {
+    # Returns the WIM XML metadata (all images, or one image when -Index is given).
+    param([string]$Path, [int]$Index = 0)
+    $wimlib = Find-Wimlib
+    if ($wimlib) {
+        $a = @('info', $Path)
+        if ($Index -gt 0) { $a += [string]$Index }
+        $a += '--xml'
+        $tmp = [System.IO.Path]::GetTempFileName()
+        try {
+            $a2 = @('info', $Path)
+            if ($Index -gt 0) { $a2 += [string]$Index }
+            $a2 += @('--extract-xml', $tmp)
+            $r = Invoke-Native -Exe $wimlib -Arguments $a2
+            if ($r.Code -ne 0) { throw "wimlib-imagex info failed for $Path`: $($r.Text)" }
+            $bytes = [System.IO.File]::ReadAllBytes($tmp)
+            if ($bytes.Length -ge 2 -and (($bytes[0] -eq 0xFF -and $bytes[1] -eq 0xFE) -or ($bytes[0] -eq 0xFE -and $bytes[1] -eq 0xFF))) {
+                $text = [System.Text.Encoding]::Unicode.GetString($bytes)
+                if ($bytes[0] -eq 0xFE) { $text = [System.Text.Encoding]::BigEndianUnicode.GetString($bytes) }
+            }
+            else { $text = [System.Text.Encoding]::UTF8.GetString($bytes) }
+            return (ConvertFrom-WimXmlText -Text $text)
+        }
+        finally { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+    }
+    if (Get-Command 'Get-WindowsImage' -ErrorAction SilentlyContinue) {
+        # Build an equivalent XML document from Get-WindowsImage output.
+        $doc = New-Object System.Xml.XmlDocument
+        $root = $doc.CreateElement('WIM')
+        [void]$doc.AppendChild($root)
+        $imgs = @(Get-WindowsImage -ImagePath $Path -ErrorAction Stop)
+        foreach ($im in $imgs) {
+            if ($Index -gt 0 -and [int]$im.ImageIndex -ne $Index) { continue }
+            $detail = Get-WindowsImage -ImagePath $Path -Index ([int]$im.ImageIndex) -ErrorAction Stop
+            $imgEl = $doc.CreateElement('IMAGE')
+            $imgEl.SetAttribute('INDEX', [string]$detail.ImageIndex)
+            [void]$root.AppendChild($imgEl)
+            $add = {
+                param($parent, $name, $value)
+                if ($null -ne $value -and "$value" -ne '') {
+                    $el = $doc.CreateElement($name)
+                    $el.InnerText = "$value"
+                    [void]$parent.AppendChild($el)
+                }
+            }
+            & $add $imgEl 'NAME' $detail.ImageName
+            & $add $imgEl 'DESCRIPTION' $detail.ImageDescription
+            & $add $imgEl 'DIRCOUNT' $detail.DirectoryCount
+            & $add $imgEl 'FILECOUNT' $detail.FileCount
+            & $add $imgEl 'TOTALBYTES' $detail.ImageSize
+            $win = $doc.CreateElement('WINDOWS')
+            [void]$imgEl.AppendChild($win)
+            & $add $win 'EDITIONID' $detail.EditionId
+            & $add $win 'INSTALLATIONTYPE' $detail.InstallationType
+            & $add $win 'PRODUCTTYPE' $detail.ProductType
+            & $add $win 'ARCH' $detail.Architecture
+            $ver = $doc.CreateElement('VERSION')
+            [void]$win.AppendChild($ver)
+            if ($detail.Version) {
+                & $add $ver 'MAJOR' $detail.Version.Major
+                & $add $ver 'MINOR' $detail.Version.Minor
+                & $add $ver 'BUILD' $detail.Version.Build
+                & $add $ver 'SPBUILD' $detail.Version.Revision
+            }
+            $langs = $doc.CreateElement('LANGUAGES')
+            [void]$win.AppendChild($langs)
+            foreach ($l in @($detail.Languages)) { & $add $langs 'LANGUAGE' $l }
+            & $add $langs 'DEFAULT' $detail.DefaultLanguage
+        }
+        return $doc
+    }
+    throw '-Edition / -TrimEditions need the Get-WindowsImage cmdlet (Windows) or wimlib-imagex on PATH to read the image list.'
+}
+
+function Get-WimImageList {
+    param([string]$Path)
+    $doc = Get-WimXmlDocument -Path $Path
+    $list = @()
+    foreach ($img in $doc.DocumentElement.SelectNodes('IMAGE')) {
+        $nameNode = $img.SelectSingleNode('NAME')
+        $name = ''
+        if ($nameNode) { $name = $nameNode.InnerText }
+        $list += [pscustomobject]@{ Index = [int]$img.GetAttribute('INDEX'); Name = $name; Node = $img }
+    }
+    return $list
+}
+
+function Format-WimImageList {
+    param($List)
+    return ((@($List) | ForEach-Object { '{0}: {1}' -f $_.Index, $(if ($_.Name) { $_.Name } else { '(unnamed)' }) }) -join '; ')
+}
+
+function Resolve-EditionSelection {
+    param([string]$Path, [string]$Wanted)
+    $imgs = @(Get-WimImageList -Path $Path)
+    if ($imgs.Count -eq 0) { throw "No images found in $Path" }
+    $leaf = Split-Path -Leaf $Path
+    if ($Wanted -match '^[0-9]+$') {
+        $idx = [int]$Wanted
+        foreach ($im in $imgs) {
+            if ($im.Index -eq $idx) {
+                if (-not $im.Name) { throw "Image index $idx has no NAME, so /IMAGE/NAME cannot select it." }
+                return $im
+            }
+        }
+        throw "-Edition index $idx does not exist in $leaf. Available images: $(Format-WimImageList $imgs)"
+    }
+    $hits = @($imgs | Where-Object { [string]::Equals($_.Name, $Wanted, [System.StringComparison]::OrdinalIgnoreCase) })
+    if ($hits.Count -eq 1) { return $hits[0] }
+    if ($hits.Count -gt 1) { throw "-Edition '$Wanted' matches more than one image ($(@($hits | ForEach-Object { $_.Index }) -join ', ')); use a numeric index." }
+    throw "-Edition '$Wanted' was not found in $leaf. Available images: $(Format-WimImageList $imgs)"
+}
+
+function Get-WimMetadataFields {
+    param([System.Xml.XmlElement]$Image)
+    $fields = @{}
+    foreach ($tag in @('NAME', 'DESCRIPTION', 'DIRCOUNT', 'FILECOUNT', 'TOTALBYTES', 'HARDLINKBYTES', 'FLAGS', 'DISPLAYNAME', 'DISPLAYDESCRIPTION')) {
+        $el = $Image.SelectSingleNode($tag)
+        if ($el) { $fields[$tag] = $el.InnerText.Trim() }
+    }
+    $win = $Image.SelectSingleNode('WINDOWS')
+    if ($win) {
+        $walk = $null
+        $walk = {
+            param($node, $prefix)
+            foreach ($child in $node.ChildNodes) {
+                if ($child.NodeType -ne [System.Xml.XmlNodeType]::Element) { continue }
+                $p = $prefix + '/' + $child.Name
+                $hasElement = $false
+                foreach ($g in $child.ChildNodes) { if ($g.NodeType -eq [System.Xml.XmlNodeType]::Element) { $hasElement = $true; break } }
+                if ($hasElement) { & $walk $child $p }
+                else {
+                    $key = $p
+                    $n = 1
+                    while ($fields.ContainsKey($key)) { $n++; $key = "$p#$n" }
+                    $fields[$key] = $child.InnerText.Trim()
+                }
+            }
+        }
+        & $walk $win 'WINDOWS'
+    }
+    return $fields
+}
+
+function Get-WimDetailedEntries {
+    # Hashtable path -> signature, from wimlib-imagex dir --detailed.
+    param([string]$Wimlib, [string]$Path, [int]$Index)
+    $r = Invoke-Native -Exe $Wimlib -Arguments @('dir', $Path, [string]$Index, '--detailed')
+    if ($r.Code -ne 0) { throw "wimlib-imagex dir failed for $Path`: $($r.Text)" }
+    $entries = @{}
+    $cur = $null
+    foreach ($line in ($r.Text -split "`n")) {
+        $eq = $line.IndexOf('=')
+        if ($eq -lt 0) { continue }
+        $key = $line.Substring(0, $eq).Trim()
+        $val = $line.Substring($eq + 1).Trim()
+        if ($key -eq 'Full Path') {
+            $cur = $val
+            $entries[$cur] = @{ 'Full Path' = $val }
+        }
+        elseif ($null -ne $cur -and @('Attributes', 'Short Name', 'Link Group ID', 'Link Count', 'Hash', 'Uncompressed size') -contains $key) {
+            $k = $key
+            $n = 1
+            while ($entries[$cur].ContainsKey($k)) { $n++; $k = "$key#$n" }
+            $entries[$cur][$k] = $val
+        }
+    }
+    return $entries
+}
+
+function Get-MountedImageEntries {
+    # Fallback without wimlib: mount read-only and hash every file.
+    param([string]$Path, [int]$Index)
+    if (-not (Get-Command 'Mount-WindowsImage' -ErrorAction SilentlyContinue)) {
+        throw 'Trim verification needs wimlib-imagex or Mount-WindowsImage to compare file lists.'
+    }
+    $dir = Join-Path ([System.IO.Path]::GetTempPath()) ('win11macos-mnt-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    $entries = @{}
+    try {
+        Mount-WindowsImage -ImagePath $Path -Index $Index -Path $dir -ReadOnly -ErrorAction Stop | Out-Null
+        try {
+            foreach ($item in @(Get-ChildItem -LiteralPath $dir -Recurse -Force)) {
+                $rel = '/' + $item.FullName.Substring($dir.Length).TrimStart('\', '/').Replace('\', '/')
+                if ($item.PSIsContainer) { $entries[$rel] = 'dir' }
+                else { $entries[$rel] = ('file {0} {1}' -f $item.Length, (Get-Sha256 $item.FullName)) }
+            }
+        }
+        finally { Dismount-WindowsImage -Path $dir -ErrorAction SilentlyContinue | Out-Null }
+    }
+    finally { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue }
+    return $entries
+}
+
+function Test-TrimmedImage {
+    param([string]$Source, [int]$Index, [string]$Trimmed)
+    $problems = New-Object System.Collections.ArrayList
+    $dstImgs = @(Get-WimImageList -Path $Trimmed)
+    if ($dstImgs.Count -ne 1) { [void]$problems.Add("trimmed image contains $($dstImgs.Count) images, expected exactly 1") }
+    $srcImgs = @(Get-WimImageList -Path $Source | Where-Object { $_.Index -eq $Index })
+    if ($srcImgs.Count -ne 1) { [void]$problems.Add("source index $Index not found") }
+    if ($problems.Count -gt 0) { return @($problems) }
+    $a = Get-WimMetadataFields -Image $srcImgs[0].Node
+    $b = Get-WimMetadataFields -Image $dstImgs[0].Node
+    $keys = @(@($a.Keys) + @($b.Keys) | Sort-Object -Unique)
+    foreach ($k in $keys) {
+        $va = if ($a.ContainsKey($k)) { $a[$k] } else { '(absent)' }
+        $vb = if ($b.ContainsKey($k)) { $b[$k] } else { '(absent)' }
+        if ($va -cne $vb) { [void]$problems.Add("metadata $k differs: original '$va', trimmed '$vb'") }
+    }
+    $wimlib = Find-Wimlib
+    if ($wimlib) {
+        $la = Get-WimDetailedEntries -Wimlib $wimlib -Path $Source -Index $Index
+        $lb = Get-WimDetailedEntries -Wimlib $wimlib -Path $Trimmed -Index $dstImgs[0].Index
+        $sig = { param($h) (($h.Keys | Sort-Object | ForEach-Object { "$_=$($h[$_])" }) -join '|') }
+    }
+    else {
+        $la = Get-MountedImageEntries -Path $Source -Index $Index
+        $lb = Get-MountedImageEntries -Path $Trimmed -Index $dstImgs[0].Index
+        $sig = { param($h) [string]$h }
+    }
+    $missing = @($la.Keys | Where-Object { -not $lb.ContainsKey($_) } | Sort-Object)
+    $extra = @($lb.Keys | Where-Object { -not $la.ContainsKey($_) } | Sort-Object)
+    if ($missing.Count -gt 0) { [void]$problems.Add('files missing from trimmed image: ' + (($missing | Select-Object -First 10) -join ', ')) }
+    if ($extra.Count -gt 0) { [void]$problems.Add('extra files in trimmed image: ' + (($extra | Select-Object -First 10) -join ', ')) }
+    $diff = 0
+    foreach ($p in @($la.Keys | Where-Object { $lb.ContainsKey($_) } | Sort-Object)) {
+        if ((& $sig $la[$p]) -cne (& $sig $lb[$p])) {
+            $diff++
+            if ($diff -le 10) { [void]$problems.Add("file entry differs: $p") }
+        }
+    }
+    Write-Log ("Trim verification compared {0} metadata fields and {1} file entries." -f $keys.Count, $la.Count)
+    return @($problems)
+}
+
+function Test-WimSolid {
+    param([string]$Path)
+    $wimlib = Find-Wimlib
+    if ($wimlib) {
+        $r = Invoke-Native -Exe $wimlib -Arguments @('info', $Path, '--blobs')
+        return ($r.Text -match 'Solid resource')
+    }
+    return ([System.IO.Path]::GetExtension($Path) -ieq '.esd')
+}
+
+function Export-TrimmedImage {
+    param([string]$Work, [string]$InstallPath, [int]$Index, [string]$Name)
+    $dir = Split-Path -Parent $InstallPath
+    $leaf = Split-Path -Leaf $InstallPath
+    $tmp = Join-Path $dir ('.trim-' + $leaf)
+    if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force }
+    $before = (Get-Item -LiteralPath $InstallPath).Length
+    $isEsd = ($leaf -ieq 'install.esd')
+    $solid = Test-WimSolid -Path $InstallPath
+    $exported = $false
+
+    if (Get-Command 'Export-WindowsImage' -ErrorAction SilentlyContinue) {
+        try {
+            $params = @{ SourceImagePath = $InstallPath; SourceIndex = $Index; DestinationImagePath = $tmp; ErrorAction = 'Stop' }
+            if ($isEsd -or $solid) { $params['CompressionType'] = 'Recovery' }
+            Write-Log ("Trim: exporting only index {0} ('{1}') from {2} with Export-WindowsImage{3}" -f $Index, $Name, $leaf, $(if ($isEsd -or $solid) { ' (recovery compression, ESD)' } else { '' }))
+            Export-WindowsImage @params | Out-Null
+            $exported = $true
+        }
+        catch {
+            Write-Warn2 ("Export-WindowsImage failed: {0}" -f $_.Exception.Message)
+            if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force }
+        }
+    }
+    if (-not $exported) {
+        $wimlib = Find-Wimlib
+        if (-not $wimlib) { throw '-TrimEditions needs Export-WindowsImage (Windows DISM module) or wimlib-imagex on PATH.' }
+        $info = (Invoke-Native -Exe $wimlib -Arguments @('info', $InstallPath)).Text
+        $comp = ''
+        $chunk = ''
+        foreach ($line in ($info -split "`n")) {
+            if ($line -match '^Compression:\s*(.+?)\s*$') { $comp = $Matches[1] }
+            if ($line -match '^Chunk Size:\s*([0-9]+)') { $chunk = $Matches[1] }
+        }
+        $a = @('export', $InstallPath, [string]$Index, $tmp)
+        switch ($comp) {
+            'LZX' { $a += '--compress=LZX' }
+            'LZMS' { $a += '--compress=LZMS' }
+            'XPRESS' { $a += '--compress=XPRESS' }
+            'None' { $a += '--compress=none' }
+            default { Write-Warn2 "Unknown source compression '$comp'; keeping the wimlib default." }
+        }
+        if ($chunk) { $a += "--chunk-size=$chunk" }
+        if ($solid) {
+            $a += '--solid'
+            Write-Log "Trim: source $leaf is solid (ESD); the trimmed file stays solid."
+        }
+        Write-Log ("Trim: exporting only index {0} ('{1}') from {2} ({3} compression)" -f $Index, $Name, $leaf, $(if ($comp) { $comp } else { 'unknown' }))
+        $r = Invoke-Native -Exe $wimlib -Arguments $a
+        if ($r.Code -ne 0) { throw "wimlib-imagex export failed for $leaf`: $($r.Text)" }
+    }
+
+    # Test-only hook, documented for the test suite: damage the export on purpose.
+    if ($env:WIN11MACOS_TEST_CORRUPT_TRIM -eq '1') {
+        $wimlib = Find-Wimlib
+        if (-not $wimlib) { throw 'TEST ONLY: WIN11MACOS_TEST_CORRUPT_TRIM needs wimlib-imagex.' }
+        Write-Warn2 'TEST ONLY: WIN11MACOS_TEST_CORRUPT_TRIM=1 is set; damaging the trimmed image.'
+        $junk = Join-Path $Work '.trim-corrupt.txt'
+        [System.IO.File]::WriteAllText($junk, "corrupt`n")
+        $r = Invoke-Native -Exe $wimlib -Arguments @('update', $tmp, '1', "--command=add $junk /trim-corrupt.txt")
+        Remove-Item -LiteralPath $junk -Force -ErrorAction SilentlyContinue
+        if ($r.Code -ne 0) { throw 'Test corruption failed.' }
+    }
+
+    $problems = @(Test-TrimmedImage -Source $InstallPath -Index $Index -Trimmed $tmp)
+    if ($problems.Count -gt 0) {
+        foreach ($p in $problems) { Write-Warn2 "Trim verification: $p" }
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        throw "Trimmed $leaf does not match the original index $Index; build stopped."
+    }
+    Write-Log 'Trim verification passed: the exported image matches the original index.'
+    Move-Item -LiteralPath $tmp -Destination $InstallPath -Force
+    $after = (Get-Item -LiteralPath $InstallPath).Length
+    Write-Log ("Trim: {0} now has 1 image; size {1} -> {2} bytes (saved {3} bytes)." -f $leaf, $before, $after, ($before - $after))
+}
+
+function Set-EditionInUnattend {
+    param([string]$Path, [string]$Name)
+    $ns = 'urn:schemas-microsoft-com:unattend'
+    $wcm = 'http://schemas.microsoft.com/WMIConfig/2002/State'
+    $bytes = [System.IO.File]::ReadAllBytes($Path)
+    $bom = ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF)
+    $doc = New-Object System.Xml.XmlDocument
+    $doc.PreserveWhitespace = $true
+    $doc.XmlResolver = $null
+    $doc.Load($Path)
+    $nsm = New-Object System.Xml.XmlNamespaceManager($doc.NameTable)
+    $nsm.AddNamespace('u', $ns)
+    $nsm.AddNamespace('wcm', $wcm)
+    if (-not $doc.DocumentElement -or $doc.DocumentElement.LocalName -ne 'unattend' -or $doc.DocumentElement.NamespaceURI -ne $ns) {
+        throw 'Staged autounattend.xml root is not <unattend> in the unattend namespace.'
+    }
+    if ($doc.SelectNodes("//*[local-name()='ProductKey']").Count -gt 0) {
+        throw 'Staged autounattend.xml contains a ProductKey element; refusing to continue.'
+    }
+    $settings = $doc.SelectSingleNode("/u:unattend/u:settings[@pass='windowsPE']", $nsm)
+    if (-not $settings) { throw 'Staged autounattend.xml has no windowsPE pass.' }
+    $comp = $settings.SelectSingleNode("u:component[@name='Microsoft-Windows-Setup']", $nsm)
+    if (-not $comp) {
+        $comp = $doc.CreateElement('component', $ns)
+        $comp.SetAttribute('name', 'Microsoft-Windows-Setup')
+        $comp.SetAttribute('processorArchitecture', 'amd64')
+        $comp.SetAttribute('publicKeyToken', '31bf3856ad364e35')
+        $comp.SetAttribute('language', 'neutral')
+        $comp.SetAttribute('versionScope', 'nonSxS')
+        [void]$settings.AppendChild($comp)
+    }
+    if ($comp.SelectSingleNode('u:DiskConfiguration', $nsm)) {
+        throw 'Staged autounattend.xml defines DiskConfiguration; -Edition keeps disk selection interactive and will not combine with it.'
+    }
+    $childIndent = "`n      "
+    $imageInstall = $comp.SelectSingleNode('u:ImageInstall', $nsm)
+    if (-not $imageInstall) {
+        $imageInstall = $doc.CreateElement('ImageInstall', $ns)
+        # Schema order: ImageInstall comes before UpgradeData and UserData.
+        $before = $null
+        foreach ($c in $comp.ChildNodes) {
+            if ($c.NodeType -eq [System.Xml.XmlNodeType]::Element -and @('UpgradeData', 'UserData') -contains $c.LocalName) { $before = $c; break }
+        }
+        if ($before) {
+            [void]$comp.InsertBefore($imageInstall, $before)
+            [void]$comp.InsertBefore($doc.CreateWhitespace($childIndent), $before)
+        }
+        else {
+            [void]$comp.AppendChild($doc.CreateWhitespace($childIndent))
+            [void]$comp.AppendChild($imageInstall)
+            [void]$comp.AppendChild($doc.CreateWhitespace("`n    "))
+        }
+    }
+    $osImage = $imageInstall.SelectSingleNode('u:OSImage', $nsm)
+    if (-not $osImage) {
+        $osImage = $doc.CreateElement('OSImage', $ns)
+        [void]$imageInstall.AppendChild($doc.CreateWhitespace("`n        "))
+        [void]$imageInstall.AppendChild($osImage)
+        [void]$imageInstall.AppendChild($doc.CreateWhitespace("`n      "))
+    }
+    foreach ($forbidden in @('InstallTo', 'InstallToAvailablePartition')) {
+        if ($osImage.SelectSingleNode("u:$forbidden", $nsm)) {
+            throw "Staged autounattend.xml sets OSImage/$forbidden, which would automate disk selection; -Edition keeps it interactive."
+        }
+    }
+    $installFrom = $osImage.SelectSingleNode('u:InstallFrom', $nsm)
+    if (-not $installFrom) {
+        $installFrom = $doc.CreateElement('InstallFrom', $ns)
+        $firstEl = $null
+        foreach ($c in $osImage.ChildNodes) { if ($c.NodeType -eq [System.Xml.XmlNodeType]::Element) { $firstEl = $c; break } }
+        if ($firstEl) {
+            [void]$osImage.InsertBefore($installFrom, $firstEl)
+            [void]$osImage.InsertBefore($doc.CreateWhitespace("`n          "), $firstEl)
+        }
+        else {
+            [void]$osImage.AppendChild($doc.CreateWhitespace("`n          "))
+            [void]$osImage.AppendChild($installFrom)
+        }
+    }
+    $metas = @($installFrom.SelectNodes('u:MetaData', $nsm))
+    if ($metas.Count -gt 0) {
+        $meta = $metas[0]
+        for ($i = 1; $i -lt $metas.Count; $i++) { [void]$installFrom.RemoveChild($metas[$i]) }
+    }
+    else {
+        $meta = $doc.CreateElement('MetaData', $ns)
+        [void]$installFrom.AppendChild($doc.CreateWhitespace("`n            "))
+        [void]$installFrom.AppendChild($meta)
+        [void]$installFrom.AppendChild($doc.CreateWhitespace("`n          "))
+    }
+    [void]$meta.SetAttribute('action', $wcm, 'add')
+    $key = $meta.SelectSingleNode('u:Key', $nsm)
+    if (-not $key) {
+        $key = $doc.CreateElement('Key', $ns)
+        [void]$meta.AppendChild($doc.CreateWhitespace("`n              "))
+        [void]$meta.AppendChild($key)
+    }
+    $key.InnerText = '/IMAGE/NAME'
+    $value = $meta.SelectSingleNode('u:Value', $nsm)
+    if (-not $value) {
+        $value = $doc.CreateElement('Value', $ns)
+        [void]$meta.AppendChild($doc.CreateWhitespace("`n              "))
+        [void]$meta.AppendChild($value)
+        [void]$meta.AppendChild($doc.CreateWhitespace("`n            "))
+    }
+    $value.InnerText = $Name
+    $will = $osImage.SelectSingleNode('u:WillShowUI', $nsm)
+    if (-not $will) {
+        $will = $doc.CreateElement('WillShowUI', $ns)
+        $will.InnerText = 'OnError'
+        [void]$osImage.AppendChild($doc.CreateWhitespace("`n          "))
+        [void]$osImage.AppendChild($will)
+        [void]$osImage.AppendChild($doc.CreateWhitespace("`n        "))
+    }
+    elseif ($will.InnerText.Trim() -eq 'Never') {
+        throw 'Staged autounattend.xml sets OSImage/WillShowUI=Never, which would hide the disk selection UI.'
+    }
+
+    $ws = New-Object System.Xml.XmlWriterSettings
+    $ws.Encoding = New-Object System.Text.UTF8Encoding($bom)
+    $ws.Indent = $false
+    $writer = [System.Xml.XmlWriter]::Create($Path, $ws)
+    try { $doc.Save($writer) } finally { $writer.Dispose() }
+    Write-Log "Staged autounattend.xml selects edition /IMAGE/NAME = $Name (disk selection stays interactive)."
+}
+
+$exitCode = 0
+$driverScan = $null
+$editionName = ''
+try {
+    if ($TrimEditions -and -not $Edition) { throw '-TrimEditions needs -Edition <name|index>.' }
+    if ($PSBoundParameters.ContainsKey('Edition')) {
+        $Edition = $Edition.Trim()
+        if (-not $Edition) { throw '-Edition needs a non-empty name or index.' }
+    }
+    $driverScan = Test-DriversPath
+
+    if ($AgentControl -and $NoAgentControl) { throw 'Use either -AgentControl or -NoAgentControl, not both.' }
+
+    $InputIso = Resolve-FullPath $InputIso
+    if (-not (Test-Path -LiteralPath $InputIso -PathType Leaf)) { throw "Input ISO not found: $InputIso" }
+
+    if (-not $OutputIso) { $OutputIso = Join-Path $script:KitRoot 'artifacts\Win11-macOS-Edition.iso' }
+    $OutputIso = Resolve-FullPath $OutputIso
+    if ($OutputIso -ieq $InputIso) { throw 'Output must not overwrite the input ISO.' }
+    $outDir = Split-Path -Parent $OutputIso
+    if (-not (Test-Path -LiteralPath $outDir)) { New-Item -ItemType Directory -Path $outDir -Force | Out-Null }
+
+    if (-not $OverlayDir) { $OverlayDir = Join-Path $script:KitRoot 'iso-overlay' }
+    $OverlayDir = Resolve-FullPath $OverlayDir
+    if (-not (Test-Path -LiteralPath $OverlayDir -PathType Container)) { throw "Overlay directory not found: $OverlayDir" }
+
+    if ($Sha256) {
+        $actual = Get-Sha256 $InputIso
+        if ($actual -ne $Sha256.ToLowerInvariant()) { throw "Source ISO SHA-256 mismatch: expected $Sha256, got $actual" }
+        Write-Log 'Source ISO SHA-256 matches.'
+    }
+
+    $selected = Select-Engine -Requested $Engine
+    Write-Log ("Engine: {0} ({1})" -f $selected.Name, $selected.Path)
+
+    $script:Work = Join-Path ([System.IO.Path]::GetTempPath()) ('win11macos-build-' + [guid]::NewGuid().ToString('N'))
+    Expand-SourceIso -Iso $InputIso -Destination $script:Work
+
+    $install = Find-RelativeCaseInsensitive -Root $script:Work -RelativePath 'sources\install.wim'
+    if (-not $install) { $install = Find-RelativeCaseInsensitive -Root $script:Work -RelativePath 'sources\install.esd' }
+    if (-not $install) { throw 'Input is not a Windows installation ISO: sources\install.wim or sources\install.esd not found.' }
+    if (-not (Find-RelativeCaseInsensitive -Root $script:Work -RelativePath 'boot\etfsboot.com')) {
+        throw 'Input ISO is missing boot\etfsboot.com (BIOS boot image).'
+    }
+    if (-not (Find-RelativeCaseInsensitive -Root $script:Work -RelativePath 'efi\microsoft\boot\efisys.bin')) {
+        throw 'Input ISO is missing efi\microsoft\boot\efisys.bin (UEFI boot image).'
+    }
+    Write-Log ("Input looks like a Windows installation ISO ({0})." -f (Split-Path -Leaf $install))
+
+    $editionIndex = 0
+    if ($Edition) {
+        $sel = Resolve-EditionSelection -Path $install -Wanted $Edition
+        $editionIndex = [int]$sel.Index
+        $editionName = [string]$sel.Name
+        Write-Log ("Edition selected: index {0}, name '{1}' (from -Edition '{2}')." -f $editionIndex, $editionName, $Edition)
+        if ($TrimEditions) {
+            Export-TrimmedImage -Work $script:Work -InstallPath $install -Index $editionIndex -Name $editionName
+        }
+    }
+
+    if ($NoPrompt) {
+        $noPromptImage = Find-RelativeCaseInsensitive -Root $script:Work -RelativePath 'efi\microsoft\boot\efisys_noprompt.bin'
+        if (-not $noPromptImage) { throw '-NoPrompt requested but efi\microsoft\boot\efisys_noprompt.bin is not in the source ISO.' }
+        $script:EfiImageRel = 'efi\microsoft\boot\efisys_noprompt.bin'
+        Write-Log 'UEFI boot image: efisys_noprompt.bin (no prompt).'
+    }
+
+    Merge-Overlay -Work $script:Work -Overlay $OverlayDir
+    if ($Edition) { Set-EditionInUnattend -Path (Join-Path $script:Work 'autounattend.xml') -Name $editionName }
+    Copy-DriversToWinPEDriver -Work $script:Work -Scan $driverScan
+    Invoke-Repack -SelectedEngine $selected -Work $script:Work -Out $OutputIso
+
+    # Verification always runs; -Verify is kept for explicitness and compatibility.
+    $problems = Test-OutputIso -Out $OutputIso -ReferenceWork $script:Work -Overlay $OverlayDir -EngineName $selected.Name
+    if ($problems -gt 0) {
+        Remove-Item -LiteralPath $OutputIso -Force -ErrorAction SilentlyContinue
+        throw "Verification failed with $problems problem(s); output removed."
+    }
+    if ($Verify) { Write-Log 'Verification passed.' }
+
+    $sum = Get-Sha256 $OutputIso
+    Set-Content -LiteralPath ($OutputIso + '.sha256') -Value ("{0}  {1}" -f $sum, (Split-Path -Leaf $OutputIso)) -Encoding ASCII
+    Write-Log "Wrote $OutputIso"
+    Write-Log "SHA-256 $sum (saved to $OutputIso.sha256)"
+    Write-Log 'Done. Flash with Rufus/Ventoy or boot it in a VM.'
+}
+catch {
+    Write-Error ("[Build-Win11MacOSIso] ERROR: {0}" -f $_.Exception.Message) -ErrorAction Continue
+    $exitCode = 1
+}
+finally {
+    foreach ($iso in @($script:MountedImages)) {
+        Dismount-DiskImage -ImagePath $iso -ErrorAction SilentlyContinue | Out-Null
+    }
+    if ($script:Work -and (Test-Path -LiteralPath $script:Work)) {
+        Clear-ReadOnlyRecursive -Path $script:Work
+        Remove-Item -LiteralPath $script:Work -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+exit $exitCode
