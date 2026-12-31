@@ -92,11 +92,19 @@ try {
         $DriversPath = Join-Path $RepoRoot 'tests\fixtures\test-driver'
     }
 
+    function Read-BuilderSha256([string]$IsoFile) {
+        $sidecar = $IsoFile + '.sha256'
+        if (-not (Test-Path -LiteralPath $sidecar)) { throw "Missing builder SHA-256 sidecar: $sidecar" }
+        $line = (Get-Content -LiteralPath $sidecar -TotalCount 1).Trim()
+        if ($line -notmatch '^([0-9a-fA-F]{64})\s+') { throw "Invalid SHA-256 sidecar format in $sidecar" }
+        return $Matches[1].ToLowerInvariant()
+    }
+
     # Case 1: Standard oscdimg build
     $outStd = Join-Path $work 'out-std.iso'
     & $builder -InputIso $srcIso -OutputIso $outStd -Engine oscdimg -Verify
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $outStd)) { throw 'Standard oscdimg build failed' }
-    $lastHash = (Get-FileHash -LiteralPath $outStd -Algorithm SHA256).Hash.ToLowerInvariant()
+    $lastHash = Read-BuilderSha256 $outStd
     $cases += @{ name = ($CaseLabel + '_oscdimg_standard'); label = $CaseLabel; status = 'pass'; sha256 = $lastHash }
     Remove-Item -LiteralPath $outStd -Force -ErrorAction SilentlyContinue
 
@@ -104,7 +112,7 @@ try {
     $outEd = Join-Path $work 'out-edition-drivers.iso'
     & $builder -InputIso $srcIso -OutputIso $outEd -Engine oscdimg -Edition $Edition -DriversPath $DriversPath -Verify
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $outEd)) { throw 'Edition + DriversPath oscdimg build failed' }
-    $edHash = (Get-FileHash -LiteralPath $outEd -Algorithm SHA256).Hash.ToLowerInvariant()
+    $edHash = Read-BuilderSha256 $outEd
     $cases += @{ name = ($CaseLabel + '_oscdimg_edition_and_drivers'); label = $CaseLabel; status = 'pass'; edition = $Edition; sha256 = $edHash }
     # Static check on autounattend.xml inside the built ISO via Python helper
     $chkPy = Join-Path $RepoRoot 'tests\ci\check-edition-autounattend.py'
@@ -116,7 +124,7 @@ try {
     $outTrim = Join-Path $work 'out-trimmed.iso'
     & $builder -InputIso $srcIso -OutputIso $outTrim -Engine oscdimg -Edition $Edition -TrimEditions -Verify
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $outTrim)) { throw 'TrimEditions oscdimg build failed' }
-    $trimHash = (Get-FileHash -LiteralPath $outTrim -Algorithm SHA256).Hash.ToLowerInvariant()
+    $trimHash = Read-BuilderSha256 $outTrim
     $cases += @{ name = ($CaseLabel + '_oscdimg_trim_editions'); label = $CaseLabel; status = 'pass'; edition = $Edition; sha256 = $trimHash }
     Remove-Item -LiteralPath $outTrim -Force -ErrorAction SilentlyContinue
 

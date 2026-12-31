@@ -49,3 +49,28 @@ def test_stock_boot_prompt_detected(engine: str) -> None:
 def test_firmware_screen_is_not_disk_page() -> None:
     d = classify("vm-install-report-xorriso/vm-kit/screenshots/shot_001.ppm")
     assert d["screen"] != "disk-page"
+
+
+def test_oobe_privacy_classify_text() -> None:
+    from importlib.machinery import SourceFileLoader
+    det = SourceFileLoader("detect_setup_screen", str(DET)).load_module()
+    res = det.classify("Choose privacy settings for your device\nLocation Yes\nFind my device Yes\nDiagnostic data\nNext")
+    assert res["screen"] == "oobe-privacy"
+    assert det.classify("Is this the right country or region?\nUnited States")["screen"] == "oobe-region"
+    assert det.classify("Is this the right keyboard layout?\nUS")["screen"] == "oobe-keyboard"
+
+
+def test_oobe_privacy_detected_on_saved_981b973_screenshots() -> None:
+    base = Path("/workspace/isokit-ci/981b973")
+    if not base.is_dir() or shutil.which("tesseract") is None:
+        pytest.skip("981b973 screenshots not available")
+    for name in ("vm-xorriso-final.png", "vm-genisoimage-final.png"):
+        p = base / name
+        if not p.is_file():
+            pytest.skip(f"missing {p}")
+        proc = subprocess.run([sys.executable, str(DET), str(p)], capture_output=True, text=True, check=True)
+        d = json.loads(proc.stdout)
+        assert d["screen"] == "oobe-privacy", d
+        targets = d.get("oobe_targets") or {}
+        assert len(targets.get("toggles") or []) >= 2, targets
+        assert targets.get("action") is not None, targets

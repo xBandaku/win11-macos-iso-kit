@@ -326,6 +326,89 @@ exit "${DISM_MOCK_EXIT:-0}"
     }
     $script:UseMockWimlib = $false
 
+
+    # Fast 4MB buffered Get-Sha256 matches known SHA-256 vector.
+    $shaFile = Join-Path $TempDir 'sha-vec.txt'
+    [IO.File]::WriteAllText($shaFile, 'abc', (New-Object System.Text.UTF8Encoding($false)))
+    $gotSha = Get-Sha256 $shaFile
+    if ($gotSha -eq 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad') { Pass 'Get-Sha256 matches known SHA-256 vector' }
+    else { Fail 'Get-Sha256 matches known SHA-256 vector' $gotSha }
+
+    # Safe mount/dismount: verify Dismount-WindowsImage -Discard + Get-WindowsImage -Mounted check + corrupt cleanup on failure.
+    $script:MockMountedDirs = New-Object System.Collections.ArrayList
+    $script:MockDismountShouldFail = $false
+    $script:MockDismountLeavesMounted = $false
+    $script:MockCorruptCleanupCalled = 0
+    $script:MockLastMountDir = ''
+    function Mount-WindowsImage {
+        param([string]$ImagePath, [int]$Index, [string]$Path, [switch]$ReadOnly)
+        $script:MockLastMountDir = $Path
+        [void]$script:MockMountedDirs.Add($Path)
+        [IO.File]::WriteAllText((Join-Path $Path 'sample.txt'), 'hello', (New-Object System.Text.UTF8Encoding($false)))
+    }
+    function Get-WindowsImage {
+        param([switch]$Mounted)
+        if ($Mounted) {
+            return @($script:MockMountedDirs | ForEach-Object { [PSCustomObject]@{ Path = $_ } })
+        }
+        return @()
+    }
+    function Dismount-WindowsImage {
+        [CmdletBinding(DefaultParameterSetName = 'Discard')]
+        param(
+            [Parameter(Mandatory = $true)][string]$Path,
+            [Parameter(ParameterSetName = 'Discard', Mandatory = $true)][switch]$Discard,
+            [Parameter(ParameterSetName = 'Save', Mandatory = $true)][switch]$Save
+        )
+        if ($script:MockDismountShouldFail) { throw 'simulated dismount failure' }
+        if (-not $script:MockDismountLeavesMounted) {
+            $script:MockMountedDirs.Remove($Path)
+            Remove-Item -LiteralPath (Join-Path $Path 'sample.txt') -Force -ErrorAction SilentlyContinue
+        }
+    }
+    function Clear-WindowsCorruptMountPoint {
+        $script:MockCorruptCleanupCalled++
+    }
+
+    $entriesOk = Get-MountedImageEntries -Path (Join-Path $TempDir 'fake.wim') -Index 1
+    if ($entriesOk.ContainsKey('/sample.txt') -and -not (Test-Path -LiteralPath $script:MockLastMountDir)) {
+        Pass 'Get-MountedImageEntries dismounts cleanly and removes empty mount directory'
+    } else {
+        Fail 'Get-MountedImageEntries dismounts cleanly and removes empty mount directory' ("exists=" + (Test-Path -LiteralPath $script:MockLastMountDir))
+    }
+
+    # Simulate dismount failure: must run Clear-WindowsCorruptMountPoint, NOT delete mounted dir, and surface the error.
+    $script:MockDismountShouldFail = $true
+    $script:MockDismountLeavesMounted = $true
+    $script:MockCorruptCleanupCalled = 0
+    $dismountFailed = $false
+    $dismountMsg = ''
+    try {
+        $null = Get-MountedImageEntries -Path (Join-Path $TempDir 'fake.wim') -Index 1
+    } catch {
+        $dismountFailed = $true
+        $dismountMsg = $_.Exception.Message
+    }
+    $stillExists = (Test-Path -LiteralPath $script:MockLastMountDir)
+    if ($dismountFailed -and $dismountMsg -match 'Failed to dismount temporary image') {
+        Pass 'Get-MountedImageEntries surfaces dismount error when dismount fails'
+    } else {
+        Fail 'Get-MountedImageEntries surfaces dismount error when dismount fails' $dismountMsg
+    }
+    if ($script:MockCorruptCleanupCalled -ge 1) {
+        Pass 'Get-MountedImageEntries runs Clear-WindowsCorruptMountPoint on dismount failure'
+    } else {
+        Fail 'Get-MountedImageEntries runs Clear-WindowsCorruptMountPoint on dismount failure' 'cleanup not called'
+    }
+    if ($stillExists -and (Test-Path -LiteralPath (Join-Path $script:MockLastMountDir 'sample.txt'))) {
+        Pass 'Get-MountedImageEntries refuses to delete a still-mounted directory'
+    } else {
+        Fail 'Get-MountedImageEntries refuses to delete a still-mounted directory' 'mounted content was removed'
+    }
+    # Clean up the simulated mount dir after asserting it was preserved.
+    if ($stillExists) { Remove-Item -LiteralPath $script:MockLastMountDir -Recurse -Force -ErrorAction SilentlyContinue }
+    $script:MockMountedDirs.Clear()
+
     $env:PATH = $savedPath
 }
 finally {

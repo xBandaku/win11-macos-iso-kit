@@ -159,3 +159,15 @@ def test_diff_missing_file_fails(tmp_path: Path) -> None:
     )
     assert proc.returncode == 1
     assert json.loads(out.read_text(encoding="utf-8"))["status"] == "fail"
+
+
+def test_timeout_names_stuck_oobe_page() -> None:
+    status, reasons = verdict.judge(
+        timed_out=True,
+        qemu_exit=0,
+        setupcomplete=True,
+        first_logon=False,
+        oobe_stuck_page="oobe-privacy",
+    )
+    assert status == "fail"
+    assert any("oobe-privacy" in r for r in reasons), reasons

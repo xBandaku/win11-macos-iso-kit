@@ -84,7 +84,20 @@ function Resolve-FullPath {
 
 function Get-Sha256 {
     param([string]$Path)
-    return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $stream = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+    try {
+        $buf = New-Object byte[] (4 * 1024 * 1024)
+        while (($read = $stream.Read($buf, 0, $buf.Length)) -gt 0) {
+            [void]$sha.TransformBlock($buf, 0, $read, $null, 0)
+        }
+        [void]$sha.TransformFinalBlock($buf, 0, 0)
+        return ([System.BitConverter]::ToString($sha.Hash).Replace('-', '').ToLowerInvariant())
+    }
+    finally {
+        $stream.Dispose()
+        $sha.Dispose()
+    }
 }
 
 function Clear-ReadOnlyRecursive {
@@ -1224,8 +1237,53 @@ function Get-WimDetailedEntries {
     return $entries
 }
 
+function Test-WindowsImagePathMounted {
+    param([string]$MountDir)
+    $cmd = Get-Command 'Get-WindowsImage' -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $cmd -or -not $cmd.Parameters.ContainsKey('Mounted')) { return $false }
+    $target = [System.IO.Path]::GetFullPath($MountDir).TrimEnd('\', '/')
+    $mountedList = @()
+    try { $mountedList = @(Get-WindowsImage -Mounted -ErrorAction SilentlyContinue) } catch { return $false }
+    foreach ($m in $mountedList) {
+        if ($null -eq $m -or [string]::IsNullOrWhiteSpace([string]$m.Path)) { continue }
+        $mp = [System.IO.Path]::GetFullPath([string]$m.Path).TrimEnd('\', '/')
+        if ($mp.Equals($target, [System.StringComparison]::OrdinalIgnoreCase)) { return $true }
+    }
+    return $false
+}
+
+function Invoke-CorruptMountCleanup {
+    if (Get-Command 'Clear-WindowsCorruptMountPoint' -ErrorAction SilentlyContinue) {
+        try { Clear-WindowsCorruptMountPoint -ErrorAction SilentlyContinue | Out-Null } catch { $null = $_ }
+        return
+    }
+    $dism = Get-Command 'dism.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($dism) {
+        try { & $dism.Source '/Cleanup-Wim' 2>&1 | Out-Null } catch { $null = $_ }
+    }
+}
+
+function Dismount-MountedImageSafely {
+    param([string]$MountDir)
+    $dismountErr = $null
+    try {
+        Dismount-WindowsImage -Path $MountDir -Discard -ErrorAction Stop | Out-Null
+    }
+    catch {
+        $dismountErr = $_.Exception.Message
+    }
+    $stillMounted = Test-WindowsImagePathMounted -MountDir $MountDir
+    if ($dismountErr -or $stillMounted) {
+        Invoke-CorruptMountCleanup
+        $stillMounted = Test-WindowsImagePathMounted -MountDir $MountDir
+        $reason = if ($dismountErr) { $dismountErr } else { 'mount directory is still reported as mounted by Get-WindowsImage -Mounted' }
+        throw "Failed to dismount temporary image at '$MountDir' (stillMounted=$stillMounted): $reason"
+    }
+}
+
 function Get-MountedImageEntries {
-    # Fallback without wimlib: mount read-only and hash every file.
+    # Fallback without wimlib: mount read-only and hash every readable file.
+    # Never modifies ACLs or takes ownership of files inside the image.
     param([string]$Path, [int]$Index)
     if (-not (Get-Command 'Mount-WindowsImage' -ErrorAction SilentlyContinue)) {
         throw 'Trim verification needs wimlib-imagex or Mount-WindowsImage to compare file lists.'
@@ -1233,18 +1291,74 @@ function Get-MountedImageEntries {
     $dir = Join-Path ([System.IO.Path]::GetTempPath()) ('win11macos-mnt-' + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $dir -Force | Out-Null
     $entries = @{}
+    $mounted = $false
+    $dismountedCleanly = $false
+    $workErr = $null
     try {
         Mount-WindowsImage -ImagePath $Path -Index $Index -Path $dir -ReadOnly -ErrorAction Stop | Out-Null
-        try {
-            foreach ($item in @(Get-ChildItem -LiteralPath $dir -Recurse -Force)) {
-                $rel = '/' + $item.FullName.Substring($dir.Length).TrimStart('\', '/').Replace('\', '/')
-                if ($item.PSIsContainer) { $entries[$rel] = 'dir' }
-                else { $entries[$rel] = ('file {0} {1}' -f $item.Length, (Get-Sha256 $item.FullName)) }
+        $mounted = $true
+        $stack = New-Object 'System.Collections.Generic.Stack[string]'
+        $stack.Push($dir)
+        while ($stack.Count -gt 0) {
+            $cur = $stack.Pop()
+            $children = $null
+            try {
+                $children = [System.IO.Directory]::GetFileSystemEntries($cur)
+            }
+            catch [System.UnauthorizedAccessException] {
+                if ($cur -ne $dir) {
+                    $relCur = '/' + $cur.Substring($dir.Length).TrimStart('\', '/').Replace('\', '/')
+                    $entries[$relCur] = 'dir acl-restricted'
+                }
+                continue
+            }
+            foreach ($child in $children) {
+                $rel = '/' + $child.Substring($dir.Length).TrimStart('\', '/').Replace('\', '/')
+                $attrs = $null
+                try { $attrs = [System.IO.File]::GetAttributes($child) }
+                catch [System.UnauthorizedAccessException] {
+                    $entries[$rel] = 'acl-restricted'
+                    continue
+                }
+                $isReparse = (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
+                $isDir = (($attrs -band [System.IO.FileAttributes]::Directory) -ne 0)
+                if ($isDir) {
+                    $entries[$rel] = if ($isReparse) { 'dir reparse' } else { 'dir' }
+                    if (-not $isReparse) { $stack.Push($child) }
+                }
+                else {
+                    if ($isReparse) {
+                        $entries[$rel] = 'file reparse'
+                    }
+                    else {
+                        try {
+                            $fi = New-Object System.IO.FileInfo($child)
+                            $entries[$rel] = ('file {0} {1}' -f $fi.Length, (Get-Sha256 $child))
+                        }
+                        catch [System.UnauthorizedAccessException] {
+                            $entries[$rel] = 'file acl-restricted'
+                        }
+                    }
+                }
             }
         }
-        finally { Dismount-WindowsImage -Path $dir -Discard -ErrorAction SilentlyContinue | Out-Null }
     }
-    finally { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue }
+    catch {
+        $workErr = $_
+    }
+    finally {
+        if ($mounted) {
+            Dismount-MountedImageSafely -MountDir $dir
+            $dismountedCleanly = $true
+        }
+        if ((-not $mounted -or $dismountedCleanly) -and (Test-Path -LiteralPath $dir) -and -not (Test-WindowsImagePathMounted -MountDir $dir)) {
+            $remaining = @([System.IO.Directory]::GetFileSystemEntries($dir))
+            if ($remaining.Count -eq 0) {
+                Remove-Item -LiteralPath $dir -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+    if ($null -ne $workErr) { throw $workErr }
     return $entries
 }
 

@@ -150,6 +150,8 @@ qemu-system-x86_64 \
   "${STORAGE_ARGS[@]}" \
   -netdev "user,id=net0" \
   -device "e1000e,netdev=net0" \
+  -device "qemu-xhci" \
+  -device "usb-tablet" \
   -qmp "unix:${QMP_SOCK},server,nowait" \
   -qmp "unix:${QMP_EVENTS_SOCK},server,nowait" \
   2>"${OUT_DIR}/logs/qemu.stderr.log" &
@@ -231,6 +233,17 @@ elif cmd == "send-key-seq":
     sys.exit(0)
 elif cmd == "quit":
     msg = {"execute": "quit"}
+elif cmd == "click":
+    ax, ay = int(sys.argv[3]), int(sys.argv[4])
+    for evs in (
+        [{"type": "abs", "data": {"axis": "x", "value": ax}}, {"type": "abs", "data": {"axis": "y", "value": ay}}],
+        [{"type": "btn", "data": {"button": "left", "down": True}}],
+        [{"type": "btn", "data": {"button": "left", "down": False}}],
+    ):
+        s.sendall((json.dumps({"execute": "input-send-event", "arguments": {"events": evs}}) + "\n").encode())
+        s.recv(4096)
+    s.close()
+    sys.exit(0)
 elif cmd == "eject":
     # eject <id>: force-eject a CD identified by its -drive id.
     msg = {"execute": "eject", "arguments": {"device": sys.argv[3], "force": True}}
@@ -379,6 +392,63 @@ drive_disk_page() {
 }
 
 
+OOBE_PRIVACY_ATTEMPTS=0
+OOBE_MAX_ATTEMPTS=12
+LAST_OOBE_PAGE=""
+OOBE_STUCK_PAGE=""
+
+# Drive OOBE pages the kit intentionally leaves interactive (especially "Choose privacy
+# settings for your device"): turn every visible privacy toggle off (No), then click
+# Next/Accept using OCR-located coordinates over usb-tablet. Applied to both kit and baseline.
+drive_oobe_page() {
+  local png="$1" json screen shot_name
+  [[ -s "${png}" ]] || return 0
+  json="$(python3 "${SCRIPT_DIR}/detect-setup-screen.py" "${png}")"
+  screen="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("screen","other"))' "${json}")"
+  case "${screen}" in
+    oobe-privacy)
+      LAST_OOBE_PAGE="oobe-privacy"
+      if (( OOBE_PRIVACY_ATTEMPTS >= OOBE_MAX_ATTEMPTS )); then
+        log_action "OOBE privacy page still showing after ${OOBE_PRIVACY_ATTEMPTS} attempts; no more clicks"
+        return 0
+      fi
+      OOBE_PRIVACY_ATTEMPTS=$((OOBE_PRIVACY_ATTEMPTS + 1))
+      log_action "OOBE privacy attempt ${OOBE_PRIVACY_ATTEMPTS}: turning visible Yes toggles off and clicking Next/Accept"
+      while IFS=$'\t' read -r kind ax ay label; do
+        [[ -n "${kind}" ]] || continue
+        if [[ "${kind}" == "toggle" ]]; then
+          qmp click "${ax}" "${ay}" || log_action "WARN: QMP click toggle (${ax},${ay}) failed"
+          sleep 0.5
+        elif [[ "${kind}" == "action" ]]; then
+          sleep 0.5
+          qmp click "${ax}" "${ay}" || log_action "WARN: QMP click ${label} (${ax},${ay}) failed"
+        fi
+      done < <(python3 -c '
+import json, sys
+d = json.loads(sys.argv[1]).get("oobe_targets") or {}
+for t in d.get("toggles") or []:
+    print(f"toggle\t{int(t[0])}\t{int(t[1])}\tyes")
+a = d.get("action")
+if a:
+    print(f"action\t{int(a[0])}\t{int(a[1])}\t{d.get("action_label") or "primary"}")
+' "${json}")
+      sleep 5
+      shot_name="oobe-privacy-attempt-$(printf '%02d' "${OOBE_PRIVACY_ATTEMPTS}")"
+      snapshot "${shot_name}"
+      ;;
+    oobe-region|oobe-keyboard|oobe-eula)
+      LAST_OOBE_PAGE="${screen}"
+      log_action "OOBE page ${screen} detected; pressing ret"
+      qmp send-key ret || log_action "WARN: QMP send-key ret on ${screen} failed"
+      sleep 4
+      ;;
+    oobe-network|oobe-account)
+      LAST_OOBE_PAGE="${screen}"
+      log_action "OOBE page ${screen} detected"
+      ;;
+  esac
+}
+
 reset_count() {
   if [[ -f "${QMP_EVENTS}" ]]; then
     grep -c '^RESET$' "${QMP_EVENTS}" || true
@@ -506,6 +576,7 @@ while kill -0 "${QEMU_PID}" 2>/dev/null; do
     check_reboot_into_media "${OUT_DIR}/screenshots/shot_$(printf '%03d' "${SHOT}").png"
     if [[ "${REBOOT_INTO_MEDIA}" -eq 0 ]]; then
       drive_disk_page "${OUT_DIR}/screenshots/shot_$(printf '%03d' "${SHOT}").png"
+      drive_oobe_page "${OUT_DIR}/screenshots/shot_$(printf '%03d' "${SHOT}").png"
     fi
     if [[ "${REBOOT_INTO_MEDIA}" -eq 1 ]]; then
       break
@@ -530,6 +601,15 @@ if kill -0 "${QEMU_PID}" 2>/dev/null; then
   FINAL_PPM="${WORK}/shot_final.ppm"
   if qmp screendump "${FINAL_PPM}" && [[ -s "${FINAL_PPM}" ]]; then
     to_png "${FINAL_PPM}" "${OUT_DIR}/screenshots/shot_final.png" || echo "[vm-install:${LABEL}] WARN: PNG conversion failed for final shot"
+  fi
+  if [[ "${TIMED_OUT}" -eq 1 && -s "${OUT_DIR}/screenshots/shot_final.png" ]]; then
+    FINAL_INFO="$(screen_of "${OUT_DIR}/screenshots/shot_final.png")"
+    FINAL_SCREEN="${FINAL_INFO%% *}"
+    if [[ "${FINAL_SCREEN}" == oobe-* ]]; then
+      OOBE_STUCK_PAGE="${FINAL_SCREEN}"
+    elif [[ -n "${LAST_OOBE_PAGE}" ]]; then
+      OOBE_STUCK_PAGE="${LAST_OOBE_PAGE}"
+    fi
   fi
   qmp quit || kill "${QEMU_PID}" 2>/dev/null
 fi
@@ -634,6 +714,7 @@ python3 "${SCRIPT_DIR}/vm-verdict.py" \
   --expected-driver "${EXPECT_DRIVER}" \
   --driver-evidence "${DRIVER_EVIDENCE}" \
   --reboot-into-media "${REBOOT_INTO_MEDIA}" \
+  --oobe-stuck-page "${OOBE_STUCK_PAGE}" \
   --json-out "${VERDICT_JSON}" >/dev/null || VERDICT_RC=$?
 
 mkdir -p -- "$(dirname -- "${JSON_OUT}")"

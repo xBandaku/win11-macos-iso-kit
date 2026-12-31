@@ -37,12 +37,16 @@ def judge(
     expected_driver: str | None = None,
     driver_evidence: bool = False,
     reboot_into_media: bool = False,
+    oobe_stuck_page: str | None = None,
 ) -> tuple[str, list[str]]:
     reasons: list[str] = []
     if reboot_into_media:
         reasons.append("reboot-into-media: Setup rebooted into the installation media instead of the installed disk")
     if timed_out:
-        reasons.append("timeout: VM was stopped by the harness timeout before first-logon evidence appeared")
+        if oobe_stuck_page:
+            reasons.append(f"timeout: VM timed out stuck on OOBE page '{oobe_stuck_page}' before first-logon evidence appeared")
+        else:
+            reasons.append("timeout: VM was stopped by the harness timeout before first-logon evidence appeared")
     if qemu_exit not in (0,):
         reasons.append(f"qemu exited with status {qemu_exit}")
     if expected_driver and not driver_evidence:
@@ -80,6 +84,7 @@ def main() -> int:
     ap.add_argument("--expected-driver", default="")
     ap.add_argument("--driver-evidence", type=int, default=0)
     ap.add_argument("--reboot-into-media", type=int, default=0)
+    ap.add_argument("--oobe-stuck-page", default="")
     ap.add_argument("--json-out", type=Path, default=None, help="Optional path to write the verdict JSON")
     args = ap.parse_args()
 
@@ -91,6 +96,7 @@ def main() -> int:
         expected_driver=args.expected_driver or None,
         driver_evidence=bool(args.driver_evidence),
         reboot_into_media=bool(args.reboot_into_media),
+        oobe_stuck_page=(args.oobe_stuck_page or None),
     )
     payload = {"status": status, "reasons": reasons}
     if args.json_out:
