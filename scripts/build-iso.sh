@@ -388,6 +388,17 @@ def meta_fields(img):
         el = img.find(tag)
         if el is not None:
             fields[tag] = (el.text or "").strip()
+    # Normalize optional metadata identically on both sides, as the PowerShell
+    # builder does. Missing/empty on both sides is equal; present on one side only
+    # remains a mismatch.
+    for key in ("DESCRIPTION", "DIRCOUNT", "FILECOUNT", "TOTALBYTES",
+                "WINDOWS/INSTALLATIONTYPE", "WINDOWS/PRODUCTTYPE", "WINDOWS/VERSION/SPLEVEL"):
+        if key in fields and fields[key] == "":
+            del fields[key]
+    language_keys = [k for k in fields if k == "WINDOWS/LANGUAGES" or k.startswith("WINDOWS/LANGUAGES/")]
+    if not any(fields[k] for k in language_keys):
+        for k in language_keys:
+            del fields[k]
     return fields
 
 

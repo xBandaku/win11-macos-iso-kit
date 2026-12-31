@@ -794,8 +794,10 @@ function ConvertTo-ImageArchitecture {
 }
 
 function Get-ImageDefaultLanguage {
-    # DefaultLanguageIndex is required even when there is only one language.
-    # No fallback is used, so an unexpected provider shape fails instead of guessing.
+    # Null or empty Languages means no language metadata; the caller omits LANGUAGES.
+    # If exactly one language exists and the default index is missing or null, index 0
+    # is the only possible choice. Use it (the caller issues a warning), because real
+    # DISM data can be sparse. All other missing or invalid indexes fail.
     param([AllowNull()][object]$InputObject, [string]$Context = '')
     $languages = Get-ImageProp $InputObject 'Languages'
     $index = Get-ImageProp $InputObject 'DefaultLanguageIndex'
@@ -804,14 +806,16 @@ function Get-ImageDefaultLanguage {
         $indexText = '<missing>'
     }
     $errorText = "Install image$Context reported invalid language metadata: Languages=$(Format-ImageRawValue $languages), DefaultLanguageIndex=$indexText."
-    if ($null -eq $languages -or $languages -is [string] -or -not ($languages -is [System.Collections.IEnumerable])) {
+    if ($null -eq $languages) { return $null }
+    if ($languages -is [string] -or -not ($languages -is [System.Collections.IEnumerable])) {
         throw $errorText
     }
     $list = @($languages)
-    if ($list.Count -eq 0) { throw $errorText }
+    if ($list.Count -eq 0) { return $null }
     foreach ($language in $list) {
         if ($language -isnot [string] -or [string]::IsNullOrWhiteSpace($language)) { throw $errorText }
     }
+    if ($null -eq $index -and $list.Count -eq 1) { return [string]$list[0] }
     $integral = $index -is [byte] -or $index -is [sbyte] -or $index -is [int16] -or $index -is [uint16] -or
                 $index -is [int32] -or $index -is [uint32] -or $index -is [int64] -or $index -is [uint64]
     if (-not $integral) { throw $errorText }
@@ -830,6 +834,79 @@ function Add-NormalizedWimNumbers {
     }
     if ($Fields.ContainsKey('WINDOWS/ARCH') -and $Fields['WINDOWS/ARCH'] -ne '') {
         $Fields['WINDOWS/ARCH'] = ConvertTo-ImageArchitecture -Value $Fields['WINDOWS/ARCH'] -Context $context
+    }
+}
+
+function Write-ImageMetadataWarning {
+    param(
+        [string]$ImagePath,
+        [object]$ImageIndex,
+        [AllowEmptyString()][string]$ImageName,
+        [string]$Field,
+        [string]$Message
+    )
+    # A trimmed export lives beside the source as .trim-<file> and becomes index 1.
+    # Key by the normalized file, image name and field so repeated reads warn only once.
+    $full = [System.IO.Path]::GetFullPath($ImagePath)
+    $dir = [System.IO.Path]::GetDirectoryName($full)
+    $leaf = [System.IO.Path]::GetFileName($full)
+    if ($leaf.StartsWith('.trim-')) { $leaf = $leaf.Substring(6) }
+    $key = (Join-Path $dir $leaf) + '|' + $ImageName + '|' + $Field
+    if ($null -eq (Get-Variable -Name ImageMetadataWarnings -Scope Script -ValueOnly -ErrorAction SilentlyContinue)) {
+        $script:ImageMetadataWarnings = @{}
+    }
+    if ($script:ImageMetadataWarnings.ContainsKey($key)) { return }
+    $script:ImageMetadataWarnings[$key] = $true
+    $text = "Install image index $ImageIndex ('$ImageName'): $Message"
+    Write-Warning "[Build-Win11MacOSIso] $text"
+    Write-Log "WARNING: $text"
+}
+
+function Get-RequiredImageIdentity {
+    param(
+        [AllowNull()][object]$InputObject,
+        [string]$Name,
+        [string]$Context = ''
+    )
+    $value = Get-ImageProp $InputObject $Name -Required -Context $Context
+    if ($null -eq $value -or ([string]$value).Trim() -eq '') {
+        throw "Missing required image property '$Name'$Context; value is '$(Format-ImageRawValue $value)'."
+    }
+    return $value
+}
+
+function Get-OptionalImageProp {
+    # Optional metadata that is absent, null or empty is omitted after one warning.
+    # Numeric zero remains a valid value. Invalid non-empty values are rejected by the converters.
+    param(
+        [AllowNull()][object]$InputObject,
+        [string]$Name,
+        [string]$ImagePath,
+        [object]$ImageIndex,
+        [AllowEmptyString()][string]$ImageName
+    )
+    $value = Get-ImageProp $InputObject $Name
+    if ($null -eq $value -or ($value -is [string] -and $value -eq '')) {
+        Write-ImageMetadataWarning -ImagePath $ImagePath -ImageIndex $ImageIndex -ImageName $ImageName -Field $Name -Message "optional metadata '$Name' is missing; omitting it."
+        return $null
+    }
+    return $value
+}
+
+function Remove-EmptyOptionalWimFields {
+    # Apply identical normalization to both sides of trim verification.
+    # If an optional field is present on only one side, it remains a mismatch.
+    param([hashtable]$Fields)
+    foreach ($key in @('DESCRIPTION', 'DIRCOUNT', 'FILECOUNT', 'TOTALBYTES', 'WINDOWS/INSTALLATIONTYPE', 'WINDOWS/PRODUCTTYPE', 'WINDOWS/VERSION/SPLEVEL')) {
+        if ($Fields.ContainsKey($key) -and [string]$Fields[$key] -eq '') { $Fields.Remove($key) }
+    }
+    $languageKeys = @($Fields.Keys | Where-Object { $_ -eq 'WINDOWS/LANGUAGES' -or $_.StartsWith('WINDOWS/LANGUAGES/') })
+    $hasLanguage = $false
+    foreach ($key in $languageKeys) {
+        if ([string]$Fields[$key] -ne '') { $hasLanguage = $true }
+    }
+    if (-not $hasLanguage) {
+        foreach ($key in $languageKeys) { $Fields.Remove($key) }
     }
 }
 
@@ -879,6 +956,7 @@ function Get-WimXmlDocument {
             if ($detailIndex -ne $basicIndex) {
                 throw "Install image$context returned mismatched ImageIndex '$(Format-ImageRawValue $detailIndex)'."
             }
+            $imageName = [string](Get-RequiredImageIdentity $detail 'ImageName' -Context $context)
             $imgEl = $doc.CreateElement('IMAGE')
             $imgEl.SetAttribute('INDEX', $detailIndex)
             [void]$root.AppendChild($imgEl)
@@ -890,17 +968,17 @@ function Get-WimXmlDocument {
                     [void]$parent.AppendChild($el)
                 }
             }
-            & $add $imgEl 'NAME' (Get-ImageProp $detail 'ImageName' -Required -Context $context)
-            & $add $imgEl 'DESCRIPTION' (Get-ImageProp $detail 'ImageDescription' -Required -Context $context)
-            & $add $imgEl 'DIRCOUNT' (ConvertTo-ImageUInt64 -Value (Get-ImageProp $detail 'DirectoryCount' -Required -Context $context) -Field 'DirectoryCount' -Context $context)
-            & $add $imgEl 'FILECOUNT' (ConvertTo-ImageUInt64 -Value (Get-ImageProp $detail 'FileCount' -Required -Context $context) -Field 'FileCount' -Context $context)
-            & $add $imgEl 'TOTALBYTES' (ConvertTo-ImageUInt64 -Value (Get-ImageProp $detail 'ImageSize' -Required -Context $context) -Field 'ImageSize' -Context $context)
+            & $add $imgEl 'NAME' $imageName
+            & $add $imgEl 'DESCRIPTION' (Get-OptionalImageProp $detail 'ImageDescription' -ImagePath $Path -ImageIndex $selectedIndex -ImageName $imageName)
+            & $add $imgEl 'DIRCOUNT' (ConvertTo-ImageUInt64 -Value (Get-OptionalImageProp $detail 'DirectoryCount' -ImagePath $Path -ImageIndex $selectedIndex -ImageName $imageName) -Field 'DirectoryCount' -Context $context)
+            & $add $imgEl 'FILECOUNT' (ConvertTo-ImageUInt64 -Value (Get-OptionalImageProp $detail 'FileCount' -ImagePath $Path -ImageIndex $selectedIndex -ImageName $imageName) -Field 'FileCount' -Context $context)
+            & $add $imgEl 'TOTALBYTES' (ConvertTo-ImageUInt64 -Value (Get-OptionalImageProp $detail 'ImageSize' -ImagePath $Path -ImageIndex $selectedIndex -ImageName $imageName) -Field 'ImageSize' -Context $context)
             $win = $doc.CreateElement('WINDOWS')
             [void]$imgEl.AppendChild($win)
-            & $add $win 'EDITIONID' (Get-ImageProp $detail 'EditionId' -Required -Context $context)
-            & $add $win 'INSTALLATIONTYPE' (Get-ImageProp $detail 'InstallationType' -Required -Context $context)
-            & $add $win 'PRODUCTTYPE' (Get-ImageProp $detail 'ProductType' -Required -Context $context)
-            & $add $win 'ARCH' (ConvertTo-ImageArchitecture -Value (Get-ImageProp $detail 'Architecture' -Required -Context $context) -Context $context)
+            & $add $win 'EDITIONID' (Get-RequiredImageIdentity $detail 'EditionId' -Context $context)
+            & $add $win 'INSTALLATIONTYPE' (Get-OptionalImageProp $detail 'InstallationType' -ImagePath $Path -ImageIndex $selectedIndex -ImageName $imageName)
+            & $add $win 'PRODUCTTYPE' (Get-OptionalImageProp $detail 'ProductType' -ImagePath $Path -ImageIndex $selectedIndex -ImageName $imageName)
+            & $add $win 'ARCH' (ConvertTo-ImageArchitecture -Value (Get-RequiredImageIdentity $detail 'Architecture' -Context $context) -Context $context)
             $ver = $doc.CreateElement('VERSION')
             [void]$win.AppendChild($ver)
             $rawVersion = Get-ImageProp $detail 'Version'
@@ -909,14 +987,22 @@ function Get-WimXmlDocument {
             & $add $ver 'MINOR' $imageVersion.Minor
             & $add $ver 'BUILD' $imageVersion.Build
             & $add $ver 'SPBUILD' $imageVersion.Revision
-            & $add $ver 'SPLEVEL' (ConvertTo-ImageUInt64 -Value (Get-ImageProp $detail 'SPLevel') -Field 'SPLevel' -Context $context)
-            $languageContext = " index $selectedIndex ('$(Format-ImageRawValue $imageName)')"
+            & $add $ver 'SPLEVEL' (ConvertTo-ImageUInt64 -Value (Get-OptionalImageProp $detail 'SPLevel' -ImagePath $Path -ImageIndex $selectedIndex -ImageName $imageName) -Field 'SPLevel' -Context $context)
+            $languageContext = " index $selectedIndex ('$imageName')"
             $defaultLanguage = Get-ImageDefaultLanguage -InputObject $detail -Context $languageContext
-            $langs = $doc.CreateElement('LANGUAGES')
-            [void]$win.AppendChild($langs)
-            $imageLanguages = Get-ImageProp $detail 'Languages' -Required -Context $context
-            foreach ($l in $imageLanguages) { & $add $langs 'LANGUAGE' $l }
-            & $add $langs 'DEFAULT' $defaultLanguage
+            $languageValue = Get-ImageProp $detail 'Languages'
+            if ($null -eq $languageValue -or @($languageValue).Count -eq 0) {
+                Write-ImageMetadataWarning -ImagePath $Path -ImageIndex $selectedIndex -ImageName $imageName -Field 'Languages' -Message 'no language metadata; omitting LANGUAGES.'
+            }
+            else {
+                if ($null -eq (Get-ImageProp $detail 'DefaultLanguageIndex')) {
+                    Write-ImageMetadataWarning -ImagePath $Path -ImageIndex $selectedIndex -ImageName $imageName -Field 'DefaultLanguageIndex' -Message "DefaultLanguageIndex is missing; using the only language '$defaultLanguage'."
+                }
+                $langs = $doc.CreateElement('LANGUAGES')
+                [void]$win.AppendChild($langs)
+                foreach ($l in $languageValue) { & $add $langs 'LANGUAGE' $l }
+                & $add $langs 'DEFAULT' $defaultLanguage
+            }
         }
         return $doc
     }
@@ -1056,8 +1142,10 @@ function Test-TrimmedImage {
     Add-NormalizedWimVersion -Fields $a -Image $srcImgs[0].Node
     Add-NormalizedWimVersion -Fields $b -Image $dstImgs[0].Node
     # Both sides are read by the same provider (wimlib if present, otherwise DISM).
-    # Compare only fields that the active provider supplies identically on both sides;
-    # additional provider-specific fields are still checked if either side contains them.
+    # Optional fields missing on both sides compare equal. A field present on only
+    # one side is a real difference and fails verification.
+    Remove-EmptyOptionalWimFields -Fields $a
+    Remove-EmptyOptionalWimFields -Fields $b
     Add-NormalizedWimNumbers -Fields $a -Image $srcImgs[0].Node
     Add-NormalizedWimNumbers -Fields $b -Image $dstImgs[0].Node
     $keys = @(@($a.Keys) + @($b.Keys) | Sort-Object -Unique)

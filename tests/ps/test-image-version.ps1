@@ -60,6 +60,55 @@ if ($RunBuilder) {
         param([string]$ImagePath, [uint32]$Index, $ErrorAction)
         Add-Content -LiteralPath (Join-Path $env:VFIX_TMP 'calls.txt') -Value "Get-WindowsImage $ImagePath $Index"
         $trimmed = ((Split-Path -Leaf $ImagePath) -like '.trim-*')
+        if ($env:VFIX_SPARSE) {
+            $scenario = $env:VFIX_SPARSE
+            $homeDetail = New-MockDetailImage -Index 1 -Name 'Windows 11 Home'
+            $homeDetail.EditionId = 'Core'
+            $homeDetail.Languages = $null
+            $homeDetail.DefaultLanguageIndex = [int]0
+            $proDetail = New-MockDetailImage -Index 2 -Name 'Windows 11 Pro' -Case multi
+            if ($scenario -eq 'empty') { $homeDetail.Languages = [string[]]@() }
+            if ($scenario -eq 'all-optional') {
+                foreach ($f in @('ImageDescription', 'SPLevel', 'Languages', 'DefaultLanguageIndex', 'InstallationType', 'ProductType', 'DirectoryCount', 'FileCount', 'ImageSize')) {
+                    $homeDetail.PSObject.Properties.Remove($f)
+                }
+            }
+            if ($scenario -eq 'single-default') {
+                $proDetail.Languages = [string[]]@('en-US')
+                $proDetail.PSObject.Properties.Remove('DefaultLanguageIndex')
+            }
+            if ($scenario -eq 'range') { $proDetail.DefaultLanguageIndex = [int]5 }
+            if ($scenario -eq 'noninteger') { $proDetail.DefaultLanguageIndex = 'abc' }
+            if ($scenario -eq 'negative') { $proDetail.DefaultLanguageIndex = [int](-1) }
+            if ($scenario -eq 'multiple-missing') { $proDetail.PSObject.Properties.Remove('DefaultLanguageIndex') }
+            $images = @($homeDetail, $proDetail)
+            if ($trimmed) {
+                $exportedIndex = [int](Get-Content -LiteralPath (Join-Path $env:VFIX_TMP 'exports.txt') -TotalCount 1)
+                $exportedImage = @($images | Where-Object { $_.ImageIndex -eq $exportedIndex })[0]
+                $exportedImage.ImageIndex = [uint32]1
+                if ($scenario -eq 'trim-add-language') { $exportedImage.Languages = [string[]]@('en-US') }
+                if ($scenario -eq 'trim-remove-language') { $exportedImage.Languages = $null }
+                if ($scenario -eq 'trim-remove-count') { $exportedImage.FileCount = $null }
+                $images = @($exportedImage)
+            }
+            $side = if ($trimmed) { 'trimmed' } else { 'source' }
+            if (-not $PSBoundParameters.ContainsKey('Index')) {
+                Add-Content -LiteralPath (Join-Path $env:VFIX_TMP 'calls.txt') -Value "list: $side"
+                foreach ($d in $images) {
+                    $basic = New-MockBasicImage -Index $d.ImageIndex -Name $d.ImageName
+                    # The list form is less detailed; expose accidental use of its fields.
+                    $basic.ImageDescription = 'basic-list description'
+                    $basic
+                }
+                return
+            }
+            Add-Content -LiteralPath (Join-Path $env:VFIX_TMP 'calls.txt') -Value ("detail " + $side + ": $Index")
+            $d = @($images | Where-Object { $_.ImageIndex -eq $Index })[0]
+            if ($scenario -like 'missing-*' -and -not $trimmed -and $Index -eq 2) {
+                $d.PSObject.Properties.Remove($scenario.Substring(8))
+            }
+            return $d
+        }
         if (-not $PSBoundParameters.ContainsKey('Index')) {
             if ($trimmed) { return (New-MockBasicImage -Index 1 -Name 'Windows 11 Pro') }
             return @(
@@ -98,6 +147,7 @@ if ($RunBuilder) {
         DriversPath = (Join-Path $env:VFIX_TMP 'drivers')
     }
     if ($env:VFIX_TRIM -eq '1') { $builderArgs['TrimEditions'] = $true }
+    if ($env:VFIX_EDITION) { $builderArgs['Edition'] = $env:VFIX_EDITION }
     & $Builder @builderArgs
     exit $LASTEXITCODE
 }
@@ -228,13 +278,16 @@ Test-Case 'architecture names and numeric codes normalize consistently' {
 
 foreach ($caseInfo in @(
     @('range', 'Languages=[en-US], DefaultLanguageIndex=3'),
-    @('empty', 'Languages=[], DefaultLanguageIndex=0'),
-    @('missing', 'Languages=[en-US], DefaultLanguageIndex=<missing>')
+    @('multi-missing', 'Languages=[en-US, de-DE, fr-FR], DefaultLanguageIndex=<missing>')
 )) {
     $languageCase = $caseInfo[0]
     $expectedError = $caseInfo[1]
     Test-Case "language metadata case '$languageCase' throws a clear error" {
         $d = New-MockDetailImage -Index 6 -Name 'Windows 11 Pro' -Case $languageCase
+        if ($languageCase -eq 'multi-missing') {
+            $d = New-MockDetailImage -Index 6 -Name 'Windows 11 Pro' -Case multi
+            $d.PSObject.Properties.Remove('DefaultLanguageIndex')
+        }
         $message = ''
         try { $null = New-TestImageDoc -Details @($d) } catch { $message = $_.Exception.Message }
         $expected = "Install image index 6 ('Windows 11 Pro') reported invalid language metadata: $expectedError."
@@ -243,7 +296,7 @@ foreach ($caseInfo in @(
 }
 
 Test-Case 'invalid and negative language indexes and missing properties fail clearly' {
-    foreach ($badIndex in @(-1, $null, '0', $false, 0.5)) {
+    foreach ($badIndex in @(-1, '0', $false, 0.5)) {
         $d = New-MockDetailImage -Index 6 -Name 'Windows 11 Pro'
         $d.DefaultLanguageIndex = $badIndex
         $message = ''
@@ -276,7 +329,7 @@ function Get-DismPropertyGuardErrors {
     $body = $functions[0]
 
     $accessors = @($body.FindAll({
-        param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Get-ImageProp'
+        param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -in @('Get-ImageProp', 'Get-RequiredImageIdentity', 'Get-OptionalImageProp')
     }, $true))
     if ($accessors.Count -eq 0) { [void]$problems.Add('no safe image property reads found') }
     foreach ($cmd in $accessors) {
@@ -289,6 +342,14 @@ function Get-DismPropertyGuardErrors {
         }
         elseif ($object -eq '$detail') {
             if ($detailAllow -notcontains $property) { [void]$problems.Add("undocumented detailed property: $property") }
+            $required = @('ImageIndex', 'ImageName', 'EditionId', 'Architecture', 'Version')
+            $optional = @('ImageDescription', 'SPLevel', 'Languages', 'DefaultLanguageIndex', 'InstallationType', 'ProductType', 'DirectoryCount', 'FileCount', 'ImageSize')
+            if ($cmd.GetCommandName() -eq 'Get-RequiredImageIdentity' -and $required -notcontains $property) {
+                [void]$problems.Add("optional property read as required identity: $property")
+            }
+            if ($cmd.GetCommandName() -eq 'Get-OptionalImageProp' -and $optional -notcontains $property) {
+                [void]$problems.Add("property read as optional against metadata policy: $property")
+            }
         }
         else { [void]$problems.Add("unrecognized DISM object: $($cmd.Extent.Text)"); }
     }
@@ -309,11 +370,170 @@ Test-Case 'static guard allows only documented DISM properties through safe acce
     $text = [System.IO.File]::ReadAllText((Resolve-Path -LiteralPath $Builder).Path)
     $errors = @(Get-DismPropertyGuardErrors -Text $text)
     if ($errors.Count -gt 0) { throw ($errors -join '; ') }
-    $needle = "Get-ImageProp " + '$detail' + " 'EditionId'"
-    $badText = $text.Replace($needle, ("Get-ImageProp " + '$detail' + " 'DefaultLanguage'"))
+    $needle = "Get-RequiredImageIdentity " + '$detail' + " 'EditionId'"
+    $badText = $text.Replace($needle, ("Get-RequiredImageIdentity " + '$detail' + " 'DefaultLanguage'"))
     if (@(Get-DismPropertyGuardErrors -Text $badText).Count -eq 0) { throw 'guard did not detect an undocumented property' }
     $badText = $text.Replace($needle, ('(' + '$detail.DefaultLanguage' + ')'))
     if (@(Get-DismPropertyGuardErrors -Text $badText).Count -eq 0) { throw 'guard did not detect a direct property read' }
+    $optionalNeedle = "Get-OptionalImageProp " + '$detail' + " 'DirectoryCount'"
+    $badText = $text.Replace($optionalNeedle, ("Get-OptionalImageProp " + '$detail' + " 'DefaultLanguage'"))
+    if (@(Get-DismPropertyGuardErrors -Text $badText).Count -eq 0) { throw 'guard did not detect an undocumented optional property' }
+}
+
+function Invoke-WithMetadataWarnings {
+    param([scriptblock]$Body)
+    $script:ImageMetadataWarnings = @{}
+    $script:metadataWarnings = New-Object System.Collections.ArrayList
+    function Write-Warning {
+        param([string]$Message)
+        [void]$script:metadataWarnings.Add($Message)
+    }
+    function Write-Log { param([string]$Message) }
+    & $Body
+}
+
+function New-SparsePair {
+    param([string]$Missing = 'null')
+    $homeImage = New-MockDetailImage -Index 1 -Name 'Windows 11 Home'
+    $homeImage.EditionId = 'Core'
+    if ($Missing -eq 'empty') { $homeImage.Languages = [string[]]@() }
+    else { $homeImage.Languages = $null }
+    $homeImage.DefaultLanguageIndex = [int]0
+    $second = New-MockDetailImage -Index 2 -Name 'Windows 11 Pro'
+    return @($homeImage, $second)
+}
+
+foreach ($missingKind in @('null', 'empty')) {
+    $kind = $missingKind
+    Test-Case "Languages $kind omits LANGUAGES and warns; other images keep languages" {
+        Invoke-WithMetadataWarnings {
+            $images = @(New-SparsePair -Missing $kind)
+            $doc = New-TestImageDoc -Details $images
+            $homeNode = $doc.DocumentElement.SelectSingleNode("IMAGE[@INDEX='1']")
+            $proNode = $doc.DocumentElement.SelectSingleNode("IMAGE[@INDEX='2']")
+            if ($null -eq $homeNode -or $null -ne $homeNode.SelectSingleNode('WINDOWS/LANGUAGES')) { throw 'Home LANGUAGES element was not omitted' }
+            if ($proNode.SelectSingleNode('WINDOWS/LANGUAGES/DEFAULT').InnerText -cne 'en-US') { throw 'second image lost its language' }
+            $null = New-TestImageDoc -Details $images
+            $w = @($script:metadataWarnings)
+            if ($w.Count -ne 1 -or $w[0] -notlike "*index 1 ('Windows 11 Home')*no language metadata*") {
+                throw ('unexpected warnings: ' + ($w -join ' | '))
+            }
+        }
+    }
+}
+
+foreach ($corrupt in @(
+    @('out of range', 5),
+    @('non-integer', 'abc'),
+    @('negative', -1)
+)) {
+    $corruptName = $corrupt[0]
+    $corruptValue = $corrupt[1]
+    Test-Case "multiple languages with $corruptName default index fail" {
+        $d = New-MockDetailImage -Index 2 -Name 'Windows 11 Pro' -Case multi
+        $d.DefaultLanguageIndex = $corruptValue
+        $message = ''
+        try { $null = New-TestImageDoc -Details @($d) } catch { $message = $_.Exception.Message }
+        if ($message -notlike "Install image index 2 ('Windows 11 Pro') reported invalid language metadata:*") { throw "unexpected result: $message" }
+    }
+}
+
+Test-Case 'missing default language index falls back only for a single language' {
+    Invoke-WithMetadataWarnings {
+        $d = New-MockDetailImage -Index 2 -Name 'Windows 11 Pro' -Case missing
+        $doc = New-TestImageDoc -Details @($d)
+        if ($doc.DocumentElement.SelectSingleNode('IMAGE/WINDOWS/LANGUAGES/DEFAULT').InnerText -cne 'en-US') { throw 'single-language fallback failed' }
+        if (@($script:metadataWarnings).Count -ne 1 -or $script:metadataWarnings[0] -notlike '*DefaultLanguageIndex is missing*') { throw 'fallback warning missing' }
+        $d = New-MockDetailImage -Index 2 -Name 'Windows 11 Pro' -Case multi
+        $d.PSObject.Properties.Remove('DefaultLanguageIndex')
+        $message = ''
+        try { $null = New-TestImageDoc -Details @($d) } catch { $message = $_.Exception.Message }
+        if ($message -notlike '*reported invalid language metadata*') { throw "multiple languages without a default index did not fail: $message" }
+    }
+}
+
+foreach ($identityField in @('ImageName', 'EditionId', 'Architecture', 'Version')) {
+    $field = $identityField
+    Test-Case "missing identity field $field fails with a clear error" {
+        foreach ($remove in @($true, $false)) {
+            $d = New-MockDetailImage -Index 2 -Name 'Windows 11 Pro'
+            function Find-Wimlib { return $null }
+            $script:identityImage = $d
+            function Get-WindowsImage {
+                param([string]$ImagePath, [uint32]$Index, $ErrorAction)
+                if (-not $PSBoundParameters.ContainsKey('Index')) { return (New-MockBasicImage -Index 2 -Name 'Windows 11 Pro') }
+                return $script:identityImage
+            }
+            if ($remove) { $d.PSObject.Properties.Remove($field) } else { $d.$field = $null }
+            $message = ''
+            try { $null = Get-WimXmlDocument -Path 'mock.wim' } catch { $message = $_.Exception.Message }
+            if ($field -eq 'Version') {
+                if ($message -notlike "Install image index 2 ('Windows 11 Pro') reported an unparseable Version '<null>'*") { throw "unexpected result: $message" }
+            }
+            else {
+                if ($message -notlike "Missing required image property '$field' for image index 2*") { throw "unexpected result: $message" }
+            }
+        }
+    }
+}
+
+Test-Case 'missing optional fields warn once each and are omitted' {
+    Invoke-WithMetadataWarnings {
+        $d = New-MockDetailImage -Index 2 -Name 'Windows 11 Pro'
+        $map = [ordered]@{
+            ImageDescription = 'DESCRIPTION'; SPLevel = 'WINDOWS/VERSION/SPLEVEL'
+            InstallationType = 'WINDOWS/INSTALLATIONTYPE'; ProductType = 'WINDOWS/PRODUCTTYPE'
+            DirectoryCount = 'DIRCOUNT'; FileCount = 'FILECOUNT'; ImageSize = 'TOTALBYTES'
+        }
+        foreach ($f in $map.Keys) { $d.PSObject.Properties.Remove($f) }
+        $doc = New-TestImageDoc -Details @($d)
+        $null = New-TestImageDoc -Details @($d)
+        foreach ($x in $map.Values) {
+            if ($null -ne $doc.DocumentElement.SelectSingleNode("IMAGE/$x")) { throw "missing field $x was written" }
+        }
+        if (@($script:metadataWarnings).Count -ne $map.Count) { throw ('unexpected warnings: ' + (@($script:metadataWarnings) -join ' | ')) }
+    }
+}
+
+function Invoke-SparseTrim {
+    param([object]$SourceDetail, [object]$TargetDetail)
+    $script:trimSource = $SourceDetail
+    $script:trimTarget = $TargetDetail
+    function Find-Wimlib { return $null }
+    function Write-Warning { param([string]$Message) }
+    function Write-Log { param([string]$Message) }
+    function Get-WindowsImage {
+        param([string]$ImagePath, [uint32]$Index, $ErrorAction)
+        $d = if ((Split-Path -Leaf $ImagePath) -like '.trim-*') { $script:trimTarget } else { $script:trimSource }
+        if (-not $PSBoundParameters.ContainsKey('Index')) { return (New-MockBasicImage -Index $d.ImageIndex -Name $d.ImageName) }
+        return $d
+    }
+    function Mount-WindowsImage { param([string]$ImagePath, [int]$Index, [string]$Path, [switch]$ReadOnly, $ErrorAction) }
+    function Dismount-WindowsImage { param([string]$Path, $ErrorAction) }
+    return @(Test-TrimmedImage -Source 'mock.wim' -Index 1 -Trimmed '.trim-mock.wim')
+}
+
+Test-Case 'trim comparison treats missing languages equally and rejects one-sided languages' {
+    $src = @(New-SparsePair)[0]
+    $dst = New-MockDetailImage -Index 1 -Name 'Windows 11 Home'
+    $dst.EditionId = 'Core'
+    $dst.Languages = [string[]]@()
+    $problems = @(Invoke-SparseTrim -SourceDetail $src -TargetDetail $dst)
+    if ($problems.Count -ne 0) { throw ('both sides missing did not match: ' + ($problems -join ' | ')) }
+
+    $dst.Languages = [string[]]@('en-US')
+    $problems = @(Invoke-SparseTrim -SourceDetail $src -TargetDetail $dst)
+    if (($problems -join ' | ') -notlike '*WINDOWS/LANGUAGES*differs*') { throw 'one-sided exported languages were not rejected' }
+    $problems = @(Invoke-SparseTrim -SourceDetail $dst -TargetDetail $src)
+    if (($problems -join ' | ') -notlike '*WINDOWS/LANGUAGES*differs*') { throw 'one-sided source languages were not rejected' }
+
+    $dst.Languages = $null
+    $src.FileCount = $null
+    $problems = @(Invoke-SparseTrim -SourceDetail $src -TargetDetail $dst)
+    if (($problems -join ' | ') -notlike '*FILECOUNT differs*') { throw 'one-sided file count was not rejected' }
+    $dst.FileCount = $null
+    $problems = @(Invoke-SparseTrim -SourceDetail $src -TargetDetail $dst)
+    if ($problems.Count -ne 0) { throw ('both sides missing file count did not match: ' + ($problems -join ' | ')) }
 }
 
 # Run the complete builder in a child process with Windows DISM cmdlets mocked.
@@ -325,7 +545,7 @@ if (-not $TempDir) {
 }
 $root = Join-Path $TempDir 'version-mock'
 $savedEnv = @{}
-foreach ($key in @('PATH', 'VFIX_TMP', 'VFIX_VERSION', 'VFIX_TRIM_VERSION', 'VFIX_NULL', 'VFIX_TRIM', 'VFIX_LANG_CASE', 'VFIX_TRIM_LANG_MISMATCH')) {
+foreach ($key in @('PATH', 'VFIX_TMP', 'VFIX_VERSION', 'VFIX_TRIM_VERSION', 'VFIX_NULL', 'VFIX_TRIM', 'VFIX_LANG_CASE', 'VFIX_TRIM_LANG_MISMATCH', 'VFIX_SPARSE', 'VFIX_EDITION')) {
     $savedEnv[$key] = [Environment]::GetEnvironmentVariable($key)
 }
 
@@ -430,6 +650,97 @@ exit 42
         $env:VFIX_TRIM_LANG_MISMATCH = ''
         if ($r.Code -eq 0 -or (Test-Path -LiteralPath (Join-Path $root 'captured')) -or $r.Log -notmatch 'WINDOWS/LANGUAGES/DEFAULT differs') {
             throw ('changed default language was not rejected:' + [Environment]::NewLine + $r.Log)
+        }
+    }
+    function Invoke-SparseBuild {
+        param([string]$Edition = 'Windows 11 Home', [string]$Scenario = 'null')
+        $exports = Join-Path $root 'exports.txt'
+        if (Test-Path -LiteralPath $exports) { Remove-Item -LiteralPath $exports -Force }
+        $env:VFIX_SPARSE = $Scenario
+        $env:VFIX_EDITION = $Edition
+        try { return (Invoke-MockBuild -Trim) }
+        finally { $env:VFIX_SPARSE = ''; $env:VFIX_EDITION = '' }
+    }
+
+    function Assert-SparseCaptured {
+        param($Result, [string]$Edition, [int]$Index)
+        $captured = Join-Path $root 'captured'
+        if (-not (Test-Path -LiteralPath $captured)) { throw ('builder did not reach oscdimg.exe:' + [Environment]::NewLine + $Result.Log) }
+        if (-not (Test-Path -LiteralPath (Join-Path $captured '$WinPEDriver$/net/net.inf'))) { throw 'driver was not copied' }
+        [xml]$xml = Get-Content -LiteralPath (Join-Path $captured 'autounattend.xml') -Raw
+        $values = @($xml.SelectNodes("//*[local-name()='ImageInstall']//*[local-name()='MetaData']/*[local-name()='Value']") | ForEach-Object { $_.InnerText })
+        if ($values -notcontains $Edition) { throw ('unattend does not select ' + $Edition + ': ' + ($values -join ', ')) }
+        if ($Result.Log -notmatch 'Trim verification passed') { throw ('trim verification did not pass:' + [Environment]::NewLine + $Result.Log) }
+        $exported = @(Get-Content -LiteralPath (Join-Path $root 'exports.txt'))
+        if ($exported.Count -ne 1 -or $exported[0] -ne [string]$Index) { throw ('wrong exported index: ' + ($exported -join ', ')) }
+        $calls = Get-Content -LiteralPath (Join-Path $root 'calls.txt') -Raw
+        foreach ($prefix in @('list:', 'detail source:', 'detail trimmed:')) {
+            if (-not $calls.Contains($prefix)) { throw "missing provider call: $prefix" }
+        }
+    }
+
+    function Assert-SparseWarning {
+        param($Result, [string]$Text)
+        $lines = @($Result.Log -split '\r?\n')
+        $warnings = @($lines | Where-Object { $_ -match '^WARNING: \[Build-Win11MacOSIso\]' -and $_.Contains($Text) })
+        $logs = @($lines | Where-Object { $_ -match '^\[Build-Win11MacOSIso\] WARNING:' -and $_.Contains($Text) })
+        if ($warnings.Count -ne 1 -or $logs.Count -ne 1) {
+            throw ("expected one warning and one log containing '$Text'; got $($warnings.Count) and $($logs.Count):" + [Environment]::NewLine + $Result.Log)
+        }
+    }
+
+    foreach ($sparseKind in @('null', 'empty')) {
+        foreach ($sparseEdition in @('Windows 11 Home', 'Windows 11 Pro')) {
+            $sk = $sparseKind
+            $se = $sparseEdition
+            Test-Case "mocked trim with Languages $sk selects $se and reaches oscdimg" {
+                $r = Invoke-SparseBuild -Edition $se -Scenario $sk
+                $idx = if ($se -eq 'Windows 11 Home') { 1 } else { 2 }
+                Assert-SparseCaptured -Result $r -Edition $se -Index $idx
+                Assert-SparseWarning -Result $r -Text "index 1 ('Windows 11 Home'): no language metadata; omitting LANGUAGES."
+            }
+        }
+    }
+
+    Test-Case 'mocked full build with missing optional metadata warns and continues' {
+        $r = Invoke-SparseBuild -Edition 'Windows 11 Home' -Scenario 'all-optional'
+        Assert-SparseCaptured -Result $r -Edition 'Windows 11 Home' -Index 1
+        foreach ($f in @('ImageDescription', 'SPLevel', 'InstallationType', 'ProductType', 'DirectoryCount', 'FileCount', 'ImageSize')) {
+            Assert-SparseWarning -Result $r -Text "index 1 ('Windows 11 Home'): optional metadata '$f' is missing; omitting it."
+        }
+        Assert-SparseWarning -Result $r -Text "index 1 ('Windows 11 Home'): no language metadata; omitting LANGUAGES."
+    }
+
+    Test-Case 'mocked full build accepts a single language without a default index' {
+        $r = Invoke-SparseBuild -Edition 'Windows 11 Pro' -Scenario 'single-default'
+        Assert-SparseCaptured -Result $r -Edition 'Windows 11 Pro' -Index 2
+        Assert-SparseWarning -Result $r -Text "index 2 ('Windows 11 Pro'): DefaultLanguageIndex is missing;"
+    }
+
+    foreach ($badCase in @(
+        @('range', 'DefaultLanguageIndex=5'),
+        @('noninteger', 'DefaultLanguageIndex=abc'),
+        @('negative', 'DefaultLanguageIndex=-1'),
+        @('multiple-missing', 'DefaultLanguageIndex=<missing>'),
+        @('missing-ImageName', "Missing required image property 'ImageName' for image index 2"),
+        @('missing-EditionId', "Missing required image property 'EditionId' for image index 2"),
+        @('missing-Architecture', "Missing required image property 'Architecture' for image index 2"),
+        @('missing-Version', "index 2 ('Windows 11 Pro') reported an unparseable Version"),
+        @('trim-add-language', 'WINDOWS/LANGUAGES/LANGUAGE differs'),
+        @('trim-remove-language', 'WINDOWS/LANGUAGES/LANGUAGE differs'),
+        @('trim-remove-count', 'FILECOUNT differs')
+    )) {
+        $bc = $badCase[0]
+        $be = $badCase[1]
+        Test-Case "mocked full build rejects sparse metadata scenario $bc" {
+            $selectedEdition = 'Windows 11 Pro'
+            if ($bc -eq 'trim-add-language' -or $bc -eq 'trim-remove-count') { $selectedEdition = 'Windows 11 Home' }
+            $r = Invoke-SparseBuild -Edition $selectedEdition -Scenario $bc
+            # PowerShell wraps Write-Error output across lines prefixed by '|'.
+            $flatLog = (($r.Log -replace '(?m)^\s*\|\s*', '') -replace '\s+', ' ')
+            if ($r.Code -eq 0 -or (Test-Path -LiteralPath (Join-Path $root 'captured')) -or -not $flatLog.Contains($be)) {
+                throw ("expected failure containing '$be':" + [Environment]::NewLine + $r.Log)
+            }
         }
     }
 }
