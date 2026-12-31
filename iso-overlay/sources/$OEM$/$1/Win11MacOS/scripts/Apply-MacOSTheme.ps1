@@ -340,7 +340,12 @@ if (-not (Test-Path -LiteralPath $cursorZip)) {
         Invoke-SafeHttpsDownload -Url $cursorUrls[$cursorZipName] -Destination $cursorZip -ExpectedSha256 $cursorExpectedHashes[$cursorZipName]
     } catch {
         $cursorResult = "FAIL (cursor download failed: $($_.Exception.Message))"
-        Write-WinMacOSLog -Message "Cursor download skipped/failed: $_" -Level 'WARN' -LogName $logName
+        if ((Get-Command -Name Test-WinMacOSVerificationFailure -ErrorAction SilentlyContinue) -and (Test-WinMacOSVerificationFailure -ErrorRecord $_)) {
+            $cursorHashCheck = 'FAIL'
+            Write-WinMacOSLog -Message "Critical cursor verification failure: $($_.Exception.Message)" -Level 'ERROR' -LogName $logName
+        } else {
+            Write-WinMacOSLog -Message "Cursor download skipped/failed: $_" -Level 'WARN' -LogName $logName
+        }
     } finally {
         Clear-WinMacOSStagingDirectory
     }

@@ -19,18 +19,62 @@ $failedMarker = Join-Path $stateDir 'first-logon.failed'
 $stagedFlag = Join-Path $stateDir 'staged.flag'
 $criticalFailures = New-Object System.Collections.Generic.List[string]
 
+function Add-WinMacOSCriticalFailure {
+    param([Parameter(Mandatory = $true)][string]$Reason)
+    if (-not (Test-Path variable:criticalFailures)) { return }
+    if (-not $criticalFailures.Contains($Reason)) { $criticalFailures.Add($Reason) }
+}
+
+function Test-WinMacOSWingetAtLeast110 {
+    # $true / $false when the version parses; $null when it is unreadable.
+    param([AllowNull()][object]$VersionText)
+    if ($null -eq $VersionText) { return $null }
+    $t = ([string]$VersionText).Trim().TrimStart('v', 'V')
+    if ($t -notmatch '^(\d+)\.(\d+)') { return $null }
+    $maj = [int]$Matches[1]
+    $min = [int]$Matches[2]
+    return [bool]($maj -gt 1 -or ($maj -eq 1 -and $min -ge 10))
+}
+
+function Register-WinMacOSDownloadFailure {
+    # Verification failures (hash, signer, pin policy, staging trust) are critical.
+    # Plain network/download/install failures are non-critical and stay FAIL in the Trust Report.
+    param(
+        [Parameter(Mandatory = $true)][string]$Step,
+        [Parameter(Mandatory = $true)]$ErrorRecord
+    )
+    $msg = [string]$ErrorRecord.Exception.Message
+    if (Test-WinMacOSVerificationFailure -ErrorRecord $ErrorRecord) {
+        Write-WinMacOSLog -Message "Critical verification failure in ${Step}: $msg" -Level 'ERROR' -LogName 'first-logon.log'
+        Add-WinMacOSCriticalFailure -Reason "${Step} verification failure: $msg"
+        return $true
+    }
+    Write-WinMacOSLog -Message "${Step} failed (non-critical; recorded FAIL in the Trust Report): $msg" -Level 'WARN' -LogName 'first-logon.log'
+    return $false
+}
+
 Import-Module (Join-Path $scriptsDir 'lib\Common.psm1') -Force
 Initialize-WinMacOSDirectories
 try {
     Protect-WinMacOSScriptsDirectory -ErrorAction Stop
 } catch {
     Write-WinMacOSLog -Message "Could not secure the kit scripts directory; stopping setup: $_" -Level 'ERROR' -LogName 'first-logon.log'
+    try {
+        if (-not (Test-Path -LiteralPath $stateDir)) { New-Item -ItemType Directory -Path $stateDir -Force | Out-Null }
+        Set-Content -LiteralPath $failedMarker -Value "status=failed`nfailed-at=$((Get-Date).ToUniversalTime().ToString('o'))`nerror=ACL lock failed: $($_.Exception.Message)" -Encoding UTF8
+        if (Test-Path -LiteralPath $doneMarker) { Remove-Item -LiteralPath $doneMarker -Force -ErrorAction SilentlyContinue }
+    } catch {}
     throw
 }
 try {
     Protect-WinMacOSKitAcl -LogName 'first-logon.log'
 } catch {
     Write-WinMacOSLog -Message "Could not lock the kit directories; stopping setup: $_" -Level 'ERROR' -LogName 'first-logon.log'
+    try {
+        if (-not (Test-Path -LiteralPath $stateDir)) { New-Item -ItemType Directory -Path $stateDir -Force | Out-Null }
+        Set-Content -LiteralPath $failedMarker -Value "status=failed`nfailed-at=$((Get-Date).ToUniversalTime().ToString('o'))`nerror=ACL lock failed: $($_.Exception.Message)" -Encoding UTF8
+        if (Test-Path -LiteralPath $doneMarker) { Remove-Item -LiteralPath $doneMarker -Force -ErrorAction SilentlyContinue }
+    } catch {}
     throw
 }
 
@@ -86,14 +130,11 @@ try {
         try {
             $wgVerRaw = ((& winget --version 2>&1) | Select-Object -First 1)
             $wgVerText = if ($wgVerRaw) { ([string]$wgVerRaw).Trim().TrimStart('v', 'V') } else { '' }
-            $wgNeedsUpgrade = $false
-            if ($wgVerText -match '^(\d+)\.(\d+)') {
-                $wgMaj = [int]$Matches[1]
-                $wgMin = [int]$Matches[2]
-                if ($wgMaj -lt 1 -or ($wgMaj -eq 1 -and $wgMin -lt 10)) {
-                    $wgNeedsUpgrade = $true
-                }
+            $wgAtLeast = Test-WinMacOSWingetAtLeast110 -VersionText $wgVerText
+            if ($null -eq $wgAtLeast) {
+                Write-WinMacOSLog -Message "winget --version was unreadable ('$wgVerText'); treating App Installer as needing the pinned update." -Level 'WARN' -LogName 'first-logon.log'
             }
+            $wgNeedsUpgrade = ($wgAtLeast -ne $true)
             $wgPin = $downloadPins['winget-app-installer']
             $wgDepsPin = $downloadPins['winget-app-installer-deps']
             if ($wgNeedsUpgrade -and $wgPin) {
@@ -110,23 +151,39 @@ try {
                         Invoke-SafeHttpsDownload -Url ([string]$wgDepsPin.url) -Destination $depsZip -ExpectedSha256 ([string]$wgDepsPin.sha256)
                         Expand-Archive -LiteralPath $depsZip -DestinationPath $depsExtract -Force
                         $x64Deps = @(Get-ChildItem -LiteralPath (Join-Path $depsExtract 'x64') -Filter '*.appx' -File -ErrorAction SilentlyContinue)
+                        $depFailures = New-Object System.Collections.Generic.List[string]
                         foreach ($depPkg in $x64Deps) {
-                            try { Add-AppxPackage -Path $depPkg.FullName -ErrorAction SilentlyContinue } catch {}
+                            try {
+                                Add-AppxPackage -Path $depPkg.FullName -ErrorAction Stop
+                            } catch {
+                                $depFailures.Add("$($depPkg.Name): $($_.Exception.Message)")
+                                Write-WinMacOSLog -Message "App Installer dependency $($depPkg.Name) failed to install: $($_.Exception.Message)" -Level 'ERROR' -LogName 'first-logon.log'
+                            }
+                        }
+                        if ($depFailures.Count -gt 0) {
+                            throw "App Installer dependency install failed: $($depFailures -join '; ')"
                         }
                     }
                     $bundlePath = Join-Path $wgStage ('Microsoft.DesktopAppInstaller-' + [guid]::NewGuid().ToString('N') + '.msixbundle')
                     Invoke-SafeHttpsDownload -Url ([string]$wgPin.url) -Destination $bundlePath -ExpectedSha256 ([string]$wgPin.sha256)
                     $wgHashCheck = 'PASS'
                     $sigCheck = Test-WinMacOSAuthenticodeSignature -Path $bundlePath -SignaturePolicy ([string]$wgPin.signaturePolicy) -ExpectedSigner ([string]$wgPin.expectedSigner) -Pin $wgPin -FailClosed
-                    $wgSigner = "$($sigCheck.Status): $($sigCheck.Signer)"
+                    $wgTs = if ($sigCheck.PSObject.Properties['TimestampSigner']) { [string]$sigCheck.TimestampSigner } else { 'none' }
+                    $wgSigner = "$($sigCheck.Status): $($sigCheck.Signer); timestamp signer: $wgTs"
+                    Write-WinMacOSLog -Message "App Installer bundle Authenticode Status=$($sigCheck.Status); signer=$($sigCheck.Signer); timestamp signer=$wgTs" -LogName 'first-logon.log'
                     Add-AppxPackage -Path $bundlePath -ForceApplicationShutdown -ErrorAction Stop
                     Update-SessionPath | Out-Null
                     $newWgVer = ((& winget --version 2>&1) | Select-Object -First 1)
-                    $wgResult = "PASS (updated to $newWgVer)"
-                    Write-WinMacOSLog -Message "Updated App Installer cleanly: $wgVerRaw -> $newWgVer ($wgSigner)" -LogName 'first-logon.log'
+                    if ((Test-WinMacOSWingetAtLeast110 -VersionText $newWgVer) -eq $true) {
+                        $wgResult = "PASS (updated to $newWgVer)"
+                        Write-WinMacOSLog -Message "Updated App Installer: $wgVerRaw -> $newWgVer ($wgSigner)" -LogName 'first-logon.log'
+                    } else {
+                        $wgResult = "FAIL (winget version after update is '$newWgVer'; expected >= 1.10)"
+                        Write-WinMacOSLog -Message "App Installer update did not reach winget >= 1.10 (got '$newWgVer'); recorded FAIL in the Trust Report." -Level 'ERROR' -LogName 'first-logon.log'
+                    }
                 } catch {
                     $wgResult = "FAIL ($($_.Exception.Message))"
-                    Write-WinMacOSLog -Message "Pinned App Installer update failed (continuing with inbox winget): $_" -Level 'WARN' -LogName 'first-logon.log'
+                    [void](Register-WinMacOSDownloadFailure -Step 'App Installer update' -ErrorRecord $_)
                 } finally {
                     try { Clear-WinMacOSStagingDirectory } catch {}
                 }
@@ -212,7 +269,7 @@ try {
                         Write-WinMacOSLog -Message "Installed verified Files $($filesPin.version) directly from locked staging ($stagingDir)." -LogName 'first-logon.log'
                     } catch {
                         $filesResult = "FAIL ($($_.Exception.Message))"
-                        Write-WinMacOSLog -Message "Files pinned fallback failed (fail-closed): $_" -Level 'WARN' -LogName 'first-logon.log'
+                        [void](Register-WinMacOSDownloadFailure -Step 'Files pinned fallback' -ErrorRecord $_)
                     } finally {
                         Clear-WinMacOSStagingDirectory
                     }
@@ -301,7 +358,7 @@ try {
             Write-WinMacOSLog -Message "Installed verified AltAppSwitcher $($aasPin.version) from locked staging into $altAppDir ($aasSigner)" -LogName 'first-logon.log'
         } catch {
             $aasResult = "FAIL ($($_.Exception.Message))"
-            Write-WinMacOSLog -Message "AltAppSwitcher pinned install failed (fail-closed): $_" -Level 'WARN' -LogName 'first-logon.log'
+            [void](Register-WinMacOSDownloadFailure -Step 'AltAppSwitcher pinned install' -ErrorRecord $_)
         } finally {
             try { Clear-WinMacOSStagingDirectory } catch {}
         }
@@ -345,7 +402,19 @@ try {
     try {
         $themeMode = if ($kitConfig.theme) { [string]$kitConfig.theme } else { 'dark' }
         Set-WinMacOSCursorVerification -Clear -ErrorAction Stop
-        & (Join-Path $scriptsDir 'Apply-MacOSTheme.ps1') -Theme $themeMode -InstalledByKit @($installedByKit)
+        # Capture the theme script's error stream so non-terminating errors (ErrorActionPreference Continue) are counted.
+        $themeErrors = New-Object System.Collections.Generic.List[string]
+        $themeOut = @(& (Join-Path $scriptsDir 'Apply-MacOSTheme.ps1') -Theme $themeMode -InstalledByKit @($installedByKit) 2>&1)
+        foreach ($item in $themeOut) {
+            if ($item -is [System.Management.Automation.ErrorRecord]) {
+                $themeErrors.Add([string]$item)
+            } elseif ($null -ne $item) {
+                Write-Host ([string]$item)
+            }
+        }
+        if ($themeErrors.Count -gt 0) {
+            throw "Apply-MacOSTheme reported $($themeErrors.Count) error(s): $($themeErrors -join ' | ')"
+        }
     } catch {
         $errDetail = ($_ | Out-String).Trim()
         $errStack = [string]$_.ScriptStackTrace
@@ -519,6 +588,19 @@ try {
             $trustEntries.Add($cursorEntry)
         }
     }
+    foreach ($entry in $trustEntries) {
+        $entryHash = if ($entry.PSObject.Properties['HashCheck']) { [string]$entry.HashCheck } else { '' }
+        $entryResult = if ($entry.PSObject.Properties['Result']) { [string]$entry.Result } else { '' }
+        $entryName = if ($entry.PSObject.Properties['Name']) { [string]$entry.Name } else { 'unknown' }
+        $cursorHashFailure = ($entryName -like '*Cursor*') -and ($entryHash -eq 'FAIL')
+        if ($cursorHashFailure -or ($entryHash -eq 'FAIL' -and ($entryResult -match 'SHA-256 mismatch|SHA-256 check failed|verification failed'))) {
+            Write-WinMacOSLog -Message "Critical verification failure for ${entryName}: $entryResult" -Level 'ERROR' -LogName 'first-logon.log'
+            if ((Test-Path variable:criticalFailures) -and -not $criticalFailures.Contains("${entryName}: $entryResult")) {
+                $criticalFailures.Add("${entryName}: $entryResult")
+            }
+        }
+    }
+
     try {
         $expectedReportPath = Join-Path $kitRoot 'logs\trust-report.txt'
         $reportPath = Write-WinMacOSTrustReport -Entries $trustEntries.ToArray() -ErrorAction Stop

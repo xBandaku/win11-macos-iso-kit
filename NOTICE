@@ -91,6 +91,22 @@ License: MIT
 Copyright: Copyright (c) 2024 Paul Hubert
 URL: https://github.com/hdlx/AltAppSwitcher
 
+Name: App Installer (winget) (winget-app-installer)
+Version: v1.30.320
+License: MIT
+Copyright: Copyright (c) Microsoft Corporation. All rights reserved.
+URL: https://github.com/microsoft/winget-cli
+Notes: Downloaded at first logon from the official microsoft/winget-cli v1.30.320 release. The kit does not bundle this package. License confirmed from LICENSE at tag v1.30.320.
+
+Name: App Installer dependencies (winget-app-installer-deps)
+Version: v1.30.320 (Microsoft.VCLibs.140.00 14.0.33519.0; Microsoft.VCLibs.140.00.UWPDesktop 14.0.33728.0; Microsoft.WindowsAppRuntime.1.8 8000.616.304.0)
+License: Microsoft Software License Terms (Microsoft Visual C++ 2015-2022 Runtime; Microsoft Windows App SDK)
+Copyright: Copyright (c) Microsoft Corporation. All rights reserved.
+URL: https://github.com/microsoft/winget-cli/releases/tag/v1.30.320
+     https://visualstudio.microsoft.com/license-terms/vs2022-cruntime/
+     https://www.nuget.org/packages/Microsoft.WindowsAppSDK/1.8.251003001/License
+Notes: DesktopAppInstaller_Dependencies.zip contains only the VCLibs, VCLibs UWPDesktop, and Windows App Runtime appx packages. Those packages ship no license-terms file. Downloaded at first logon from the official release. The kit does not bundle these packages.
+
 Name: Bulk Crap Uninstaller (Klocman.BulkCrapUninstaller)
 Version: Not pinned by the kit (installed by winget package ID) Klocman.BulkCrapUninstaller
 License: Apache-2.0

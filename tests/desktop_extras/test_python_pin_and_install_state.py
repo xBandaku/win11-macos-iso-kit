@@ -100,6 +100,13 @@ function Get-Item {
 }
 function winget {
     $arguments = @($args)
+    if ($arguments[0] -eq '--version') {
+        # App Installer version probe added before the package loop; report a current winget
+        # so the pinned App Installer update is not attempted inside this extracted section.
+        $global:LASTEXITCODE = 0
+        Write-Output 'v1.30.320'
+        return
+    }
     if ($arguments[0] -eq 'list') {
         if ($script:WingetInstalled.Count) {
             foreach ($v in $script:WingetInstalled) { Write-Output ("Name    " + $arguments[2] + "    " + $v) }

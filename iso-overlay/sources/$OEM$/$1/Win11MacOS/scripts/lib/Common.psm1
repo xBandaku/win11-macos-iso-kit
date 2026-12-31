@@ -225,6 +225,43 @@ function Test-FileSha256 {
     return ($actual -eq $ExpectedSha256.Trim().ToLowerInvariant())
 }
 
+function New-WinMacOSVerificationException {
+    # Typed marker for hash / signer / trust-policy failures (possible tampering).
+    # Plain network or download failures stay ordinary exceptions.
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][string]$Message,
+        [Parameter(Mandatory = $true)][ValidateSet('hash', 'signer', 'policy', 'staging')][string]$Kind
+    )
+    $ex = New-Object System.Security.SecurityException($Message)
+    $ex.Data['WinMacOSVerificationFailure'] = $Kind
+    return $ex
+}
+
+function Test-WinMacOSVerificationFailure {
+    # True when an error record (or any inner exception) carries the verification marker.
+    [CmdletBinding()]
+    param([AllowNull()][object]$ErrorRecord)
+    if ($null -eq $ErrorRecord) { return $false }
+    $starts = New-Object System.Collections.Generic.List[object]
+    $starts.Add($ErrorRecord)
+    if ($ErrorRecord -is [System.Management.Automation.ErrorRecord] -and $null -ne $ErrorRecord.Exception) {
+        $starts.Add($ErrorRecord.Exception)
+    }
+    foreach ($start in $starts) {
+        $e = $start
+        $depth = 0
+        while ($null -ne $e -and $depth -lt 16) {
+            if ($e -is [System.Exception] -and $null -ne $e.Data -and $e.Data.Contains('WinMacOSVerificationFailure')) {
+                return $true
+            }
+            if ($e -is [System.Exception]) { $e = $e.InnerException } else { break }
+            $depth++
+        }
+    }
+    return $false
+}
+
 function Invoke-SafeHttpsDownload {
     [CmdletBinding()]
     param(
@@ -237,14 +274,14 @@ function Invoke-SafeHttpsDownload {
     )
     $uri = [System.Uri]$Url
     if ($uri.Scheme -ne 'https') {
-        throw "Refusing non-HTTPS download URL: $Url"
+        throw (New-WinMacOSVerificationException -Kind policy -Message ("Refusing non-HTTPS download URL: $Url"))
     }
     if ($Url -match '(?i)/releases/latest(/|$|\?)') {
-        throw "Refusing unpinned 'releases/latest' download URL: $Url"
+        throw (New-WinMacOSVerificationException -Kind policy -Message ("Refusing unpinned 'releases/latest' download URL: $Url"))
     }
     $cleanSha = if ($ExpectedSha256) { $ExpectedSha256.Trim().ToLowerInvariant() } else { '' }
     if ($cleanSha -notmatch '^[0-9a-f]{64}$') {
-        throw "Refusing download without a valid 64-hex pinned SHA-256 for $Url"
+        throw (New-WinMacOSVerificationException -Kind policy -Message ("Refusing download without a valid 64-hex pinned SHA-256 for $Url"))
     }
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
     $forbiddenRoots = @(
@@ -258,7 +295,7 @@ function Invoke-SafeHttpsDownload {
         $badFull = [System.IO.Path]::GetFullPath($badRoot).TrimEnd([char]'\', [char]'/')
         if ($destFull.StartsWith($badFull + [System.IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase) -or
             [string]::Equals($destFull, $badFull, [StringComparison]::OrdinalIgnoreCase)) {
-            throw "Refusing to download into user-writable path: $Destination"
+            throw (New-WinMacOSVerificationException -Kind policy -Message ("Refusing to download into user-writable path: $Destination"))
         }
     }
     $stagingDir = Initialize-WinMacOSStagingDirectory
@@ -274,11 +311,11 @@ function Invoke-SafeHttpsDownload {
     try {
         Invoke-WebRequest -Uri $Url -OutFile $stageFile -UseBasicParsing -ErrorAction Stop
         if (-not (Test-FileSha256 -Path $stageFile -ExpectedSha256 $cleanSha)) {
-            throw "SHA-256 verification failed for $Url (expected $cleanSha)"
+            throw (New-WinMacOSVerificationException -Kind hash -Message ("SHA-256 verification failed for $Url (expected $cleanSha)"))
         }
         $record.ActualSha256 = (Get-FileHash -LiteralPath $stageFile -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
         if ($record.ActualSha256 -ne $cleanSha) {
-            throw "SHA-256 verification failed for $Url (expected $cleanSha)"
+            throw (New-WinMacOSVerificationException -Kind hash -Message ("SHA-256 verification failed for $Url (expected $cleanSha)"))
         }
         $record.HashCheck = 'PASS'
         Move-Item -LiteralPath $stageFile -Destination $Destination -Force
@@ -722,7 +759,7 @@ function Uninstall-PinnedWingetPackage {
         return $false
     }
     Write-WinMacOSLog -Message "Uninstalling winget package: $PackageId" -LogName $LogName
-    & winget uninstall --id $PackageId --exact --accept-source-agreements --silent --disable-interactivity
+    & winget uninstall --id $PackageId --exact --accept-source-agreements --silent --disable-interactivity | Out-Host
     return ($LASTEXITCODE -eq 0)
 }
 
@@ -1863,7 +1900,7 @@ function Get-WinMacOSStagingEntryState {
         }
         if ($null -ne $attributes) {
             if (($attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
-                throw "Refusing staging path: $current is a reparse point or link"
+                throw (New-WinMacOSVerificationException -Kind staging -Message ("Refusing staging path: $current is a reparse point or link"))
             }
             if ($current -eq $full -and ($attributes -band [IO.FileAttributes]::Directory) -eq 0) {
                 throw "Refusing staging path: $current is not a directory"
@@ -1910,14 +1947,14 @@ function Assert-WinMacOSTrustedStagingDirectory {
     $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop
     $owner = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
     if ($owner -ne 'S-1-5-32-544') {
-        throw "Refusing staging path $Path : owner is $owner, expected Administrators (S-1-5-32-544). The folder was not changed."
+        throw (New-WinMacOSVerificationException -Kind staging -Message ("Refusing staging path $Path : owner is $owner, expected Administrators (S-1-5-32-544). The folder was not changed."))
     }
     if (-not $acl.AreAccessRulesProtected) {
-        throw "Refusing staging path $Path : permission inheritance is enabled. The folder was not changed."
+        throw (New-WinMacOSVerificationException -Kind staging -Message ("Refusing staging path $Path : permission inheritance is enabled. The folder was not changed."))
     }
     $raw = [System.Security.AccessControl.RawSecurityDescriptor]::new([byte[]]$acl.GetSecurityDescriptorBinaryForm(), 0)
     if ($null -eq $raw.DiscretionaryAcl) {
-        throw "Refusing staging path $Path : it has no access control list. The folder was not changed."
+        throw (New-WinMacOSVerificationException -Kind staging -Message ("Refusing staging path $Path : it has no access control list. The folder was not changed."))
     }
     # Windows NTFS unconditionally sets Synchronize (0x00100000) on ReadAndExecute Allow ACEs (0x001200A9).
     $readExecute = [int64][int]([System.Security.AccessControl.FileSystemRights]::ReadAndExecute -bor [System.Security.AccessControl.FileSystemRights]::Synchronize)
@@ -1931,15 +1968,15 @@ function Assert-WinMacOSTrustedStagingDirectory {
             if (($rights -band $fullControl) -eq $fullControl) { $control[$sid] = $true }
         } elseif ($sid -eq 'S-1-5-32-545') {
             if (($rights -band (-bnot $readExecute)) -ne 0) {
-                throw "Refusing staging path $Path : Users have permissions beyond read and execute. The folder was not changed."
+                throw (New-WinMacOSVerificationException -Kind staging -Message ("Refusing staging path $Path : Users have permissions beyond read and execute. The folder was not changed."))
             }
         } else {
-            throw "Refusing staging path $Path : unexpected permission for $sid. The folder was not changed."
+            throw (New-WinMacOSVerificationException -Kind staging -Message ("Refusing staging path $Path : unexpected permission for $sid. The folder was not changed."))
         }
     }
     foreach ($sid in @('S-1-5-18', 'S-1-5-32-544')) {
         if (-not $control.ContainsKey($sid)) {
-            throw "Refusing staging path $Path : $sid does not have full control. The folder was not changed."
+            throw (New-WinMacOSVerificationException -Kind staging -Message ("Refusing staging path $Path : $sid does not have full control. The folder was not changed."))
         }
     }
 }
@@ -1961,7 +1998,7 @@ function Initialize-WinMacOSStagingDirectory {
     foreach ($d in $dirs) {
         if (-not $existing[$d]) {
             if (Get-WinMacOSStagingEntryState -Path $d) {
-                throw "Refusing staging path $d : it appeared while staging was being created"
+                throw (New-WinMacOSVerificationException -Kind staging -Message ("Refusing staging path $d : it appeared while staging was being created"))
             }
             # Create each folder with its final owner and locked ACL already applied.
             $security = New-WinMacOSStagingSecurity
@@ -2106,16 +2143,16 @@ function Test-WinMacOSAuthenticodeSignature {
     if ($null -ne $Pin) {
         $pinPolicy = [string]$Pin.signaturePolicy
         if ($pinPolicy -notin @('require-valid', 'hash-only')) {
-            throw "Invalid signature policy in download pin for $Path"
+            throw (New-WinMacOSVerificationException -Kind policy -Message ("Invalid signature policy in download pin for $Path"))
         }
         if ($pinPolicy -ne $SignaturePolicy) {
-            throw "Signature policy does not match the download pin for $Path"
+            throw (New-WinMacOSVerificationException -Kind policy -Message ("Signature policy does not match the download pin for $Path"))
         }
         $pinSigner = $Pin.PSObject.Properties['expectedSigner']
         $manifestSigner = if ($null -ne $pinSigner) { [string]$pinSigner.Value } else { '' }
         if (-not [string]::IsNullOrEmpty($ExpectedSigner) -and
             -not [string]::Equals($ExpectedSigner, $manifestSigner, [StringComparison]::Ordinal)) {
-            throw "Expected signer does not match the download pin for $Path"
+            throw (New-WinMacOSVerificationException -Kind signer -Message ("Expected signer does not match the download pin for $Path"))
         }
         $ExpectedSigner = $manifestSigner
         $pinThumb = $Pin.PSObject.Properties['expectedThumbprint']
@@ -2123,13 +2160,20 @@ function Test-WinMacOSAuthenticodeSignature {
             $manifestThumb = ([string]$pinThumb.Value).Replace(' ', '').ToUpperInvariant()
             if (-not [string]::IsNullOrEmpty($ExpectedThumbprint) -and
                 $ExpectedThumbprint.Replace(' ', '').ToUpperInvariant() -cne $manifestThumb) {
-                throw "Expected certificate thumbprint does not match the download pin for $Path"
+                throw (New-WinMacOSVerificationException -Kind signer -Message ("Expected certificate thumbprint does not match the download pin for $Path"))
             }
             $ExpectedThumbprint = $manifestThumb
         }
     }
 
     $sig = Get-AuthenticodeSignature -LiteralPath $Path -ErrorAction Stop
+    $timestampSigner = 'none'
+    if ($sig) {
+        $tsProp = $sig.PSObject.Properties['TimeStamperCertificate']
+        if ($null -ne $tsProp -and $null -ne $tsProp.Value) {
+            $timestampSigner = [string]$tsProp.Value.Subject
+        }
+    }
     $cert = if ($sig) { $sig.SignerCertificate } else { $null }
     $status = if ($sig) { [string]$sig.Status } else { 'Unknown' }
     $signer = if ($cert) { [string]$cert.Subject } else { 'Unsigned' }
@@ -2143,6 +2187,7 @@ function Test-WinMacOSAuthenticodeSignature {
             Signer = if ($signer -eq 'Unsigned') { 'Unsigned (explicit hash-only policy)' } else { $signer }
             Thumbprint = $thumbprint
             Reason = 'Allowed by explicit hash-only manifest policy after SHA-256 verification'
+            TimestampSigner = $timestampSigner
         }
         $signatureCheck = "not required (hash-only; observed status: $status)"
     } else {
@@ -2173,6 +2218,7 @@ function Test-WinMacOSAuthenticodeSignature {
         $result = [PSCustomObject]@{
             Passed = $passed; Policy = $SignaturePolicy; Status = $status
             Signer = $signer; Thumbprint = $thumbprint; Reason = $reason
+            TimestampSigner = $timestampSigner
         }
         $signatureCheck = if ($passed) { 'PASS' } else { "FAIL ($reason)" }
     }
@@ -2186,7 +2232,7 @@ function Test-WinMacOSAuthenticodeSignature {
         }
     }
     if (-not $result.Passed -and $FailClosed) {
-        throw "Authenticode verification failed for $Path : $($result.Reason)"
+        throw (New-WinMacOSVerificationException -Kind signer -Message ("Authenticode verification failed for $Path : $($result.Reason)"))
     }
     return $result
 }
@@ -3220,6 +3266,7 @@ Export-ModuleMember -Function @(
     'Set-WinMacOSCursorVerification',
     'Get-WinMacOSCursorVerification',
     'Invoke-SafeHttpsDownload',
+    'Test-WinMacOSVerificationFailure',
     'Test-WingetPackageInstalled',
     'Get-WinMacOSAgentEnableBlockReason',
     'Protect-WinMacOSKitAcl',
