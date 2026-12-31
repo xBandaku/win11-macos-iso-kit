@@ -15,7 +15,9 @@ $kitRoot = 'C:\Win11MacOS'
 $scriptsDir = Join-Path $kitRoot 'scripts'
 $stateDir = Join-Path $kitRoot 'state'
 $doneMarker = Join-Path $stateDir 'first-logon.done'
+$failedMarker = Join-Path $stateDir 'first-logon.failed'
 $stagedFlag = Join-Path $stateDir 'staged.flag'
+$criticalFailures = New-Object System.Collections.Generic.List[string]
 
 Import-Module (Join-Path $scriptsDir 'lib\Common.psm1') -Force
 Initialize-WinMacOSDirectories
@@ -82,20 +84,36 @@ try {
         # Agent-ready runtimes first
         $runtimePackages = @(Get-WinMacOSPinnedPackages -Group Runtime)
         foreach ($pkg in $runtimePackages) {
-            $res = Install-PinnedWingetPackage -PackageId $pkg -LogName 'first-logon.log'
-            if ($res.InstalledNow) { $installedByKit.Add($pkg) }
-            $wInfo = Get-WingetPackageTrustInfo -PackageId $pkg
-            $trustEntries.Add([PSCustomObject]@{
-                Name    = $pkg
-                Source  = "winget:$pkg"
-                Version = $wInfo.Version
-                Sha256  = $wInfo.Hash
-                Policy  = 'winget-pinned-id'
-                Signer  = $wInfo.Signer
-                Result  = if ($res.Success) { if ($res.InstalledNow) { 'PASS (installed)' } else { 'PASS (already installed)' } } else { 'FAIL' }
-            })
-            if ($res.PSObject.Properties['PythonMismatch'] -and $res.PythonMismatch) {
-                $trustEntries[$trustEntries.Count - 1].Result = 'WARN (' + [string]$res.PythonDetails + ')'
+            try {
+                $res = Install-PinnedWingetPackage -PackageId $pkg -LogName 'first-logon.log'
+                if ($null -eq $res) { throw "Install-PinnedWingetPackage returned null for $pkg" }
+                if ($res.InstalledNow) { $installedByKit.Add($pkg) }
+                $wInfo = Get-WingetPackageTrustInfo -PackageId $pkg
+                $trustEntries.Add([PSCustomObject]@{
+                    Name    = $pkg
+                    Source  = "winget:$pkg"
+                    Version = if ($wInfo) { $wInfo.Version } else { 'Unknown' }
+                    Sha256  = if ($wInfo) { $wInfo.Hash } else { 'not available (winget-managed)' }
+                    Policy  = 'winget-pinned-id'
+                    Signer  = if ($wInfo) { $wInfo.Signer } else { 'not checked (winget-managed)' }
+                    Result  = if ($res.Success) { if ($res.InstalledNow) { 'PASS (installed)' } else { 'PASS (already installed)' } } else { 'FAIL' }
+                })
+                if ($res.PSObject.Properties['PythonMismatch'] -and $res.PythonMismatch) {
+                    $trustEntries[$trustEntries.Count - 1].Result = 'WARN (' + [string]$res.PythonDetails + ')'
+                }
+            } catch {
+                $errDetail = ($_ | Out-String).Trim()
+                $errStack = [string]$_.ScriptStackTrace
+                Write-WinMacOSLog -Message "Runtime package $pkg failed with exception: $errDetail | Stack: $errStack" -Level 'ERROR' -LogName 'first-logon.log'
+                $trustEntries.Add([PSCustomObject]@{
+                    Name    = $pkg
+                    Source  = "winget:$pkg"
+                    Version = 'Unknown'
+                    Sha256  = 'not available (winget-managed)'
+                    Policy  = 'winget-pinned-id'
+                    Signer  = 'not checked (winget-managed)'
+                    Result  = "FAIL (exception: $($_.Exception.Message))"
+                })
             }
         }
 
@@ -106,53 +124,68 @@ try {
         # Core macOS UX + final additions (all official pinned winget IDs)
         $uxPackages = @(Get-WinMacOSPinnedPackages -Group Desktop)
         foreach ($pkg in $uxPackages) {
-            $res = Install-PinnedWingetPackage -PackageId $pkg -LogName 'first-logon.log'
-            if ($res.InstalledNow) { $installedByKit.Add($pkg) }
-            if (-not $res.Success -and $pkg -eq 'FilesCommunity.Files') {
-                Write-WinMacOSLog -Message 'Files winget install failed; attempting pinned Files fallback package.' -Level 'WARN' -LogName 'first-logon.log'
-                $filesPin = $downloadPins['files-community-fallback']
-                $stagingDir = Initialize-WinMacOSStagingDirectory
-                $dlPath = Join-Path $stagingDir ('files-' + [guid]::NewGuid().ToString('N') + '.msixbundle')
-                $filesResult = 'FAIL'
-                $filesHashCheck = 'FAIL'
-                $filesSigner = 'Unverified'
-                try {
-                    if (-not $filesPin) { throw 'Missing files-community-fallback entry in download-pins.json' }
-                    Invoke-SafeHttpsDownload -Url ([string]$filesPin.url) -Destination $dlPath -ExpectedSha256 ([string]$filesPin.sha256)
-                    $filesHashCheck = 'PASS'
-                    $sigCheck = Test-WinMacOSAuthenticodeSignature -Path $dlPath -SignaturePolicy ([string]$filesPin.signaturePolicy) -ExpectedSigner ([string]$filesPin.expectedSigner) -Pin $filesPin -FailClosed
-                    $filesSigner = "$($sigCheck.Status): $($sigCheck.Signer)"
-                    Add-AppxPackage -Path $dlPath -ErrorAction Stop
-                    $installedByKit.Add('FilesCommunity.Files')
-                    $filesResult = 'PASS (pinned fallback)'
-                    Write-WinMacOSLog -Message "Installed verified Files $($filesPin.version) directly from locked staging ($stagingDir)." -LogName 'first-logon.log'
-                } catch {
-                    $filesResult = "FAIL ($($_.Exception.Message))"
-                    Write-WinMacOSLog -Message "Files pinned fallback failed (fail-closed): $_" -Level 'WARN' -LogName 'first-logon.log'
-                } finally {
-                    Clear-WinMacOSStagingDirectory
+            try {
+                $res = Install-PinnedWingetPackage -PackageId $pkg -LogName 'first-logon.log'
+                if ($res.InstalledNow) { $installedByKit.Add($pkg) }
+                if (-not $res.Success -and $pkg -eq 'FilesCommunity.Files') {
+                    Write-WinMacOSLog -Message 'Files winget install failed; attempting pinned Files fallback package.' -Level 'WARN' -LogName 'first-logon.log'
+                    $filesPin = $downloadPins['files-community-fallback']
+                    $stagingDir = Initialize-WinMacOSStagingDirectory
+                    $dlPath = Join-Path $stagingDir ('files-' + [guid]::NewGuid().ToString('N') + '.msixbundle')
+                    $filesResult = 'FAIL'
+                    $filesHashCheck = 'FAIL'
+                    $filesSigner = 'Unverified'
+                    try {
+                        if (-not $filesPin) { throw 'Missing files-community-fallback entry in download-pins.json' }
+                        Invoke-SafeHttpsDownload -Url ([string]$filesPin.url) -Destination $dlPath -ExpectedSha256 ([string]$filesPin.sha256)
+                        $filesHashCheck = 'PASS'
+                        $sigCheck = Test-WinMacOSAuthenticodeSignature -Path $dlPath -SignaturePolicy ([string]$filesPin.signaturePolicy) -ExpectedSigner ([string]$filesPin.expectedSigner) -Pin $filesPin -FailClosed
+                        $filesSigner = "$($sigCheck.Status): $($sigCheck.Signer)"
+                        Add-AppxPackage -Path $dlPath -ErrorAction Stop
+                        $installedByKit.Add('FilesCommunity.Files')
+                        $filesResult = 'PASS (pinned fallback)'
+                        Write-WinMacOSLog -Message "Installed verified Files $($filesPin.version) directly from locked staging ($stagingDir)." -LogName 'first-logon.log'
+                    } catch {
+                        $filesResult = "FAIL ($($_.Exception.Message))"
+                        Write-WinMacOSLog -Message "Files pinned fallback failed (fail-closed): $_" -Level 'WARN' -LogName 'first-logon.log'
+                    } finally {
+                        Clear-WinMacOSStagingDirectory
+                    }
+                    $trustEntries.Add([PSCustomObject]@{
+                        Name      = if ($filesPin) { [string]$filesPin.name } else { 'Files (fallback)' }
+                        Source    = if ($filesPin) { [string]$filesPin.url } else { 'unresolved' }
+                        Staging   = $stagingDir
+                        Version   = if ($filesPin) { [string]$filesPin.version } else { 'unknown' }
+                        Sha256    = if ($filesPin) { [string]$filesPin.sha256 } else { 'none' }
+                        HashCheck = $filesHashCheck
+                        Policy    = if ($filesPin) { [string]$filesPin.signaturePolicy } else { 'require-valid' }
+                        Signer    = $filesSigner
+                        Result    = $filesResult
+                    })
+                } else {
+                    $wInfo = Get-WingetPackageTrustInfo -PackageId $pkg
+                    $trustEntries.Add([PSCustomObject]@{
+                        Name    = $pkg
+                        Source  = "winget:$pkg"
+                        Version = $wInfo.Version
+                        Sha256  = $wInfo.Hash
+                        Policy  = 'winget-pinned-id'
+                        Signer  = $wInfo.Signer
+                        Result  = if ($res.Success) { if ($res.InstalledNow) { 'PASS (installed)' } else { 'PASS (already installed)' } } else { 'FAIL' }
+                    })
                 }
-                $trustEntries.Add([PSCustomObject]@{
-                    Name      = if ($filesPin) { [string]$filesPin.name } else { 'Files (fallback)' }
-                    Source    = if ($filesPin) { [string]$filesPin.url } else { 'unresolved' }
-                    Staging   = $stagingDir
-                    Version   = if ($filesPin) { [string]$filesPin.version } else { 'unknown' }
-                    Sha256    = if ($filesPin) { [string]$filesPin.sha256 } else { 'none' }
-                    HashCheck = $filesHashCheck
-                    Policy    = if ($filesPin) { [string]$filesPin.signaturePolicy } else { 'require-valid' }
-                    Signer    = $filesSigner
-                    Result    = $filesResult
-                })
-            } else {
-                $wInfo = Get-WingetPackageTrustInfo -PackageId $pkg
+            } catch {
+                $errDetail = ($_ | Out-String).Trim()
+                $errStack = [string]$_.ScriptStackTrace
+                Write-WinMacOSLog -Message "Desktop package $pkg failed with exception: $errDetail | Stack: $errStack" -Level 'ERROR' -LogName 'first-logon.log'
                 $trustEntries.Add([PSCustomObject]@{
                     Name    = $pkg
                     Source  = "winget:$pkg"
-                    Version = $wInfo.Version
-                    Sha256  = $wInfo.Hash
+                    Version = 'Unknown'
+                    Sha256  = 'not available (winget-managed)'
                     Policy  = 'winget-pinned-id'
-                    Signer  = $wInfo.Signer
-                    Result  = if ($res.Success) { if ($res.InstalledNow) { 'PASS (installed)' } else { 'PASS (already installed)' } } else { 'FAIL' }
+                    Signer  = 'not checked (winget-managed)'
+                    Result  = "FAIL (exception: $($_.Exception.Message))"
                 })
             }
         }
@@ -243,10 +276,17 @@ try {
     # 5. User-scope light debloat
     & (Join-Path $scriptsDir 'Invoke-LightDebloat.ps1') -Scope User
 
-    # 6. Apply macOS theme (snapshots state first, records installedByKit)
-    $themeMode = if ($kitConfig.theme) { [string]$kitConfig.theme } else { 'dark' }
-    Set-WinMacOSCursorVerification -Clear -ErrorAction Stop
-    & (Join-Path $scriptsDir 'Apply-MacOSTheme.ps1') -Theme $themeMode -InstalledByKit @($installedByKit)
+    # 6. Apply macOS theme (critical step; snapshots state first, records installedByKit)
+    try {
+        $themeMode = if ($kitConfig.theme) { [string]$kitConfig.theme } else { 'dark' }
+        Set-WinMacOSCursorVerification -Clear -ErrorAction Stop
+        & (Join-Path $scriptsDir 'Apply-MacOSTheme.ps1') -Theme $themeMode -InstalledByKit @($installedByKit)
+    } catch {
+        $errDetail = ($_ | Out-String).Trim()
+        $errStack = [string]$_.ScriptStackTrace
+        Write-WinMacOSLog -Message "Critical step Apply-MacOSTheme failed: $errDetail | Stack: $errStack" -Level 'ERROR' -LogName 'first-logon.log'
+        $criticalFailures.Add("Apply-MacOSTheme: $($_.Exception.Message)")
+    }
 
     # 7. Agent OS Control + OpenSSH (opt-in via kit.json, default enabled)
     $agentEnabled = $true
@@ -424,11 +464,36 @@ try {
         }
         Write-WinMacOSLog -Message "Wrote Trust Report to $reportPath" -LogName 'first-logon.log'
     } catch {
-        Write-WinMacOSLog -Message "Could not write Trust Report: $_" -Level 'WARN' -LogName 'first-logon.log'
+        $errDetail = ($_ | Out-String).Trim()
+        Write-WinMacOSLog -Message "Could not write Trust Report: $errDetail" -Level 'ERROR' -LogName 'first-logon.log'
+        if (Test-Path variable:criticalFailures) {
+            $criticalFailures.Add("TrustReport: $($_.Exception.Message)")
+        }
     }
 
-    Set-Content -LiteralPath $doneMarker -Value "completed-at=$((Get-Date).ToUniversalTime().ToString('o'))" -Encoding UTF8
+    if ((Test-Path variable:criticalFailures) -and $criticalFailures.Count -gt 0) {
+        $failSummary = "status=failed`nfailed-at=$((Get-Date).ToUniversalTime().ToString('o'))`nreasons=" + ($criticalFailures -join '; ')
+        Set-Content -LiteralPath $failedMarker -Value $failSummary -Encoding UTF8
+        if (Test-Path -LiteralPath $doneMarker) { Remove-Item -LiteralPath $doneMarker -Force -ErrorAction SilentlyContinue }
+        Write-WinMacOSLog -Message "FirstLogon-Setup finished with $($criticalFailures.Count) critical failure(s); first-logon.done NOT written: $($criticalFailures -join '; ')" -Level 'ERROR' -LogName 'first-logon.log'
+        throw "FirstLogon-Setup failed critical step(s): $($criticalFailures -join '; ')"
+    }
+
+    if ((Test-Path variable:failedMarker) -and (Test-Path -LiteralPath $failedMarker)) { Remove-Item -LiteralPath $failedMarker -Force -ErrorAction SilentlyContinue }
+    Set-Content -LiteralPath $doneMarker -Value "status=ok`ncompleted-at=$((Get-Date).ToUniversalTime().ToString('o'))" -Encoding UTF8
     Write-WinMacOSLog -Message '=== Win11 macOS-Edition FirstLogon-Setup completed ===' -LogName 'first-logon.log'
+} catch {
+    $errDetail = ($_ | Out-String).Trim()
+    $errStack = [string]$_.ScriptStackTrace
+    try {
+        Write-WinMacOSLog -Message "FirstLogon-Setup terminated with unhandled exception: $errDetail | Stack: $errStack" -Level 'ERROR' -LogName 'first-logon.log'
+    } catch {}
+    try {
+        if (-not (Test-Path -LiteralPath $failedMarker)) {
+            Set-Content -LiteralPath $failedMarker -Value "status=failed`nfailed-at=$((Get-Date).ToUniversalTime().ToString('o'))`nerror=$($_.Exception.Message)" -Encoding UTF8
+        }
+    } catch {}
+    throw
 } finally {
     try { Stop-Transcript | Out-Null } catch {}
 }

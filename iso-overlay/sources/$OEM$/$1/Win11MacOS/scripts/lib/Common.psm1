@@ -77,7 +77,7 @@ function Write-WinMacOSLog {
     } catch {
         # Fallback if log file is locked
     }
-    Write-Output $line
+    Write-Host $line
 }
 
 function Get-KitConfig {
@@ -673,7 +673,7 @@ function Install-PinnedWingetPackage {
             return [PSCustomObject]@{ PackageId = $PackageId; InstalledNow = $false; Success = $true }
         }
         Write-WinMacOSLog -Message "Installing pinned winget package: $PackageId (version 3.12.10, scope machine)" -LogName $LogName
-        & winget install --id $PackageId --exact --version 3.12.10 --scope machine --accept-package-agreements --accept-source-agreements --silent --disable-interactivity
+        & winget install --id $PackageId --exact --version 3.12.10 --scope machine --accept-package-agreements --accept-source-agreements --silent --disable-interactivity | Out-Host
         $exitCode = $LASTEXITCODE
         if ($exitCode -eq 0 -or $exitCode -eq -1978335189) {
             $pythonDetails = Get-WinMacOSInstalledPythonDetails
@@ -698,7 +698,7 @@ function Install-PinnedWingetPackage {
     }
 
     Write-WinMacOSLog -Message "Installing pinned winget package: $PackageId" -LogName $LogName
-    & winget install --id $PackageId --exact --accept-package-agreements --accept-source-agreements --silent --disable-interactivity
+    & winget install --id $PackageId --exact --accept-package-agreements --accept-source-agreements --silent --disable-interactivity | Out-Host
     $exitCode = $LASTEXITCODE
     # -1978335189 (0x8A15002B) = already installed / no applicable update
     if ($exitCode -eq 0 -or $exitCode -eq -1978335189) {
@@ -2229,11 +2229,12 @@ function Get-WingetPackageTrustInfo {
     $version = 'Unknown'
     try {
         $lines = @(& winget list --id $PackageId --exact --accept-source-agreements 2>&1)
-        if ($LASTEXITCODE -eq 0) {
+        if ($LASTEXITCODE -eq 0 -and $null -ne $lines) {
             foreach ($line in $lines) {
+                if ($null -eq $line) { continue }
                 $text = [string]$line
-                if ($text -match ([regex]::Escape($PackageId) + '\s+(\S+)')) {
-                    $version = $Matches[1]
+                if ($text -match ([regex]::Escape($PackageId) + '\s+(\S+)') -and $Matches.ContainsKey(1)) {
+                    $version = [string]$Matches[1]
                     break
                 }
             }

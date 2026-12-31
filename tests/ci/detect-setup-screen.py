@@ -82,6 +82,38 @@ def ocr(path: Path) -> str:
     return "\n".join(texts)
 
 
+def ocr_taskbar(path: Path) -> str:
+    """Crop the bottom 8% taskbar strip, upscale 3x, and OCR it for wallpaper-agnostic desktop detection."""
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "taskbar.png"
+        proc = subprocess.run(
+            ["ffmpeg", "-loglevel", "error", "-y", "-i", str(path),
+             "-vf", "crop=iw:ih*0.08:0:ih*0.92,scale=iw*3:ih*3,format=gray", str(p)],
+            capture_output=True, check=False, timeout=30,
+        )
+        if proc.returncode != 0 or not p.is_file():
+            return ""
+        t = subprocess.run(
+            ["tesseract", str(p), "stdout", "--psm", "6"],
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+        return (t.stdout or "").strip()
+
+
+def _is_taskbar_desktop(taskbar_text: str) -> bool:
+    """Return True when the bottom taskbar strip shows Windows 11 taskbar features (clock/date + Search/weather)."""
+    if not taskbar_text:
+        return False
+    tb = re.sub(r"\s+", " ", taskbar_text.lower())
+    has_clock = bool(re.search(r"\b\d{1,2}:\d{2}\s*(?:am|pm)?\b", tb))
+    has_date = bool(re.search(r"\b\d{1,2}/\d{1,2}/20\d{2}\b", tb))
+    has_search = "search" in tb
+    has_weather = bool(re.search(r"\b\d{1,3}\s*[°o]?[fc]\b", tb)) or any(
+        w in tb for w in ("sunny", "cloudy", "partly", "mostly", "clear", "rain", "windy")
+    )
+    return (has_clock and has_date) or ((has_clock or has_date) and (has_search or has_weather))
+
+
 def _to_abs(x: float, y: float, w: int, h: int) -> list[int]:
     ax = max(0, min(32767, int(round(x * 32767.0 / max(1, w)))))
     ay = max(0, min(32767, int(round(y * 32767.0 / max(1, h)))))
@@ -178,7 +210,7 @@ def extract_stop_code(text: str) -> str | None:
     return raw
 
 
-def classify(text: str) -> dict:
+def classify(text: str, taskbar_text: str = "") -> dict:
     c = re.sub(r"\s+", " ", text.lower())
     crash = (
         "your device ran into a problem" in c
@@ -239,7 +271,8 @@ def classify(text: str) -> dict:
     elif oobe_eula:
         screen = "oobe-eula"
     elif (
-        "recycle bin" in c
+        _is_taskbar_desktop(taskbar_text)
+        or "recycle bin" in c
         or ("windows 11" in c and "evaluation" in c and "build" in c)
         or ("pinned" in c and "recommended" in c)
         or "search for apps" in c
@@ -280,8 +313,15 @@ def main() -> int:
     except Exception as exc:
         print(json.dumps({"screen": "other", "cant_install": False, "ocr": "", "error": str(exc)}))
         return 0
-    out = classify(text)
+    tb_text = ""
+    try:
+        tb_text = ocr_taskbar(path)
+    except Exception:
+        tb_text = ""
+    out = classify(text, taskbar_text=tb_text)
     out["ocr"] = text.strip()[:2000]
+    if tb_text:
+        out["taskbar_ocr"] = tb_text[:400]
     if out["screen"] == "oobe-privacy":
         try:
             out["oobe_targets"] = find_oobe_privacy_targets(path)

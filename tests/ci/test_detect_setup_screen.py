@@ -126,3 +126,49 @@ def test_guest_crash_detected_on_86d64a4_shot_085() -> None:
     d = json.loads(proc.stdout)
     assert d["screen"] == "guest-crash", d
     assert "SYSTEM_SERVICE_EXCEPTION" in (d.get("stop_code") or ""), d
+def _load_det():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("detect_setup_screen_r7", str(DET))
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_taskbar_clock_and_search_detects_desktop_over_wallpaper() -> None:
+    mod = _load_det()
+    out = mod.classify("some spotlight wallpaper caption text", taskbar_text="60°F Sunny  Search  5:59 PM 12/31/2026")
+    assert out["screen"] == "desktop"
+
+
+def test_taskbar_clock_and_date_alone_detects_desktop() -> None:
+    mod = _load_det()
+    out = mod.classify("", taskbar_text="11:42 AM 12/31/2026")
+    assert out["screen"] == "desktop"
+
+
+def test_real_9a95d72_xorriso_shot_final_is_desktop() -> None:
+    shot = Path("/workspace/isokit-ci/9a95d72/art-53002027612/vm-install-report-xorriso/vm-kit/screenshots/shot_final.png")
+    if not shot.is_file():
+        pytest.skip("9a95d72 xorriso shot_final.png not present locally")
+    proc = subprocess.run([sys.executable, str(DET), str(shot)], capture_output=True, text=True, check=True)
+    out = json.loads(proc.stdout)
+    assert out["screen"] == "desktop", out
+
+
+def test_real_9a95d72_genisoimage_shot_final_is_desktop() -> None:
+    shot = Path("/workspace/isokit-ci/9a95d72/art-53002027612/vm-install-report-genisoimage/vm-kit/screenshots/shot_final.png")
+    if not shot.is_file():
+        pytest.skip("9a95d72 genisoimage shot_final.png not present locally")
+    proc = subprocess.run([sys.executable, str(DET), str(shot)], capture_output=True, text=True, check=True)
+    out = json.loads(proc.stdout)
+    assert out["screen"] == "desktop", out
+
+
+def test_real_c13cd4b_shot_final_is_black_screen() -> None:
+    shot = Path("/workspace/isokit-ci/c13cd4b/art-52951918009/vm-install-report-xorriso/vm-kit/screenshots/shot_final.png")
+    if not shot.is_file():
+        pytest.skip("c13cd4b shot_final.png not present locally")
+    proc = subprocess.run([sys.executable, str(DET), str(shot)], capture_output=True, text=True, check=True)
+    out = json.loads(proc.stdout)
+    assert out["screen"] == "black-screen", out

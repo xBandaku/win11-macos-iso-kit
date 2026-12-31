@@ -245,6 +245,10 @@ elif cmd == "quit":
     msg = {"execute": "quit"}
 elif cmd == "system_powerdown":
     msg = {"execute": "system_powerdown"}
+elif cmd == "stop":
+    msg = {"execute": "stop"}
+elif cmd == "cont":
+    msg = {"execute": "cont"}
 elif cmd == "mouse-move":
     ax, ay = int(sys.argv[3]), int(sys.argv[4])
     msg = {"execute": "input-send-event", "arguments": {"events": [{"type": "abs", "data": {"axis": "x", "value": ax}}, {"type": "abs", "data": {"axis": "y", "value": ay}}]}}
@@ -325,6 +329,11 @@ mount_ntfs_ro() {
       [[ "${log_err}" -eq 1 ]] && log_action "WARN: ${part} is BitLocker-encrypted (fstype=BitLocker) and dislocker is not installed"
       return 1
     fi
+    if [[ "${log_err}" -eq 1 ]] && command -v dislocker-metadata >/dev/null 2>&1; then
+      local dl_meta=""
+      dl_meta="$(sudo dislocker-metadata -V "${part}" 2>&1 | grep -iE "version|state|status|convert|encrypt|percent|clear key|datum" | head -n 12 || true)"
+      [[ -n "${dl_meta}" ]] && log_action "BitLocker metadata for ${part} (dislocker-metadata):"$'\n'"${dl_meta}"
+    fi
     mkdir -p -- "${DISLOCKER_DIR}"
     if mountpoint -q "${DISLOCKER_DIR}" 2>/dev/null; then
       sudo umount "${DISLOCKER_DIR}" 2>/dev/null || true
@@ -352,7 +361,12 @@ mount_ntfs_ro() {
       [[ "${log_err}" -eq 1 ]] && log_action "Mounted BitLocker partition ${part} read-only via dislocker --clearkey + ntfs3 (ro,loop,force)"
       return 0
     fi
-    [[ "${log_err}" -eq 1 ]] && log_action "WARN: dislocker --clearkey succeeded on ${part} but read-only NTFS loop mount failed | ntfs-3g ro,loop: ${err1} | ntfs-3g ro,loop,norecover: ${err2} | ntfs3 ro,loop,force: ${err3}"
+    if [[ "${log_err}" -eq 1 ]]; then
+      log_action "WARN: dislocker --clearkey succeeded on ${part} but read-only NTFS loop mount failed | ntfs-3g ro,loop: ${err1} | ntfs-3g ro,loop,norecover: ${err2} | ntfs3 ro,loop,force: ${err3}"
+      if [[ "${err1}" == *"NTFS signature is missing"* || "${err2}" == *"NTFS signature is missing"* ]]; then
+        log_action "DIAG: ${part} appears to be mid-BitLocker conversion (clearkey present, NTFS boot signature not yet readable through dislocker-file); read-only mount is unavailable until Windows completes conversion"
+      fi
+    fi
     sudo umount "${DISLOCKER_DIR}" 2>/dev/null || true
     return 1
   fi
@@ -392,22 +406,26 @@ umount_ntfs_ro() {
 
 # Look for completion evidence on the disk while the VM runs (read-only via transient snapshot overlay).
 evidence_on_disk() {
-  local found=1 part log_live=0 live_snap="${WORK}/live-poll.qcow2"
+  local found=1 part log_live=0 paused=0 nbd_err=""
   [[ "${DESKTOP_SEEN:-0}" -eq 1 ]] && log_live=1
-  sudo modprobe nbd max_part=8 2>/dev/null
-  rm -f -- "${live_snap}"
-  if ! qemu-img create -q -f qcow2 -F qcow2 -b "${DISK_QCOW2}" "${live_snap}" 2>/dev/null; then
-    [[ "${log_live}" -eq 1 ]] && log_action "WARN: live poll could not create transient snapshot overlay"
+  sudo modprobe nbd max_part=8 2>/dev/null || true
+  # Briefly pause the VM so qcow2 L1/L2 metadata is crash-consistent while qemu-nbd reads it.
+  if [[ -n "${QEMU_PID:-}" ]] && kill -0 "${QEMU_PID}" 2>/dev/null; then
+    if qmp stop >/dev/null 2>&1; then
+      paused=1
+    fi
+  fi
+  if ! nbd_err="$(sudo qemu-nbd --read-only --snapshot --cache=none --connect=/dev/nbd1 "${DISK_QCOW2}" 2>&1)"; then
+    [[ "${log_live}" -eq 1 ]] && log_action "WARN: live poll qemu-nbd --read-only --snapshot --cache=none --connect=/dev/nbd1 failed: ${nbd_err}"
+    [[ ${paused} -eq 1 ]] && { qmp cont >/dev/null 2>&1 || true; }
     return 1
   fi
-  if ! sudo qemu-nbd --read-only --connect=/dev/nbd1 "${live_snap}" 2>/dev/null; then
-    [[ "${log_live}" -eq 1 ]] && log_action "WARN: live poll could not attach /dev/nbd1 read-only"
-    rm -f -- "${live_snap}"
-    return 1
-  fi
-  sleep 1
   sudo partprobe /dev/nbd1 2>/dev/null || true
   sudo udevadm settle 2>/dev/null || true
+  for _ in 1 2 3 4 5 6; do
+    compgen -G "/dev/nbd1p*" >/dev/null 2>&1 && break
+    sleep 0.5
+  done
   for part in /dev/nbd1p*; do
     [[ -b "${part}" ]] || continue
     if mount_ntfs_ro "${part}" "${MNT_DIR}" "${log_live}"; then
@@ -419,7 +437,8 @@ evidence_on_disk() {
             "Win11MacOS/logs/setupcomplete.log" \
             "Win11MacOS/logs/first-logon.log" \
             "Win11MacOS/logs/first-logon-transcript.log" \
-            "Win11MacOS/state/first-logon.done"; do
+            "Win11MacOS/state/first-logon.done" \
+            "Win11MacOS/state/first-logon.failed"; do
             if sudo test -f "${MNT_DIR}/${rel}"; then
               sudo cp -- "${MNT_DIR}/${rel}" "${OUT_DIR}/logs/live-$(basename -- "${rel}")" 2>/dev/null || true
               sudo chmod a+r "${OUT_DIR}/logs/live-$(basename -- "${rel}")" 2>/dev/null || true
@@ -443,7 +462,9 @@ evidence_on_disk() {
     [[ ${found} -eq 0 ]] && break
   done
   sudo qemu-nbd --disconnect /dev/nbd1 2>/dev/null || true
-  rm -f -- "${live_snap}"
+  if [[ ${paused} -eq 1 ]]; then
+    qmp cont >/dev/null 2>&1 || true
+  fi
   return ${found}
 }
 
@@ -794,6 +815,7 @@ if kill -0 "${QEMU_PID}" 2>/dev/null; then
     if [[ "${FINAL_SCREEN}" == "desktop" ]]; then
       DESKTOP_SEEN=1
       LAST_OOBE_PAGE=""
+      OOBE_STUCK_PAGE=""
     elif [[ "${FINAL_SCREEN}" == oobe-* ]]; then
       OOBE_STUCK_PAGE="${FINAL_SCREEN}"
     elif [[ "${DESKTOP_SEEN}" -eq 0 && -n "${LAST_OOBE_PAGE}" ]]; then
@@ -801,10 +823,17 @@ if kill -0 "${QEMU_PID}" 2>/dev/null; then
     fi
   fi
   # Request graceful ACPI shutdown first so Windows flushes NTFS cleanly before disk inspection.
+  # Wake the display first and retry once at 10s in case the first power-button pulse only woke the desktop.
   ACPI_T0="$(date +%s)"
+  wake_display
   qmp system_powerdown >/dev/null 2>&1 || true
-  for _ in $(seq 1 45); do
+  ACPI_RETRIED=0
+  for acpi_sec in $(seq 1 90); do
     kill -0 "${QEMU_PID}" 2>/dev/null || break
+    if [[ ${acpi_sec} -eq 10 && ${ACPI_RETRIED} -eq 0 ]]; then
+      ACPI_RETRIED=1
+      qmp system_powerdown >/dev/null 2>&1 || true
+    fi
     sleep 1
   done
   ACPI_ELAPSED=$(( $(date +%s) - ACPI_T0 ))
@@ -813,7 +842,7 @@ if kill -0 "${QEMU_PID}" 2>/dev/null; then
     SHUTDOWN_EVENTS="$(grep -c '^SHUTDOWN$' "${QMP_EVENTS}" || true)"
   fi
   if kill -0 "${QEMU_PID}" 2>/dev/null; then
-    log_action "ACPI system_powerdown: guest did not exit within 45s (SHUTDOWN events=${SHUTDOWN_EVENTS}); falling back to QMP quit"
+    log_action "ACPI system_powerdown: guest did not exit within 90s (SHUTDOWN events=${SHUTDOWN_EVENTS}); falling back to QMP quit"
     qmp quit || kill "${QEMU_PID}" 2>/dev/null
   else
     log_action "ACPI system_powerdown: guest shut down cleanly in ${ACPI_ELAPSED}s (SHUTDOWN events=${SHUTDOWN_EVENTS})"
