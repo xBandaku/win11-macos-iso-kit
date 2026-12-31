@@ -170,7 +170,8 @@ def test_dependency_install_failure_is_logged_and_fails_upgrade(tmp_path):
     assert entry["Result"].startswith("FAIL")
     assert "dependency install failed" in entry["Result"]
     assert result["bundleInstalls"] == 0
-    assert result["critical"] == []
+    assert result["critical"], result
+    assert any("dependency install failed" in c for c in result["critical"])
 
 
 @posix
@@ -273,7 +274,23 @@ Save-TestResult @{ typed = [bool]$typed; plain = [bool]$plain }
     assert result["plain"] is False
 
 
-@posix
+LOADER = r'''
+$tokens = $null; $errors = $null
+$commonAst = [System.Management.Automation.Language.Parser]::ParseFile([IO.Path]::Combine($env:QA_SCRIPTS, 'lib/Common.psm1'), [ref]$tokens, [ref]$errors)
+if ($errors.Count) { throw 'Parse error loading Common.psm1' }
+foreach ($wanted in @('Assert-WinMacOSNoReparsePoint','Assert-WinMacOSNotLink','Assert-WinMacOSSafeDeletePath','Close-WinMacOSSafeDeleteEntries','ConvertTo-WinMacOSComparablePath','Get-WinMacOSPathEntryKind','Get-WinMacOSReparseTag','Get-WinMacOSSafeDeleteRelativeParts','Initialize-WinMacOSDirectories','Initialize-WinMacOSSafeDeleteNative','New-WinMacOSAccessRuleObject','New-WinMacOSDirectorySecurityObject','New-WinMacOSSidObject','Open-WinMacOSSafeDeleteChain','Protect-WinMacOSBackupDirectory','Remove-WinMacOSHandleChildren','Remove-WinMacOSLinkOnly','Remove-WinMacOSSafeChildren','Remove-WinMacOSSafeItem','Remove-WinMacOSSafeItemHandle','Set-WinMacOSDirectoryAcl','Test-WinMacOSIsWindows','Test-WinMacOSPathWithinRoot','Test-WinMacOSSafeDeleteHandleMode','Write-WinMacOSAtomicText','Write-WinMacOSSafeDeleteLog')) {
+  $found = @($commonAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $wanted }, $true))
+  if ($found.Count -ne 1) { throw "Expected one function $wanted" }
+  . ([scriptblock]::Create($found[0].Extent.Text))
+}
+$tokens = $null; $errors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile([IO.Path]::Combine($env:QA_SCRIPTS, 'FirstLogon-Setup.ps1'), [ref]$tokens, [ref]$errors)
+if ($errors.Count) { throw 'Parse error loading early marker helper' }
+$found = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Write-WinMacOSEarlyFailureMarker' }, $true))
+if ($found.Count -ne 1) { throw 'Expected early marker helper' }
+. ([scriptblock]::Create($found[0].Extent.Text))
+'''
+
 def test_acl_lock_failure_writes_first_logon_failed(tmp_path):
     body = r'''
 function Protect-WinMacOSScriptsDirectory { throw 'scripts ACL refused' }
@@ -289,7 +306,7 @@ Save-TestResult @{
     text = $(if ([IO.File]::Exists($failedMarker)) { [IO.File]::ReadAllText($failedMarker) } else { '' })
 }
 '''
-    result = run_ps(tmp_path, [], SETUP + "\n" + body)
+    result = run_ps(tmp_path, [], SETUP + "\n" + LOADER + body)
     assert result["threw"] is True
     assert result["failed"] is True
     assert result["done"] is False

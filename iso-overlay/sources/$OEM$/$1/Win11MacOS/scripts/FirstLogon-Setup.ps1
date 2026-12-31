@@ -53,6 +53,35 @@ function Register-WinMacOSDownloadFailure {
     return $false
 }
 
+
+function Write-WinMacOSEarlyFailureMarker {
+    # Runs before kit lockdown. Refuse reparse points on every component before
+    # creating state, writing first-logon.failed, or deleting first-logon.done.
+    param([Parameter(Mandatory = $true)][string]$Content)
+    Assert-WinMacOSNoReparsePoint -Path $kitRoot -ErrorAction Stop
+    Assert-WinMacOSNoReparsePoint -Path $stateDir -ErrorAction Stop
+    Assert-WinMacOSNoReparsePoint -Path $failedMarker -ErrorAction Stop
+    Assert-WinMacOSNoReparsePoint -Path $doneMarker -ErrorAction Stop
+    if (-not (Test-Path -LiteralPath $stateDir)) {
+        New-Item -ItemType Directory -Path $stateDir -Force -ErrorAction Stop | Out-Null
+    }
+    Assert-WinMacOSNoReparsePoint -Path $stateDir -ErrorAction Stop
+    $stateItem = Get-Item -LiteralPath $stateDir -Force -ErrorAction Stop
+    if (-not $stateItem.PSIsContainer) { throw "Refusing early failure marker: $stateDir is not a directory" }
+    foreach ($marker in @($failedMarker, $doneMarker)) {
+        if (Test-Path -LiteralPath $marker) {
+            $attrs = [IO.File]::GetAttributes($marker)
+            if (($attrs -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+                throw "Refusing early failure marker: $marker is a reparse point"
+            }
+        }
+    }
+    Write-WinMacOSAtomicText -Path $failedMarker -Content $Content -ErrorAction Stop
+    if (Test-Path -LiteralPath $doneMarker) {
+        [void](Remove-WinMacOSSafeItem -Path $doneMarker -Root @($kitRoot) -FileOnly -LogName 'first-logon.log' -ErrorAction Stop)
+    }
+}
+
 Import-Module (Join-Path $scriptsDir 'lib\Common.psm1') -Force
 Initialize-WinMacOSDirectories
 try {
@@ -60,10 +89,10 @@ try {
 } catch {
     Write-WinMacOSLog -Message "Could not secure the kit scripts directory; stopping setup: $_" -Level 'ERROR' -LogName 'first-logon.log'
     try {
-        if (-not (Test-Path -LiteralPath $stateDir)) { New-Item -ItemType Directory -Path $stateDir -Force | Out-Null }
-        Set-Content -LiteralPath $failedMarker -Value "status=failed`nfailed-at=$((Get-Date).ToUniversalTime().ToString('o'))`nerror=ACL lock failed: $($_.Exception.Message)" -Encoding UTF8
-        if (Test-Path -LiteralPath $doneMarker) { Remove-Item -LiteralPath $doneMarker -Force -ErrorAction SilentlyContinue }
-    } catch {}
+        Write-WinMacOSEarlyFailureMarker -Content "status=failed`nfailed-at=$((Get-Date).ToUniversalTime().ToString('o'))`nerror=ACL lock failed: $($_.Exception.Message)"
+    } catch {
+        Write-WinMacOSLog -Message "Could not record first-logon.failed safely: $($_.Exception.Message)" -Level 'ERROR' -LogName 'first-logon.log'
+    }
     throw
 }
 try {
@@ -71,10 +100,10 @@ try {
 } catch {
     Write-WinMacOSLog -Message "Could not lock the kit directories; stopping setup: $_" -Level 'ERROR' -LogName 'first-logon.log'
     try {
-        if (-not (Test-Path -LiteralPath $stateDir)) { New-Item -ItemType Directory -Path $stateDir -Force | Out-Null }
-        Set-Content -LiteralPath $failedMarker -Value "status=failed`nfailed-at=$((Get-Date).ToUniversalTime().ToString('o'))`nerror=ACL lock failed: $($_.Exception.Message)" -Encoding UTF8
-        if (Test-Path -LiteralPath $doneMarker) { Remove-Item -LiteralPath $doneMarker -Force -ErrorAction SilentlyContinue }
-    } catch {}
+        Write-WinMacOSEarlyFailureMarker -Content "status=failed`nfailed-at=$((Get-Date).ToUniversalTime().ToString('o'))`nerror=ACL lock failed: $($_.Exception.Message)"
+    } catch {
+        Write-WinMacOSLog -Message "Could not record first-logon.failed safely: $($_.Exception.Message)" -Level 'ERROR' -LogName 'first-logon.log'
+    }
     throw
 }
 
@@ -152,16 +181,37 @@ try {
                         Expand-Archive -LiteralPath $depsZip -DestinationPath $depsExtract -Force
                         $x64Deps = @(Get-ChildItem -LiteralPath (Join-Path $depsExtract 'x64') -Filter '*.appx' -File -ErrorAction SilentlyContinue)
                         $depFailures = New-Object System.Collections.Generic.List[string]
+                        $depErrors = New-Object System.Collections.Generic.List[object]
                         foreach ($depPkg in $x64Deps) {
                             try {
                                 Add-AppxPackage -Path $depPkg.FullName -ErrorAction Stop
                             } catch {
                                 $depFailures.Add("$($depPkg.Name): $($_.Exception.Message)")
+                                $depErrors.Add($_)
                                 Write-WinMacOSLog -Message "App Installer dependency $($depPkg.Name) failed to install: $($_.Exception.Message)" -Level 'ERROR' -LogName 'first-logon.log'
                             }
                         }
                         if ($depFailures.Count -gt 0) {
-                            throw "App Installer dependency install failed: $($depFailures -join '; ')"
+                            # Every dependency install failure is critical. Signature and trust
+                            # rejections are not reliably distinguishable from other deployment
+                            # errors after PowerShell wraps them, so this fails closed.
+                            $depMessage = "App Installer dependency install failed: $($depFailures -join '; ')"
+                            Add-WinMacOSCriticalFailure -Reason $depMessage
+                            $depInner = $depErrors[0].Exception
+                            $depEx = New-Object System.Security.SecurityException($depMessage, $depInner)
+                            $depKind = 'dependency'
+                            if (Test-WinMacOSVerificationFailure -ErrorRecord $depErrors[0]) {
+                                $walk = $depInner
+                                while ($null -ne $walk) {
+                                    if ($null -ne $walk.Data -and $walk.Data.Contains('WinMacOSVerificationFailure')) {
+                                        $depKind = [string]$walk.Data['WinMacOSVerificationFailure']
+                                        break
+                                    }
+                                    $walk = $walk.InnerException
+                                }
+                            }
+                            $depEx.Data['WinMacOSVerificationFailure'] = $depKind
+                            throw $depEx
                         }
                     }
                     $bundlePath = Join-Path $wgStage ('Microsoft.DesktopAppInstaller-' + [guid]::NewGuid().ToString('N') + '.msixbundle')
@@ -384,7 +434,7 @@ try {
     $pf86 = [Environment]::GetEnvironmentVariable('ProgramFiles(x86)')
     $everythingExe = @(
         (Join-Path $env:ProgramFiles 'Everything\Everything.exe'),
-        (if ($pf86) { Join-Path $pf86 'Everything\Everything.exe' } else { $null })
+        $(if ($pf86) { Join-Path $pf86 'Everything\Everything.exe' } else { $null })
     ) | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
 
     if ($everythingExe) {
@@ -512,6 +562,11 @@ try {
                 Result    = if ($pythonSig.Passed) { 'PASS (Authenticode valid, Python Software Foundation)' } else { 'FAIL (' + [string]$pythonSig.Reason + ')' }
                 FilePath  = $pythonFile
             })
+            if (-not $pythonSig.Passed) {
+                $pythonFail = 'Python ' + [IO.Path]::GetFileName($pythonFile) + ' verification failure: ' + [string]$pythonSig.Reason
+                Write-WinMacOSLog -Message "Critical verification failure for $pythonFail" -Level 'ERROR' -LogName 'first-logon.log'
+                Add-WinMacOSCriticalFailure -Reason $pythonFail
+            }
         }
     } catch {
         $trustEntries.Add([PSCustomObject]@{
@@ -524,6 +579,8 @@ try {
             Signer    = 'not verified'
             Result    = 'FAIL (' + $_.Exception.Message + ')'
         })
+        [void](Register-WinMacOSDownloadFailure -Step 'Python Authenticode' -ErrorRecord $_)
+        Add-WinMacOSCriticalFailure -Reason ('Python verification failure: ' + $_.Exception.Message)
     }
 
     # Record actual cursor verification results and write the Trust Report.
@@ -593,7 +650,8 @@ try {
         $entryResult = if ($entry.PSObject.Properties['Result']) { [string]$entry.Result } else { '' }
         $entryName = if ($entry.PSObject.Properties['Name']) { [string]$entry.Name } else { 'unknown' }
         $cursorHashFailure = ($entryName -like '*Cursor*') -and ($entryHash -eq 'FAIL')
-        if ($cursorHashFailure -or ($entryHash -eq 'FAIL' -and ($entryResult -match 'SHA-256 mismatch|SHA-256 check failed|verification failed'))) {
+        $pythonFail = ($entryName -like 'Python *') -and $entryResult.StartsWith('FAIL')
+        if ($pythonFail -or $cursorHashFailure -or ($entryHash -eq 'FAIL' -and ($entryResult -match 'SHA-256 mismatch|SHA-256 check failed|verification failed'))) {
             Write-WinMacOSLog -Message "Critical verification failure for ${entryName}: $entryResult" -Level 'ERROR' -LogName 'first-logon.log'
             if ((Test-Path variable:criticalFailures) -and -not $criticalFailures.Contains("${entryName}: $entryResult")) {
                 $criticalFailures.Add("${entryName}: $entryResult")

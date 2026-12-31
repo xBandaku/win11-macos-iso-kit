@@ -231,7 +231,7 @@ function New-WinMacOSVerificationException {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)][string]$Message,
-        [Parameter(Mandatory = $true)][ValidateSet('hash', 'signer', 'policy', 'staging')][string]$Kind
+        [Parameter(Mandatory = $true)][ValidateSet('hash', 'signer', 'policy', 'staging', 'dependency')][string]$Kind
     )
     $ex = New-Object System.Security.SecurityException($Message)
     $ex.Data['WinMacOSVerificationFailure'] = $Kind
@@ -288,7 +288,7 @@ function Invoke-SafeHttpsDownload {
         $env:TEMP,
         $env:TMP,
         $env:LOCALAPPDATA,
-        (if ($env:USERPROFILE) { Join-Path $env:USERPROFILE 'Downloads' } else { $null })
+        $(if ($env:USERPROFILE) { Join-Path $env:USERPROFILE 'Downloads' } else { $null })
     ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
     $destFull = [System.IO.Path]::GetFullPath($Destination)
     foreach ($badRoot in $forbiddenRoots) {
@@ -1903,7 +1903,7 @@ function Get-WinMacOSStagingEntryState {
                 throw (New-WinMacOSVerificationException -Kind staging -Message ("Refusing staging path: $current is a reparse point or link"))
             }
             if ($current -eq $full -and ($attributes -band [IO.FileAttributes]::Directory) -eq 0) {
-                throw "Refusing staging path: $current is not a directory"
+                throw (New-WinMacOSVerificationException -Kind staging -Message ("Refusing staging path: $current is not a directory"))
             }
         }
         $current = [IO.Path]::GetDirectoryName($current)

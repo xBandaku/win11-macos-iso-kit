@@ -67,7 +67,11 @@ jobs:
             Install-Module -Name PSScriptAnalyzer -Scope CurrentUser -Force -SkipPublisherCheck
           }
           Import-Module PSScriptAnalyzer -ErrorAction Stop
+          if ($PSVersionTable.PSEdition -ne 'Desktop' -or $PSVersionTable.PSVersion.Major -ne 5) {
+            throw "Kit scripts must be parsed by Windows PowerShell 5.1; this host is $($PSVersionTable.PSEdition) $($PSVersionTable.PSVersion)"
+          }
           $files = Get-ChildItem -Path scripts, iso-overlay, tests/ci -Include '*.ps1', '*.psm1' -Recurse -File
+          $kitFiles = Get-ChildItem -Path scripts, iso-overlay -Include '*.ps1', '*.psm1' -Recurse -File
           foreach ($f in $files) {
             $tokens = $null; $errs = $null
             [void][System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$tokens, [ref]$errs)
@@ -75,7 +79,38 @@ jobs:
               throw "PS 5.1 parse error in $($f.FullName): $($errs -join '; ')"
             }
           }
-          Write-Output "PS 5.1 AST parse OK ($($files.Count) files)"
+          Write-Output "PS 5.1 AST parse OK ($($files.Count) files) on $($PSVersionTable.PSEdition) $($PSVersionTable.PSVersion)"
+          $bad = @('if','foreach','switch','while','for','do','try','trap','function','filter','workflow','param','begin','process','end','clean','dynamicparam','else','elseif','catch','finally','until')
+          $compatHits = New-Object System.Collections.Generic.List[string]
+          foreach ($f in $kitFiles) {
+            $tokens = $null; $errs = $null
+            $ast = [System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$tokens, [ref]$errs)
+            foreach ($c in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true)) {
+              $name = $c.GetCommandName()
+              if ($name -and $bad -contains $name.ToLowerInvariant()) {
+                $compatHits.Add("$($f.FullName):$($c.Extent.StartLineNumber): statement keyword '$name' used as a command (PS 7-only expression syntax)")
+              }
+            }
+            foreach ($tok in $tokens) {
+              if ($tok.Kind -in @('QuestionMark','QuestionQuestion','QuestionDot','AndAnd','OrOr') -or $tok.Text -eq '-Parallel') {
+                $compatHits.Add("$($f.FullName):$($tok.Extent.StartLineNumber): PS 7-only token $($tok.Kind) $($tok.Text)")
+              }
+            }
+          }
+          $syntaxSettings = @{
+            IncludeRules = @('PSUseCompatibleSyntax')
+            Rules = @{ PSUseCompatibleSyntax = @{ Enable = $true; TargetVersions = @('5.1') } }
+          }
+          foreach ($f in $kitFiles) {
+            foreach ($finding in @(Invoke-ScriptAnalyzer -Path $f.FullName -Settings $syntaxSettings)) {
+              $compatHits.Add("$($f.FullName):$($finding.Line): $($finding.RuleName): $($finding.Message)")
+            }
+          }
+          if ($compatHits.Count -gt 0) {
+            $compatHits | ForEach-Object { Write-Output $_ }
+            throw "Windows PowerShell 5.1 compatibility gate failed with $($compatHits.Count) finding(s)"
+          }
+          Write-Output "Windows PowerShell 5.1 compatibility gate: PASS ($($kitFiles.Count) kit files)"
           $findings = @(foreach ($p in 'scripts', 'iso-overlay', 'tests/ci') { Invoke-ScriptAnalyzer -Path $p -Recurse -Severity Error })
           if ($findings.Count -gt 0) {
             $findings | Format-Table ScriptPath, Line, RuleName, Message -AutoSize

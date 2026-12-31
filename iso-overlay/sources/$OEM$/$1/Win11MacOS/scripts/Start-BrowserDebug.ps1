@@ -37,7 +37,7 @@ function Find-Chrome {
     $pf86 = [Environment]::GetEnvironmentVariable('ProgramFiles(x86)')
     $candidates = @(
         (Join-Path $env:ProgramFiles 'Google\Chrome\Application\chrome.exe'),
-        (if ($pf86) { Join-Path $pf86 'Google\Chrome\Application\chrome.exe' } else { $null }),
+        $(if ($pf86) { Join-Path $pf86 'Google\Chrome\Application\chrome.exe' } else { $null }),
         (Join-Path $env:LOCALAPPDATA 'Google\Chrome\Application\chrome.exe')
     )
     return ($candidates | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1)
@@ -46,7 +46,7 @@ function Find-Chrome {
 function Find-Edge {
     $pf86 = [Environment]::GetEnvironmentVariable('ProgramFiles(x86)')
     $candidates = @(
-        (if ($pf86) { Join-Path $pf86 'Microsoft\Edge\Application\msedge.exe' } else { $null }),
+        $(if ($pf86) { Join-Path $pf86 'Microsoft\Edge\Application\msedge.exe' } else { $null }),
         (Join-Path $env:ProgramFiles 'Microsoft\Edge\Application\msedge.exe')
     )
     return ($candidates | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1)

@@ -446,11 +446,80 @@ ensure_live_nbd_export() {
   local exp_out=""
   if exp_out="$(qmp nbd-export-start "${LIVE_NBD_PORT}" disk0 2>&1)"; then
     LIVE_NBD_STARTED=1
-    log_action "Started QEMU built-in read-only NBD export: nbd://127.0.0.1:${LIVE_NBD_PORT}/disk0"
+    log_action "Started QEMU built-in read-only NBD export: nbd://127.0.0.1:${LIVE_NBD_PORT}/disk0 ${exp_out}"
     return 0
   fi
   log_action "WARN: could not start QEMU built-in NBD export on port ${LIVE_NBD_PORT}: ${exp_out}"
   return 1
+}
+
+
+# Kernel NBD partition nodes can exist while reads of those partitions return EIO.
+# Fall back to a sparse userspace copy of the live export, then attach each GPT
+# partition read-only with losetup offsets. The copy is taken while QEMU is running.
+live_nbd_partition_reads_fail() {
+  local part
+  local saw=0
+  for part in /dev/nbd1p*; do
+    [[ -b "${part}" ]] || continue
+    saw=1
+    if ! sudo dd if="${part}" of=/dev/null bs=512 count=1 status=none 2>/dev/null; then
+      return 0
+    fi
+  done
+  if [[ "${saw}" -eq 0 ]]; then
+    return 0
+  fi
+  return 1
+}
+
+live_nbd_userspace_parts() {
+  local raw="${WORK}/live-nbd.raw"
+  local start count loopdev idx=0
+  LIVE_LOOP_DEVS=()
+  rm -f -- "${raw}"
+  if ! qemu-img convert -f raw -O raw "nbd://127.0.0.1:${LIVE_NBD_PORT}/disk0" "${raw}"; then
+    log_action "WARN: userspace copy of live NBD export failed"
+    return 1
+  fi
+  while IFS=' ' read -r start count; do
+    [[ -n "${start}" && -n "${count}" ]] || continue
+    idx=$((idx + 1))
+    loopdev="$(sudo losetup -r -o $((start * 512)) --sizelimit $((count * 512)) -f --show "${raw}")" || continue
+    LIVE_LOOP_DEVS+=("${loopdev}")
+    printf '%s\n' "${loopdev}"
+  done < <(python3 - "${raw}" <<'PY'
+import struct, sys
+path = sys.argv[1]
+with open(path, "rb") as f:
+    f.seek(512)
+    hdr = f.read(92)
+    if hdr[:8] != b"EFI PART":
+        sys.exit(0)
+    part_lba = struct.unpack_from("<Q", hdr, 72)[0]
+    num = struct.unpack_from("<I", hdr, 80)[0]
+    entsz = struct.unpack_from("<I", hdr, 84)[0]
+    f.seek(part_lba * 512)
+    for _ in range(num):
+        e = f.read(entsz)
+        if len(e) < 48 or e[:16] == bytes([0]) * 16:
+            continue
+        start = struct.unpack_from("<Q", e, 32)[0]
+        end = struct.unpack_from("<Q", e, 40)[0]
+        if end >= start:
+            print(start, end - start + 1)
+PY
+  )
+  log_action "Live NBD userspace fallback attached ${idx} GPT partition(s) read-only from sparse copy" >&2
+}
+
+live_nbd_userspace_cleanup() {
+  local dev
+  for dev in "${LIVE_LOOP_DEVS[@]:-}"; do
+    if [[ -n "${dev}" ]]; then sudo losetup -d "${dev}" 2>/dev/null || true; fi
+  done
+  LIVE_LOOP_DEVS=()
+  rm -f -- "${WORK}/live-nbd.raw"
 }
 
 evidence_on_disk() {
@@ -460,9 +529,10 @@ evidence_on_disk() {
   if ! ensure_live_nbd_export; then
     return 1
   fi
+  local kernel_nbd=1
   if ! nbd_err="$(sudo qemu-nbd --read-only --format=raw --connect=/dev/nbd1 "nbd://127.0.0.1:${LIVE_NBD_PORT}/disk0" 2>&1)"; then
     [[ "${log_live}" -eq 1 ]] && log_action "WARN: live poll qemu-nbd --read-only --format=raw --connect=/dev/nbd1 nbd://127.0.0.1:${LIVE_NBD_PORT}/disk0 failed: ${nbd_err}"
-    return 1
+    kernel_nbd=0
   fi
   sudo partprobe /dev/nbd1 2>/dev/null || true
   sudo udevadm settle 2>/dev/null || true
@@ -470,7 +540,19 @@ evidence_on_disk() {
     compgen -G "/dev/nbd1p*" >/dev/null 2>&1 && break
     sleep 0.5
   done
-  for part in /dev/nbd1p*; do
+  local use_userspace=0
+  local -a live_parts=()
+  if [[ "${kernel_nbd}" -eq 0 ]] || live_nbd_partition_reads_fail; then
+    [[ "${log_live}" -eq 1 ]] && log_action "WARN: live NBD kernel partition reads failed; using userspace export copy"
+    sudo qemu-nbd --disconnect /dev/nbd1 2>/dev/null || true
+    use_userspace=1
+    mapfile -t live_parts < <(live_nbd_userspace_parts || true)
+  else
+    for part in /dev/nbd1p*; do
+      [[ -b "${part}" ]] && live_parts+=("${part}")
+    done
+  fi
+  for part in "${live_parts[@]}"; do
     [[ -b "${part}" ]] || continue
     if mount_ntfs_ro "${part}" "${MNT_DIR}" "${log_live}"; then
       if sudo test -d "${MNT_DIR}/Windows/System32"; then
@@ -505,7 +587,11 @@ evidence_on_disk() {
     fi
     [[ ${found} -eq 0 ]] && break
   done
-  sudo qemu-nbd --disconnect /dev/nbd1 2>/dev/null || true
+  if [[ "${use_userspace}" -eq 1 ]]; then
+    live_nbd_userspace_cleanup
+  else
+    sudo qemu-nbd --disconnect /dev/nbd1 2>/dev/null || true
+  fi
   return ${found}
 }
 
