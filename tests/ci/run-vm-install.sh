@@ -245,10 +245,37 @@ elif cmd == "quit":
     msg = {"execute": "quit"}
 elif cmd == "system_powerdown":
     msg = {"execute": "system_powerdown"}
-elif cmd == "stop":
-    msg = {"execute": "stop"}
-elif cmd == "cont":
-    msg = {"execute": "cont"}
+elif cmd == "nbd-export-start":
+    port = str(sys.argv[3])
+    dev = sys.argv[4]
+    def _send(obj):
+        s.sendall((json.dumps(obj) + "\n").encode())
+        while True:
+            buf = b""
+            while b"\n" not in buf:
+                chunk = s.recv(4096)
+                if not chunk:
+                    break
+                buf += chunk
+            resp = json.loads(buf.decode().splitlines()[0])
+            if "event" not in resp:
+                return resp
+    blk = _send({"execute": "query-block"})
+    nodes = [b["inserted"]["node-name"] for b in blk.get("return", []) if b.get("device") == dev and b.get("inserted")]
+    if not nodes:
+        print(f"device {dev} not found in query-block", file=sys.stderr)
+        sys.exit(1)
+    r1 = _send({"execute": "nbd-server-start", "arguments": {"addr": {"type": "inet", "data": {"host": "127.0.0.1", "port": port}}}})
+    if "error" in r1 and "already running" not in str(r1["error"]).lower():
+        print(json.dumps(r1), file=sys.stderr)
+        sys.exit(1)
+    r2 = _send({"execute": "block-export-add", "arguments": {"type": "nbd", "id": f"exp-{dev}", "node-name": nodes[0], "name": dev, "writable": False}})
+    if "error" in r2 and "already exists" not in str(r2["error"]).lower():
+        print(json.dumps(r2), file=sys.stderr)
+        sys.exit(1)
+    print(json.dumps({"ok": True, "node": nodes[0], "uri": f"nbd://127.0.0.1:{port}/{dev}"}))
+    s.close()
+    sys.exit(0)
 elif cmd == "mouse-move":
     ax, ay = int(sys.argv[3]), int(sys.argv[4])
     msg = {"execute": "input-send-event", "arguments": {"events": [{"type": "abs", "data": {"axis": "x", "value": ax}}, {"type": "abs", "data": {"axis": "y", "value": ay}}]}}
@@ -329,8 +356,8 @@ mount_ntfs_ro() {
       [[ "${log_err}" -eq 1 ]] && log_action "WARN: ${part} is BitLocker-encrypted (fstype=BitLocker) and dislocker is not installed"
       return 1
     fi
+    local dl_meta=""
     if [[ "${log_err}" -eq 1 ]] && command -v dislocker-metadata >/dev/null 2>&1; then
-      local dl_meta=""
       dl_meta="$(sudo dislocker-metadata -V "${part}" 2>&1 | grep -iE "version|state|status|convert|encrypt|percent|clear key|datum" | head -n 12 || true)"
       [[ -n "${dl_meta}" ]] && log_action "BitLocker metadata for ${part} (dislocker-metadata):"$'\n'"${dl_meta}"
     fi
@@ -364,7 +391,11 @@ mount_ntfs_ro() {
     if [[ "${log_err}" -eq 1 ]]; then
       log_action "WARN: dislocker --clearkey succeeded on ${part} but read-only NTFS loop mount failed | ntfs-3g ro,loop: ${err1} | ntfs-3g ro,loop,norecover: ${err2} | ntfs3 ro,loop,force: ${err3}"
       if [[ "${err1}" == *"NTFS signature is missing"* || "${err2}" == *"NTFS signature is missing"* ]]; then
-        log_action "DIAG: ${part} appears to be mid-BitLocker conversion (clearkey present, NTFS boot signature not yet readable through dislocker-file); read-only mount is unavailable until Windows completes conversion"
+        if [[ "${dl_meta}" == *"Size of conversion region: 0"* || "${dl_meta}" == *"ENCRYPTED (4)"* ]]; then
+          log_action "DIAG: ${part} is fully BitLocker-encrypted (conversion complete), but NTFS boot signature was not readable through dislocker-file (possible unclean shutdown or dirty NTFS state)"
+        else
+          log_action "DIAG: ${part} appears to be mid-BitLocker conversion (clearkey present, NTFS boot signature not yet readable through dislocker-file); read-only mount is unavailable until Windows completes conversion"
+        fi
       fi
     fi
     sudo umount "${DISLOCKER_DIR}" 2>/dev/null || true
@@ -405,19 +436,32 @@ umount_ntfs_ro() {
 }
 
 # Look for completion evidence on the disk while the VM runs (read-only via transient snapshot overlay).
+LIVE_NBD_PORT=$((10809 + ($$ % 1000)))
+LIVE_NBD_STARTED=0
+
+ensure_live_nbd_export() {
+  if [[ "${LIVE_NBD_STARTED}" -eq 1 ]]; then
+    return 0
+  fi
+  local exp_out=""
+  if exp_out="$(qmp nbd-export-start "${LIVE_NBD_PORT}" disk0 2>&1)"; then
+    LIVE_NBD_STARTED=1
+    log_action "Started QEMU built-in read-only NBD export: nbd://127.0.0.1:${LIVE_NBD_PORT}/disk0"
+    return 0
+  fi
+  log_action "WARN: could not start QEMU built-in NBD export on port ${LIVE_NBD_PORT}: ${exp_out}"
+  return 1
+}
+
 evidence_on_disk() {
-  local found=1 part log_live=0 paused=0 nbd_err=""
+  local found=1 part log_live=0 nbd_err=""
   [[ "${DESKTOP_SEEN:-0}" -eq 1 ]] && log_live=1
   sudo modprobe nbd max_part=8 2>/dev/null || true
-  # Briefly pause the VM so qcow2 L1/L2 metadata is crash-consistent while qemu-nbd reads it.
-  if [[ -n "${QEMU_PID:-}" ]] && kill -0 "${QEMU_PID}" 2>/dev/null; then
-    if qmp stop >/dev/null 2>&1; then
-      paused=1
-    fi
+  if ! ensure_live_nbd_export; then
+    return 1
   fi
-  if ! nbd_err="$(sudo qemu-nbd --read-only --snapshot --cache=none --connect=/dev/nbd1 "${DISK_QCOW2}" 2>&1)"; then
-    [[ "${log_live}" -eq 1 ]] && log_action "WARN: live poll qemu-nbd --read-only --snapshot --cache=none --connect=/dev/nbd1 failed: ${nbd_err}"
-    [[ ${paused} -eq 1 ]] && { qmp cont >/dev/null 2>&1 || true; }
+  if ! nbd_err="$(sudo qemu-nbd --read-only --format=raw --connect=/dev/nbd1 "nbd://127.0.0.1:${LIVE_NBD_PORT}/disk0" 2>&1)"; then
+    [[ "${log_live}" -eq 1 ]] && log_action "WARN: live poll qemu-nbd --read-only --format=raw --connect=/dev/nbd1 nbd://127.0.0.1:${LIVE_NBD_PORT}/disk0 failed: ${nbd_err}"
     return 1
   fi
   sudo partprobe /dev/nbd1 2>/dev/null || true
@@ -462,9 +506,6 @@ evidence_on_disk() {
     [[ ${found} -eq 0 ]] && break
   done
   sudo qemu-nbd --disconnect /dev/nbd1 2>/dev/null || true
-  if [[ ${paused} -eq 1 ]]; then
-    qmp cont >/dev/null 2>&1 || true
-  fi
   return ${found}
 }
 

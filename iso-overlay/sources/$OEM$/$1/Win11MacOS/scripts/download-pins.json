@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated": "2026-12-30",
+  "updated": "2026-12-31",
   "downloads": [
     {
       "id": "alt-app-switcher",
@@ -45,6 +45,26 @@
       "expectedSigner": null,
       "signaturePolicy": "hash-only",
       "signatureNote": "Non-executable cursor asset archive (.cur/.ani files only; vendor install.inf is never executed)."
+    },
+    {
+      "id": "winget-app-installer",
+      "name": "App Installer (winget)",
+      "version": "v1.30.320",
+      "url": "https://github.com/microsoft/winget-cli/releases/download/v1.30.320/Microsoft.DesktopAppInstaller_8wekyb3d8bbwe.msixbundle",
+      "sha256": "b2e5161a4e767b18965712a709ddb1b9c01e277a315deb0e125637fa2e627a3c",
+      "expectedSigner": "CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US",
+      "signaturePolicy": "require-valid",
+      "signatureNote": "Official microsoft/winget-cli v1.30.320 msixbundle signed by Microsoft Corporation; updates inbox v1.6.10121 whose certificate pin hits 0x8A15005E."
+    },
+    {
+      "id": "winget-app-installer-deps",
+      "name": "App Installer Dependencies (winget)",
+      "version": "v1.30.320",
+      "url": "https://github.com/microsoft/winget-cli/releases/download/v1.30.320/DesktopAppInstaller_Dependencies.zip",
+      "sha256": "30201a7a84d2204ec2f22729794f86f726cde5c6f33437d1e54a2bc113b500a0",
+      "expectedSigner": null,
+      "signaturePolicy": "hash-only",
+      "signatureNote": "Official microsoft/winget-cli v1.30.320 dependency archive (VCLibs + WindowsAppRuntime x64 .appx); verified by pinned SHA-256 and Windows Add-AppxPackage signature checks."
     }
   ]
 }

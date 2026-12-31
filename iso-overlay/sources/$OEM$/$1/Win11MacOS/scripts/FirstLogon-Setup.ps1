@@ -81,6 +81,71 @@ try {
     $downloadPins = Get-WinMacOSDownloadPins -ManifestPath (Join-Path $scriptsDir 'download-pins.json')
 
     if ($wingetReady) {
+        # Upgrade outdated inbox App Installer (< 1.10, e.g. v1.6.10121 on Win11 Eval ISO)
+        # whose rotated CDN certificate pin fails every install with 0x8A15005E (APPINSTALLER_CLI_ERROR_PINNED_CERTIFICATE_MISMATCH).
+        try {
+            $wgVerRaw = ((& winget --version 2>&1) | Select-Object -First 1)
+            $wgVerText = if ($wgVerRaw) { ([string]$wgVerRaw).Trim().TrimStart('v', 'V') } else { '' }
+            $wgNeedsUpgrade = $false
+            if ($wgVerText -match '^(\d+)\.(\d+)') {
+                $wgMaj = [int]$Matches[1]
+                $wgMin = [int]$Matches[2]
+                if ($wgMaj -lt 1 -or ($wgMaj -eq 1 -and $wgMin -lt 10)) {
+                    $wgNeedsUpgrade = $true
+                }
+            }
+            $wgPin = $downloadPins['winget-app-installer']
+            $wgDepsPin = $downloadPins['winget-app-installer-deps']
+            if ($wgNeedsUpgrade -and $wgPin) {
+                Write-WinMacOSLog -Message "Inbox winget ($wgVerRaw) is older than v1.10; updating App Installer to pinned $($wgPin.version)..." -LogName 'first-logon.log'
+                $wgStage = $null
+                $wgResult = 'FAIL'
+                $wgHashCheck = 'FAIL'
+                $wgSigner = 'not checked'
+                try {
+                    $wgStage = Initialize-WinMacOSStagingDirectory
+                    if ($wgDepsPin) {
+                        $depsZip = Join-Path $wgStage ('winget-deps-' + [guid]::NewGuid().ToString('N') + '.zip')
+                        $depsExtract = Join-Path $wgStage ('winget-deps-' + [guid]::NewGuid().ToString('N'))
+                        Invoke-SafeHttpsDownload -Url ([string]$wgDepsPin.url) -Destination $depsZip -ExpectedSha256 ([string]$wgDepsPin.sha256)
+                        Expand-Archive -LiteralPath $depsZip -DestinationPath $depsExtract -Force
+                        $x64Deps = @(Get-ChildItem -LiteralPath (Join-Path $depsExtract 'x64') -Filter '*.appx' -File -ErrorAction SilentlyContinue)
+                        foreach ($depPkg in $x64Deps) {
+                            try { Add-AppxPackage -Path $depPkg.FullName -ErrorAction SilentlyContinue } catch {}
+                        }
+                    }
+                    $bundlePath = Join-Path $wgStage ('Microsoft.DesktopAppInstaller-' + [guid]::NewGuid().ToString('N') + '.msixbundle')
+                    Invoke-SafeHttpsDownload -Url ([string]$wgPin.url) -Destination $bundlePath -ExpectedSha256 ([string]$wgPin.sha256)
+                    $wgHashCheck = 'PASS'
+                    $sigCheck = Test-WinMacOSAuthenticodeSignature -Path $bundlePath -SignaturePolicy ([string]$wgPin.signaturePolicy) -ExpectedSigner ([string]$wgPin.expectedSigner) -Pin $wgPin -FailClosed
+                    $wgSigner = "$($sigCheck.Status): $($sigCheck.Signer)"
+                    Add-AppxPackage -Path $bundlePath -ForceApplicationShutdown -ErrorAction Stop
+                    Update-SessionPath | Out-Null
+                    $newWgVer = ((& winget --version 2>&1) | Select-Object -First 1)
+                    $wgResult = "PASS (updated to $newWgVer)"
+                    Write-WinMacOSLog -Message "Updated App Installer cleanly: $wgVerRaw -> $newWgVer ($wgSigner)" -LogName 'first-logon.log'
+                } catch {
+                    $wgResult = "FAIL ($($_.Exception.Message))"
+                    Write-WinMacOSLog -Message "Pinned App Installer update failed (continuing with inbox winget): $_" -Level 'WARN' -LogName 'first-logon.log'
+                } finally {
+                    try { Clear-WinMacOSStagingDirectory } catch {}
+                }
+                $trustEntries.Add([PSCustomObject]@{
+                    Name      = [string]$wgPin.name
+                    Source    = [string]$wgPin.url
+                    Staging   = if ($wgStage) { $wgStage } else { Get-WinMacOSStagingDirectory }
+                    Version   = [string]$wgPin.version
+                    Sha256    = [string]$wgPin.sha256
+                    HashCheck = $wgHashCheck
+                    Policy    = [string]$wgPin.signaturePolicy
+                    Signer    = $wgSigner
+                    Result    = $wgResult
+                })
+            }
+        } catch {
+            Write-WinMacOSLog -Message "Could not check/update App Installer version: $_" -Level 'WARN' -LogName 'first-logon.log'
+        }
+
         # Agent-ready runtimes first
         $runtimePackages = @(Get-WinMacOSPinnedPackages -Group Runtime)
         foreach ($pkg in $runtimePackages) {
@@ -215,11 +280,11 @@ try {
     $aasHashCheck = 'SKIPPED'
     $aasSigner = 'Previously installed'
     if (-not (Test-Path -LiteralPath $altAppExe)) {
-        $aasStagingDir = Initialize-WinMacOSStagingDirectory
-        $aasZip = Join-Path $aasStagingDir ('aas-' + [guid]::NewGuid().ToString('N') + '.zip')
-        $aasStageExtract = Join-Path $aasStagingDir ('aas-extract-' + [guid]::NewGuid().ToString('N'))
         $aasHashCheck = 'FAIL'
         try {
+            $aasStagingDir = Initialize-WinMacOSStagingDirectory
+            $aasZip = Join-Path $aasStagingDir ('aas-' + [guid]::NewGuid().ToString('N') + '.zip')
+            $aasStageExtract = Join-Path $aasStagingDir ('aas-extract-' + [guid]::NewGuid().ToString('N'))
             if (-not $aasPin) { throw 'Missing alt-app-switcher entry in download-pins.json' }
             Write-WinMacOSLog -Message "Downloading pinned AltAppSwitcher $($aasPin.version) into locked staging ($aasStagingDir)..." -LogName 'first-logon.log'
             Invoke-SafeHttpsDownload -Url ([string]$aasPin.url) -Destination $aasZip -ExpectedSha256 ([string]$aasPin.sha256)
@@ -238,7 +303,7 @@ try {
             $aasResult = "FAIL ($($_.Exception.Message))"
             Write-WinMacOSLog -Message "AltAppSwitcher pinned install failed (fail-closed): $_" -Level 'WARN' -LogName 'first-logon.log'
         } finally {
-            Clear-WinMacOSStagingDirectory
+            try { Clear-WinMacOSStagingDirectory } catch {}
         }
     }
     if (Test-Path -LiteralPath (Join-Path $kitRoot 'tools')) {

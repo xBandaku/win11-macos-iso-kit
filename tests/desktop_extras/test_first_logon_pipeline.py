@@ -124,3 +124,38 @@ def test_first_logon_setup_fault_tolerance_and_ast() -> None:
         f"$t=$null;$e=$null;[void][System.Management.Automation.Language.Parser]::ParseFile('{FIRST_LOGON}',[ref]$t,[ref]$e);$e.Count"
     )
     assert proc.returncode == 0 and proc.stdout.strip() == "0", (proc.stdout, proc.stderr)
+
+def test_staging_readexecute_allows_ntfs_synchronize_and_blocks_writes() -> None:
+    ps = """
+Set-StrictMode -Version Latest
+$rx = [int64][int]([System.Security.AccessControl.FileSystemRights]::ReadAndExecute -bor [System.Security.AccessControl.FileSystemRights]::Synchronize)
+$ntfsRx = [int64]0x001200A9
+if (($ntfsRx -band (-bnot $rx)) -ne 0) { throw 'NTFS RX rejected' }
+foreach ($bad in @(
+    [System.Security.AccessControl.FileSystemRights]::CreateFiles,
+    [System.Security.AccessControl.FileSystemRights]::AppendData,
+    [System.Security.AccessControl.FileSystemRights]::WriteData,
+    [System.Security.AccessControl.FileSystemRights]::WriteAttributes,
+    [System.Security.AccessControl.FileSystemRights]::Delete
+)) {
+    $mask = $ntfsRx -bor [int64][int]$bad
+    if (($mask -band (-bnot $rx)) -eq 0) { throw "Write bit $bad was not rejected" }
+}
+'STAGING-MASK-OK'
+"""
+    proc = _run_ps(ps)
+    assert proc.returncode == 0 and 'STAGING-MASK-OK' in proc.stdout, (proc.stdout, proc.stderr)
+    assert 'FileSystemRights]::Synchronize' in COMMON.read_text(encoding='utf-8')
+
+
+def test_winget_app_installer_pin_and_altappswitcher_staging_guard() -> None:
+    pins_path = REPO / 'iso-overlay' / 'sources' / '$OEM$' / '$1' / 'Win11MacOS' / 'scripts' / 'download-pins.json'
+    pins = {d['id']: d for d in json.loads(pins_path.read_text(encoding='utf-8'))['downloads']}
+    assert 'winget-app-installer' in pins and pins['winget-app-installer']['signaturePolicy'] == 'require-valid'
+    assert len(pins['winget-app-installer']['sha256']) == 64
+    assert 'winget-app-installer-deps' in pins and len(pins['winget-app-installer-deps']['sha256']) == 64
+    fl_text = FIRST_LOGON.read_text(encoding='utf-8')
+    assert 'winget-app-installer' in fl_text and '0x8A15005E' in fl_text
+    idx = fl_text.index('if (-not (Test-Path -LiteralPath $altAppExe))')
+    sl = fl_text[idx:idx + 300]
+    assert sl.index('try {') < sl.index('Initialize-WinMacOSStagingDirectory')

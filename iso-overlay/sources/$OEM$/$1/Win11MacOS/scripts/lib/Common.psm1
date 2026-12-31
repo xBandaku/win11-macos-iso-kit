@@ -1919,7 +1919,8 @@ function Assert-WinMacOSTrustedStagingDirectory {
     if ($null -eq $raw.DiscretionaryAcl) {
         throw "Refusing staging path $Path : it has no access control list. The folder was not changed."
     }
-    $readExecute = [int64][int][System.Security.AccessControl.FileSystemRights]::ReadAndExecute
+    # Windows NTFS unconditionally sets Synchronize (0x00100000) on ReadAndExecute Allow ACEs (0x001200A9).
+    $readExecute = [int64][int]([System.Security.AccessControl.FileSystemRights]::ReadAndExecute -bor [System.Security.AccessControl.FileSystemRights]::Synchronize)
     $fullControl = [int64][int][System.Security.AccessControl.FileSystemRights]::FullControl
     $control = @{}
     foreach ($rule in @($acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))) {
