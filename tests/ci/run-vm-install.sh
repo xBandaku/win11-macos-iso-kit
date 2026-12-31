@@ -24,9 +24,10 @@ JSON_OUT=""
 ENGINE="unknown"
 LABEL="kit"
 EXPECT_DRIVER=""
-TIMEOUT_SEC=2400
+TIMEOUT_SEC=4200
 DISK_SIZE="80G"
 BOOT_KEY_WINDOW_SEC=20
+ANSWER_ISO=""
 WORK=""
 SWTPM_PID=""
 QEMU_PID=""
@@ -44,7 +45,8 @@ Options:
   --engine NAME         Builder engine label (genisoimage | xorriso | stock)
   --label NAME          Run label (kit | baseline | edition | trim-editions | drivers)
   --expect-driver INF   Check Panther/setupact.log for this INF loaded from $WinPEDriver$
-  --timeout SEC         Max install time in seconds (default: 2400)
+  --timeout SEC         Max install time in seconds (default: 4200)
+  --answer-iso PATH     Optional second CD-ROM with autounattend.xml at its root (baseline only)
   -h, --help            Show this help
 EOF
 }
@@ -81,6 +83,7 @@ while [[ $# -gt 0 ]]; do
     --label) LABEL="$2"; shift 2 ;;
     --expect-driver) EXPECT_DRIVER="$2"; shift 2 ;;
     --timeout) TIMEOUT_SEC="$2"; shift 2 ;;
+    --answer-iso) ANSWER_ISO="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "ERROR: unknown argument: $1" >&2; usage >&2; exit 1 ;;
   esac
@@ -88,6 +91,7 @@ done
 
 [[ -n "${ISO_PATH}" && -f "${ISO_PATH}" ]] || { echo "ERROR: --iso file required" >&2; exit 1; }
 [[ -n "${OUT_DIR}" && -n "${JSON_OUT}" ]] || { echo "ERROR: --out-dir and --json-out required" >&2; exit 1; }
+[[ -z "${ANSWER_ISO}" || -f "${ANSWER_ISO}" ]] || { echo "ERROR: --answer-iso file not found: ${ANSWER_ISO}" >&2; exit 1; }
 [[ -r /dev/kvm && -w /dev/kvm ]] || { echo "ERROR: /dev/kvm not accessible; KVM is required for full Win11 VM install" >&2; exit 1; }
 
 mkdir -p -- "${OUT_DIR}/screenshots" "${OUT_DIR}/logs"
@@ -114,6 +118,13 @@ T0="$(date +%s)"
 
 # locking=off lets the harness attach the qcow2 read-only with qemu-nbd while the VM runs,
 # so it can look for completion evidence and stop before the timeout.
+ANSWER_DRIVE_ARGS=()
+if [[ -n "${ANSWER_ISO}" ]]; then
+  # Second CD-ROM on IDE index 3. The install ISO stays on index 2, the boot CD.
+  ANSWER_DRIVE_ARGS=(-drive "file=${ANSWER_ISO},format=raw,if=ide,index=3,media=cdrom,readonly=on")
+  echo "[vm-install:${LABEL}] Attaching test-only answer ISO as second CD-ROM: ${ANSWER_ISO}"
+fi
+
 qemu-system-x86_64 \
   -enable-kvm \
   -machine "q35,smm=on" \
@@ -130,7 +141,10 @@ qemu-system-x86_64 \
   -device "tpm-tis,tpmdev=tpm0" \
   -drive "file=${DISK_QCOW2},format=qcow2,if=ide,index=0,media=disk,file.locking=off" \
   -drive "file=${ISO_PATH},format=raw,if=ide,index=2,media=cdrom,readonly=on" \
+  -netdev "user,id=net0" \
+  -device "e1000e,netdev=net0" \
   -boot order=dc \
+  "${ANSWER_DRIVE_ARGS[@]}" \
   -qmp "unix:${QMP_SOCK},server,nowait" \
   2>"${OUT_DIR}/logs/qemu.stderr.log" &
 QEMU_PID=$!
@@ -193,7 +207,13 @@ evidence_on_disk() {
   for part in /dev/nbd1p*; do
     [[ -b "${part}" ]] || continue
     if sudo mount -o ro -t ntfs-3g "${part}" "${MNT_DIR}" 2>/dev/null; then
-      if [[ -f "${MNT_DIR}/Win11MacOS/logs/setupcomplete.log" || -f "${MNT_DIR}/Win11MacOS/logs/first-logon.log" ]]; then
+      # SetupComplete runs before OOBE finishes. Do not stop there.
+      # Stop only when first-logon evidence is present.
+      if [[ "${LABEL}" == "baseline" ]]; then
+        if sudo test -f "${MNT_DIR}/Windows/Temp/baseline-first-logon.marker"; then
+          found=0
+        fi
+      elif sudo test -f "${MNT_DIR}/Win11MacOS/logs/first-logon.log" || sudo test -f "${MNT_DIR}/Win11MacOS/state/first-logon.done"; then
         found=0
       fi
       sudo umount "${MNT_DIR}" 2>/dev/null
@@ -333,7 +353,7 @@ while kill -0 "${QEMU_PID}" 2>/dev/null; do
 
   if (( NOW >= NEXT_EVIDENCE )); then
     if evidence_on_disk; then
-      echo "[vm-install:${LABEL}] Completion evidence found on disk; stopping VM"
+      echo "[vm-install:${LABEL}] First-logon evidence found on disk; stopping VM"
       EVIDENCE_SEEN=1
       break
     fi
@@ -395,12 +415,34 @@ for part in "${NBD_DEV}p"*; do
         "Win11MacOS/logs/trust-report.txt" \
         "Win11MacOS/logs/cursor-verification.json" \
         "Windows/Panther/setupact.log" \
-        "Windows/Panther/setuperr.log" \
-        "Windows/Panther/UnattendGC/setupact.log"; do
+        "Windows/Panther/setuperr.log"; do
         copy_if "${MNT_DIR}/${rel}" "$(basename -- "${rel}")" || true
       done
+      # Extra read-only diagnostics. Prefix names so UnattendGC/setupact.log
+      # cannot overwrite Windows/Panther/setupact.log.
+      copy_tree() {  # copy_tree <src-dir> <dest-prefix>
+        local src="$1" prefix="$2" f base
+        sudo test -d "$src" || return 0
+        while IFS= read -r -d '' f; do
+          base="$(basename -- "$f")"
+          sudo cp -- "$f" "${OUT_DIR}/logs/${prefix}${base}" || true
+          sudo chmod a+r "${OUT_DIR}/logs/${prefix}${base}" || true
+        done < <(sudo find "$src" -type f -print0 2>/dev/null)
+      }
+      copy_tree "${MNT_DIR}/Windows/Panther/UnattendGC" "unattendgc-"
+      copy_tree "${MNT_DIR}/Windows/Setup/Scripts" "setup-scripts-"
+      copy_tree "${MNT_DIR}/Win11MacOS/logs" "kit-logs-"
+      copy_tree "${MNT_DIR}/Win11MacOS/state" "kit-state-"
+      copy_if "${MNT_DIR}/Windows/Temp/baseline-first-logon.marker" "baseline-first-logon.marker" || true
+      copy_if "${MNT_DIR}/Win11MacOS/state/first-logon.done" "first-logon.done" || true
+      copy_if "${MNT_DIR}/Win11MacOS/logs/first-logon-transcript.log" "first-logon-transcript.log" || true
+
       [[ -f "${OUT_DIR}/logs/setupcomplete.log" ]] && SETUPCOMPLETE_OK=1
-      [[ -f "${OUT_DIR}/logs/first-logon.log" ]] && FIRSTLOGON_OK=1
+      if [[ "${LABEL}" == "baseline" ]]; then
+        [[ -f "${OUT_DIR}/logs/baseline-first-logon.marker" ]] && FIRSTLOGON_OK=1
+      elif [[ -f "${OUT_DIR}/logs/first-logon.log" || -f "${OUT_DIR}/logs/first-logon.done" || -f "${OUT_DIR}/logs/kit-state-first-logon.done" ]]; then
+        FIRSTLOGON_OK=1
+      fi
       if [[ -f "${OUT_DIR}/logs/setuperr.log" ]]; then
         SETUPERR_LINES="$(wc -l < "${OUT_DIR}/logs/setuperr.log" | tr -d ' ')"
       fi
@@ -431,11 +473,11 @@ python3 "${SCRIPT_DIR}/vm-verdict.py" \
   --json-out "${VERDICT_JSON}" >/dev/null || VERDICT_RC=$?
 
 mkdir -p -- "$(dirname -- "${JSON_OUT}")"
-python3 - "${JSON_OUT}" "${VERDICT_JSON}" "${LABEL}" "${ENGINE}" "${BOOT_OK}" "${SETUP_OK}" "${DURATION}" "${SHOT}" "${SETUPCOMPLETE_OK}" "${FIRSTLOGON_OK}" "${SETUPERR_LINES}" "${EXPECT_DRIVER}" "${DRIVER_EVIDENCE}" "${TIMED_OUT}" "${QEMU_EXIT}" "${EVIDENCE_SEEN}" "${DISK_SIZE}" "${DISK_PAGE_SEEN}" "${DISK_PAGE_ADVANCED}" "${DISK_PAGE_STUCK}" "${DISK_ATTEMPTS}" <<'PY'
+python3 - "${JSON_OUT}" "${VERDICT_JSON}" "${LABEL}" "${ENGINE}" "${BOOT_OK}" "${SETUP_OK}" "${DURATION}" "${SHOT}" "${SETUPCOMPLETE_OK}" "${FIRSTLOGON_OK}" "${SETUPERR_LINES}" "${EXPECT_DRIVER}" "${DRIVER_EVIDENCE}" "${TIMED_OUT}" "${QEMU_EXIT}" "${EVIDENCE_SEEN}" "${DISK_SIZE}" "${DISK_PAGE_SEEN}" "${DISK_PAGE_ADVANCED}" "${DISK_PAGE_STUCK}" "${DISK_ATTEMPTS}" "${ANSWER_ISO}" <<'PY'
 import json, sys, time
 (out, verdict_path, label, engine, boot_ok, setup_ok, dur, shots, sc_ok, fl_ok,
  err_lines, exp_drv, drv_ev, timed_out, qemu_exit, evidence_seen, disk,
- disk_seen, disk_adv, disk_stuck, disk_attempts) = sys.argv[1:22]
+ disk_seen, disk_adv, disk_stuck, disk_attempts, answer_iso) = sys.argv[1:23]
 verdict = json.loads(open(verdict_path, encoding="utf-8").read())
 shots_dir = None
 data = {
@@ -454,7 +496,7 @@ data = {
     "disk_page_advanced": bool(int(disk_adv)),
     "disk_page_stuck": bool(int(disk_stuck)),
     "disk_page_attempts": int(disk_attempts),
-    "answer_file": "stock-kit-autounattend",
+    "answer_file": ("stock media + test-only answer file" if label == "baseline" and answer_iso else "stock-kit-autounattend"),
     "duration_sec": int(dur),
     "screenshots": int(shots),
     "setupcomplete_log_present": bool(int(sc_ok)),

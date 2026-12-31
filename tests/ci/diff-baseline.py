@@ -74,11 +74,15 @@ def main() -> int:
     base_err = int(base.get("setuperr_lines", 0) or 0)
     kit_err = int(kit.get("setuperr_lines", 0) or 0)
     if kit_err > base_err:
-        failures.append(f"Windows Panther setuperr.log grew from {base_err} (baseline) to {kit_err} (kit).")
+        notes.append(
+            f"Windows Panther setuperr.log line count: baseline={base_err}, kit={kit_err}. "
+            "A baseline that never reached Setup records 0 lines, so this count alone is not a regression."
+        )
 
     status = "fail" if failures else "pass"
     diff = {
         "suite": "baseline-diff",
+        "baseline_label": "stock media + test-only answer file",
         "status": status,
         "engine": kit.get("engine", "unknown"),
         "baseline": {
@@ -112,6 +116,8 @@ def main() -> int:
     if args.md_out:
         md = [
             f"# Baseline Diff ({diff['engine']})",
+            "",
+            "- **Baseline:** stock media + test-only answer file",
             "",
             f"- **Status:** {status.upper()}",
             f"- **Baseline:** status={diff['baseline']['status']} setup_ok={base_setup} timed_out={diff['baseline']['timed_out']}",

@@ -77,3 +77,23 @@ def test_make_report_mixed_bom_and_nobom_propagates_fail(tmp_path: Path) -> None
     assert len(report["suites"]) == 2
     md = (out_dir / "build-report.md").read_text(encoding="utf-8")
     assert "**Overall Status:** `FAIL`" in md
+
+
+def test_make_report_skipped_real_image_is_not_pass(tmp_path: Path) -> None:
+    suite_json = tmp_path / "real-image-coverage.json"
+    suite_json.write_text(
+        json.dumps({
+            "suite": "real-image-coverage",
+            "status": "skipped",
+            "reason": "Eval ISO download unavailable",
+        }),
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "out-skipped"
+    proc = _run_make_report(out_dir, "--suite-json", str(suite_json))
+    assert proc.returncode != 0
+    report = json.loads((out_dir / "build-report.json").read_text(encoding="utf-8"))
+    assert report["overall_status"] == "skipped"
+    md = (out_dir / "build-report.md").read_text(encoding="utf-8")
+    assert "SKIPPED" in md
+    assert "PASS" not in md.split("Overall Status:", 1)[1].splitlines()[0]

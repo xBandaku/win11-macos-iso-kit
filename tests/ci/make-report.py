@@ -75,7 +75,8 @@ def main() -> int:
     vm_result = load_optional_json(args.vm_json)
     baseline_diff = load_optional_json(args.baseline_diff_json)
 
-    any_fail = any(s.get("status") == "fail" for s in suites)
+    any_fail = any(str(s.get("status", "")).lower() == "fail" for s in suites)
+    any_skipped = any(str(s.get("status", "")).lower() == "skipped" for s in suites)
     if vm_result and vm_result.get("status") == "fail":
         any_fail = True
     if baseline_diff and baseline_diff.get("status") == "fail":
@@ -84,7 +85,7 @@ def main() -> int:
     report = {
         "build_id": args.build_id,
         "generated_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "overall_status": "fail" if any_fail else "pass",
+        "overall_status": "fail" if any_fail else ("skipped" if any_skipped else "pass"),
         "inputs": {
             "engine": args.engine,
             "source_iso_sha256": args.source_iso_sha256,
@@ -140,7 +141,7 @@ def main() -> int:
 
     if baseline_diff:
         md.extend([
-            "## Baseline Diff (Kit vs Stock ISO)",
+            "## Baseline Diff (Kit vs stock media + test-only answer file)",
             "",
             f"- **Status:** {str(baseline_diff.get('status', 'unknown')).upper()}",
             f"- **Duration Delta:** {baseline_diff.get('duration_delta_sec')}s",
@@ -152,7 +153,7 @@ def main() -> int:
 
     md_path.write_text("\n".join(md) + "\n", encoding="utf-8")
     print(f"[make-report] Wrote {md_path} and {json_path} (overall={report['overall_status'].upper()})")
-    return 1 if any_fail else 0
+    return 1 if (any_fail or any_skipped) else 0
 
 
 if __name__ == "__main__":

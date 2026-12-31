@@ -292,8 +292,8 @@ scan_secrets() {
 # Files that belong in the kit archive / checksum list.
 list_kit_files() {
   local root="$1"
-  ( cd -- "${root}" && find . \( -path ./tests/fixtures/real-boot -o -name iso-cache -o -name .git -o -name artifacts -o -name __pycache__ -o -name .pytest_cache -o -name .venv -o -name node_modules \) -prune -o \
-      -type f ! -iname '*.iso' ! -name '*.iso.sha256' ! -iname '*.wim' ! -iname '*.esd' ! -iname '*.swm' ! -name '*.pyc' ! -name '.DS_Store' ! -name 'Thumbs.db' \
+  ( cd -- "${root}" && find . \( -path ./tests/fixtures/real-boot -o -path ./logs -o -name iso-cache -o -name .git -o -name artifacts -o -name __pycache__ -o -name .pytest_cache -o -name .venv -o -name node_modules \) -prune -o \
+      -type f ! -iname '*.iso' ! -name '*.iso.sha256' ! -iname '*.wim' ! -iname '*.esd' ! -iname '*.swm' ! -name '*.pyc' ! -name 'wim-dump-*.json' ! -name '.DS_Store' ! -name 'Thumbs.db' \
       ! -name '*.tmp' ! -name '*~' ! -name "${CHECKSUMS_REL}" ! -name '*.zip' -print \
     | sed 's|^\./||' | LC_ALL=C sort )
 }
@@ -541,8 +541,8 @@ build_zip() {
   if unzip -Z1 "${KIT_ROOT}/${ZIP_REL}" | grep -Eq '(^|/)(\.git|artifacts)/|\.iso$|secrets/token$'; then
     die "zip contains excluded or sensitive entries"
   fi
-  if unzip -Z1 "${KIT_ROOT}/${ZIP_REL}" | grep -Eiq '\.(iso|wim|esd|swm)$|(^|/)tests/fixtures/real-boot(/|$)|(^|/)iso-cache(/|$)'; then
-    die "zip contains Windows images, real boot fixtures, or ISO cache"
+  if unzip -Z1 "${KIT_ROOT}/${ZIP_REL}" | grep -Eiq '\.(iso|wim|esd|swm)$|(^|/)tests/fixtures/real-boot(/|$)|(^|/)iso-cache(/|$)|^logs(/|$)|(^|/)wim-dump-[^/]*\.json$'; then
+    die "zip contains Windows images, real boot fixtures, ISO cache, or WIM diagnostic logs"
   fi
   log "Zip verified: $(unzip -Z1 "${KIT_ROOT}/${ZIP_REL}" | wc -l | tr -d ' ') entries, checksums match"
 }

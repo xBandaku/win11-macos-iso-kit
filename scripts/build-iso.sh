@@ -392,7 +392,10 @@ def meta_fields(img):
     # builder does. Missing/empty on both sides is equal; present on one side only
     # remains a mismatch.
     for key in ("DESCRIPTION", "DIRCOUNT", "FILECOUNT", "TOTALBYTES",
-                "WINDOWS/INSTALLATIONTYPE", "WINDOWS/PRODUCTTYPE", "WINDOWS/VERSION/SPLEVEL"):
+                "WINDOWS/EDITIONID", "WINDOWS/ARCH", "WINDOWS/INSTALLATIONTYPE",
+                "WINDOWS/PRODUCTTYPE", "WINDOWS/VERSION", "WINDOWS/VERSION/MAJOR",
+                "WINDOWS/VERSION/MINOR", "WINDOWS/VERSION/BUILD", "WINDOWS/VERSION/SPBUILD",
+                "WINDOWS/VERSION/SPLEVEL"):
         if key in fields and fields[key] == "":
             del fields[key]
     language_keys = [k for k in fields if k == "WINDOWS/LANGUAGES" or k.startswith("WINDOWS/LANGUAGES/")]

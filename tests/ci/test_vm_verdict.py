@@ -69,9 +69,16 @@ def test_nonzero_qemu_exit_is_fail() -> None:
     assert status == "fail"
 
 
-def test_positive_evidence_passes() -> None:
-    assert verdict.judge(timed_out=False, qemu_exit=0, setupcomplete=True, first_logon=False)[0] == "pass"
+def test_setupcomplete_only_is_not_pass() -> None:
+    status, reasons = verdict.judge(timed_out=False, qemu_exit=0, setupcomplete=True, first_logon=False)
+    assert status == "pass-pending"
+    assert status != "pass"
+    assert any("first-logon" in r for r in reasons)
+
+
+def test_first_logon_passes() -> None:
     assert verdict.judge(timed_out=False, qemu_exit=0, setupcomplete=False, first_logon=True)[0] == "pass"
+    assert verdict.judge(timed_out=False, qemu_exit=0, setupcomplete=True, first_logon=True)[0] == "pass"
 
 
 def test_expected_driver_missing_is_fail() -> None:
@@ -84,7 +91,10 @@ def test_expected_driver_missing_is_fail() -> None:
 
 def test_cli_exit_codes(tmp_path: Path) -> None:
     cli = str(CI / "vm-verdict.py")
-    ok = subprocess.run([sys.executable, cli, "--setupcomplete", "1"], capture_output=True, text=True)
+    pending = subprocess.run([sys.executable, cli, "--setupcomplete", "1"], capture_output=True, text=True)
+    assert pending.returncode == 1
+    assert "pass-pending" in pending.stdout
+    ok = subprocess.run([sys.executable, cli, "--first-logon", "1"], capture_output=True, text=True)
     assert ok.returncode == 0
     timeout = subprocess.run([sys.executable, cli, "--setupcomplete", "1", "--timed-out", "1"], capture_output=True, text=True)
     assert timeout.returncode == 1

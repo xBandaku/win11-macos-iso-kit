@@ -11,11 +11,13 @@ param(
 
     [string]$InputIso = '',
 
-    [string]$Edition = 'Windows 11 Pro',
+    [string]$Edition = '',
 
     [string]$DriversPath = '',
 
-    [string]$JsonOut = ''
+    [string]$JsonOut = '',
+
+    [string]$CaseLabel = ''
 )
 
 Set-StrictMode -Version Latest
@@ -42,6 +44,15 @@ try {
 
     $srcIso = $InputIso
     $isSynthetic = [string]::IsNullOrWhiteSpace($srcIso)
+    if ([string]::IsNullOrWhiteSpace($CaseLabel)) {
+        $CaseLabel = if ($isSynthetic) { 'synthetic' } else { 'real-eval-iso' }
+    }
+    if (-not $isSynthetic -and [string]::IsNullOrWhiteSpace($Edition)) {
+        throw 'Real eval ISO build requires -Edition set to the image name read from Get-WindowsImage'
+    }
+    if ($isSynthetic -and [string]::IsNullOrWhiteSpace($Edition)) {
+        $Edition = 'Windows 11 Pro'
+    }
     if ($isSynthetic) {
         # Create a real 2-image WIM using DISM New-WindowsImage so Get-WindowsImage and Export-WindowsImage
         # are exercised for real on Windows PowerShell 5.1!
@@ -65,8 +76,8 @@ try {
         [IO.File]::WriteAllText((Join-Path $capPro 'edition.txt'), 'Windows 11 Pro')
 
         $wimPath = Join-Path $stage 'sources\install.wim'
-        New-WindowsImage -ImagePath $wimPath -CapturePath $capHome -Name 'Windows 11 Home' -Compression Fast | Out-Null
-        Add-WindowsImage -ImagePath $wimPath -CapturePath $capPro -Name 'Windows 11 Pro' | Out-Null
+        New-WindowsImage -ImagePath $wimPath -CapturePath $capHome -Name 'Windows 11 Home' -Description 'Windows 11 Home' -Compression Fast | Out-Null
+        Add-WindowsImage -ImagePath $wimPath -CapturePath $capPro -Name 'Windows 11 Pro' -Description 'Windows 11 Pro' | Out-Null
 
         $srcIso = Join-Path $work 'synthetic-src.iso'
         $etfs = Join-Path $stage 'boot\etfsboot.com'
@@ -86,7 +97,7 @@ try {
     & $builder -InputIso $srcIso -OutputIso $outStd -Engine oscdimg -Verify
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $outStd)) { throw 'Standard oscdimg build failed' }
     $lastHash = (Get-FileHash -LiteralPath $outStd -Algorithm SHA256).Hash.ToLowerInvariant()
-    $cases += @{ name = 'oscdimg_standard'; status = 'pass'; sha256 = $lastHash }
+    $cases += @{ name = ($CaseLabel + '_oscdimg_standard'); label = $CaseLabel; status = 'pass'; sha256 = $lastHash }
     Remove-Item -LiteralPath $outStd -Force -ErrorAction SilentlyContinue
 
     # Case 2: -Edition + -DriversPath (no trim)
@@ -94,7 +105,7 @@ try {
     & $builder -InputIso $srcIso -OutputIso $outEd -Engine oscdimg -Edition $Edition -DriversPath $DriversPath -Verify
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $outEd)) { throw 'Edition + DriversPath oscdimg build failed' }
     $edHash = (Get-FileHash -LiteralPath $outEd -Algorithm SHA256).Hash.ToLowerInvariant()
-    $cases += @{ name = 'oscdimg_edition_and_drivers'; status = 'pass'; edition = $Edition; sha256 = $edHash }
+    $cases += @{ name = ($CaseLabel + '_oscdimg_edition_and_drivers'); label = $CaseLabel; status = 'pass'; edition = $Edition; sha256 = $edHash }
     # Static check on autounattend.xml inside the built ISO via Python helper
     $chkPy = Join-Path $RepoRoot 'tests\ci\check-edition-autounattend.py'
     & python $chkPy --iso $outEd --edition $Edition
@@ -106,7 +117,7 @@ try {
     & $builder -InputIso $srcIso -OutputIso $outTrim -Engine oscdimg -Edition $Edition -TrimEditions -Verify
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $outTrim)) { throw 'TrimEditions oscdimg build failed' }
     $trimHash = (Get-FileHash -LiteralPath $outTrim -Algorithm SHA256).Hash.ToLowerInvariant()
-    $cases += @{ name = 'oscdimg_trim_editions'; status = 'pass'; edition = $Edition; sha256 = $trimHash }
+    $cases += @{ name = ($CaseLabel + '_oscdimg_trim_editions'); label = $CaseLabel; status = 'pass'; edition = $Edition; sha256 = $trimHash }
     Remove-Item -LiteralPath $outTrim -Force -ErrorAction SilentlyContinue
 
     $status = 'pass'
@@ -121,7 +132,8 @@ finally {
         $dir = Split-Path -Parent $JsonOut
         if ($dir -and -not (Test-Path -LiteralPath $dir)) { [void][IO.Directory]::CreateDirectory($dir) }
         $jsonText = (@{
-            suite = 'windows-oscdimg-build'
+            suite = if ($CaseLabel -eq 'synthetic') { 'windows-oscdimg-synthetic' } else { 'windows-oscdimg-build' }
+            label = $CaseLabel
             status = $status
             output_iso_sha256 = $lastHash
             cases = $cases

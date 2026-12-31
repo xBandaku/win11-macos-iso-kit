@@ -10,10 +10,10 @@ on:
   workflow_dispatch:
     inputs:
       download_eval_iso:
-        description: "Download pinned Win11 Enterprise Eval ISO for oscdimg + trim test"
+        description: "Ignored. The pinned Win11 Enterprise Eval ISO is downloaded on push, pull_request, and dispatch."
         required: false
         type: boolean
-        default: false
+        default: true
 
 permissions:
   contents: read
@@ -95,37 +95,123 @@ jobs:
           }
           Write-Output "Found oscdimg.exe: $cand"
 
-      - name: Optionally download and verify Win11 Enterprise Eval ISO
+      - name: Download and verify Win11 Enterprise Eval ISO
         id: eval_iso
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.download_eval_iso }}
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
           $isoDir = Join-Path $env:RUNNER_TEMP 'iso-work'
           New-Item -ItemType Directory -Force -Path $isoDir | Out-Null
           $isoPath = Join-Path $isoDir 'eval.iso'
-          & curl.exe --fail --silent --show-error --location --proto '=https' --proto-redir '=https' `
-            --retry 3 --retry-delay 10 --output $isoPath $env:EVAL_ISO_URL
-          if ($LASTEXITCODE -ne 0) { throw 'Failed to download eval ISO' }
+          $coverage = Join-Path $env:REPORT_DIR 'real-image-coverage.json'
+
+          function Write-Coverage([string]$Status, [string]$Reason) {
+            $obj = @{
+              suite = 'real-image-coverage'
+              status = $Status
+              reason = $Reason
+              label = 'real-eval-iso'
+            }
+            $text = $obj | ConvertTo-Json -Depth 4
+            [System.IO.File]::WriteAllText($coverage, $text, (New-Object System.Text.UTF8Encoding($false)))
+          }
+
+          function Write-Summary([string]$Text) {
+            if ($env:GITHUB_STEP_SUMMARY) {
+              Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value $Text
+            }
+          }
+
+          function Set-CoverageSkipped([string]$Message) {
+            Write-Output "::warning::$Message"
+            Write-Summary "## Real-image coverage: SKIPPED"
+            Write-Summary ""
+            Write-Summary $Message
+            Write-Coverage 'skipped' $Message
+            "REAL_IMAGE_COVERAGE=skipped" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          }
+
+          $drive = Get-PSDrive -Name ([IO.Path]::GetPathRoot($isoDir).Substring(0, 1))
+          $freeGb = [math]::Round($drive.Free / 1GB, 1)
+          Write-Output "Free space on $($drive.Name): $freeGb GB"
+          if ($drive.Free -lt 35GB) {
+            Set-CoverageSkipped "Eval ISO download unavailable: only $freeGb GB free, need at least 35 GB. Real-image coverage SKIPPED."
+            exit 0
+          }
+
+          $final = & curl.exe --fail --silent --show-error --head --location --proto '=https' --proto-redir '=https' --connect-timeout 30 --max-time 60 --output NUL --write-out '%{url_effective}' $env:EVAL_ISO_URL
+          if ($LASTEXITCODE -ne 0) {
+            Set-CoverageSkipped "Eval ISO download unavailable: fwlink request failed (curl exit $LASTEXITCODE). Real-image coverage SKIPPED."
+            exit 0
+          }
+          if ($final -notlike 'https://software-static.download.prss.microsoft.com/*') {
+            throw "Unexpected Microsoft redirect URL: $final"
+          }
+
+          & curl.exe --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --retry 3 --retry-delay 10 --connect-timeout 30 --output $isoPath $final
+          if ($LASTEXITCODE -ne 0) {
+            Remove-Item -LiteralPath $isoPath -Force -ErrorAction SilentlyContinue
+            Set-CoverageSkipped "Eval ISO download unavailable: download failed (curl exit $LASTEXITCODE). Real-image coverage SKIPPED."
+            exit 0
+          }
+
           $actual = (Get-FileHash -LiteralPath $isoPath -Algorithm SHA256).Hash.ToUpperInvariant()
           if ($actual -ne $env:EVAL_ISO_SHA256) {
             Remove-Item -LiteralPath $isoPath -Force -ErrorAction SilentlyContinue
             throw "Eval ISO SHA-256 mismatch: expected $env:EVAL_ISO_SHA256 got $actual"
           }
-          "INPUT_ISO=$isoPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "EDITION_ARG=Windows 11 Enterprise Evaluation" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Output "Eval ISO SHA-256 verified: $actual"
 
-      - name: Build with oscdimg (standard, -Edition, -TrimEditions, -DriversPath)
-        id: oscdimg_build
+          $mounted = $false
+          try {
+            $disk = Mount-DiskImage -ImagePath $isoPath -PassThru
+            $mounted = $true
+            $letter = ($disk | Get-Volume).DriveLetter
+            $wim = "$letter" + ':\sources\install.wim'
+            if (-not (Test-Path -LiteralPath $wim)) {
+              $wim = "$letter" + ':\sources\install.esd'
+            }
+            $images = @(Get-WindowsImage -ImagePath $wim)
+            $names = @($images | ForEach-Object { [string]$_.ImageName })
+            Write-Output ("Eval image names: " + ($names -join ' | '))
+            $chosen = @($images | Where-Object { [string]$_.ImageName -eq 'Windows 11 Enterprise Evaluation' })
+            if ($chosen.Count -eq 0) {
+              $chosen = @($images | Where-Object { ([string]$_.ImageName -like '*Enterprise*') -and ([string]$_.ImageName -like '*Evaluation*') })
+            }
+            if ($chosen.Count -eq 0) {
+              throw "No Enterprise Evaluation image found. Images: $($names -join ' | ')"
+            }
+            $edition = [string]$chosen[0].ImageName
+            Write-Output "Selected edition by name: $edition"
+            "INPUT_ISO=$isoPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            "EDITION_ARG=$edition" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            "REAL_IMAGE_COVERAGE=available" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            Write-Coverage 'pass' "Real eval ISO verified and edition selected by name: $edition"
+          }
+          finally {
+            if ($mounted) {
+              Dismount-DiskImage -ImagePath $isoPath | Out-Null
+            }
+          }
+
+      - name: Build synthetic oscdimg fixture (extra fast case)
+        id: oscdimg_synthetic
         shell: powershell
         run: |
-          $ed = if ($env:EDITION_ARG) { $env:EDITION_ARG } else { 'Windows 11 Pro' }
-          $inIso = if ($env:INPUT_ISO) { $env:INPUT_ISO } else { '' }
-          & .\tests\ci\Test-WindowsOscdimgBuild.ps1 `
-            -RepoRoot (Get-Location).Path `
-            -InputIso $inIso `
-            -Edition $ed `
-            -JsonOut "$env:REPORT_DIR\oscdimg.json"
+          & .\tests\ci\Test-WindowsOscdimgBuild.ps1 -RepoRoot (Get-Location).Path -CaseLabel synthetic -JsonOut "$env:REPORT_DIR\oscdimg-synthetic.json"
+
+      - name: Build with oscdimg against the real eval ISO (standard, -Edition, -TrimEditions, -DriversPath)
+        id: oscdimg_build
+        if: ${{ env.REAL_IMAGE_COVERAGE == 'available' }}
+        shell: powershell
+        run: |
+          if (-not $env:INPUT_ISO -or -not (Test-Path -LiteralPath $env:INPUT_ISO)) {
+            throw 'Real eval ISO path is missing; refusing to fall back to the synthetic fixture'
+          }
+          if (-not $env:EDITION_ARG) {
+            throw 'Edition name was not read from the eval image'
+          }
+          & .\tests\ci\Test-WindowsOscdimgBuild.ps1 -RepoRoot (Get-Location).Path -InputIso $env:INPUT_ISO -Edition $env:EDITION_ARG -CaseLabel real-eval-iso -JsonOut "$env:REPORT_DIR\oscdimg.json"
 
       - name: Real install and uninstall round-trip (Windows PowerShell 5.1)
         id: roundtrip
@@ -167,6 +253,7 @@ jobs:
           OUTCOME_PS_LINT: ${{ steps.ps_lint.outcome }}
           OUTCOME_ADK: ${{ steps.adk.outcome }}
           OUTCOME_EVAL_ISO: ${{ steps.eval_iso.outcome }}
+          OUTCOME_OSCDIMG_SYNTHETIC: ${{ steps.oscdimg_synthetic.outcome }}
           OUTCOME_OSCDIMG_BUILD: ${{ steps.oscdimg_build.outcome }}
           OUTCOME_ROUNDTRIP: ${{ steps.roundtrip.outcome }}
           OUTCOME_PYTEST_ELEVATED: ${{ steps.pytest_elevated.outcome }}
@@ -182,6 +269,7 @@ jobs:
             'guard'             = $env:OUTCOME_GUARD
             'ps_lint'           = $env:OUTCOME_PS_LINT
             'adk'               = $env:OUTCOME_ADK
+            'oscdimg_synthetic' = $env:OUTCOME_OSCDIMG_SYNTHETIC
             'oscdimg_build'     = $env:OUTCOME_OSCDIMG_BUILD
             'roundtrip'         = $env:OUTCOME_ROUNDTRIP
             'pytest_elevated'   = $env:OUTCOME_PYTEST_ELEVATED
@@ -195,12 +283,30 @@ jobs:
               $failedSteps += "${k}=${v}"
             }
           }
-          if ($env:OUTCOME_EVAL_ISO -and $env:OUTCOME_EVAL_ISO -notin @('success', 'skipped')) {
+          if ($env:OUTCOME_EVAL_ISO -and $env:OUTCOME_EVAL_ISO -ne 'success') {
             $failedSteps += "eval_iso=$env:OUTCOME_EVAL_ISO"
+          }
+          $coveragePath = Join-Path $env:REPORT_DIR 'real-image-coverage.json'
+          $realSkipped = $false
+          if ($env:REAL_IMAGE_COVERAGE -eq 'skipped') {
+            $realSkipped = $true
+          }
+          if ($realSkipped) {
+            $failedSteps = @($failedSteps | Where-Object { $_ -ne 'oscdimg_build=skipped' })
+            if (-not (Test-Path -LiteralPath $coveragePath)) {
+              $skipObj = @{
+                suite = 'real-image-coverage'
+                status = 'skipped'
+                reason = 'Real eval ISO was not available, so real-image oscdimg coverage was skipped'
+                label = 'real-eval-iso'
+              }
+              $skipText = $skipObj | ConvertTo-Json -Depth 4
+              [System.IO.File]::WriteAllText($coveragePath, $skipText, (New-Object System.Text.UTF8Encoding($false)))
+            }
           }
           $stepSummary = @{
             suite  = 'windows-ci-steps'
-            status = if ($failedSteps.Count -eq 0) { 'pass' } else { 'fail' }
+            status = if ($failedSteps.Count -gt 0) { 'fail' } elseif ($realSkipped) { 'skipped' } else { 'pass' }
             reason = if ($failedSteps.Count -eq 0) { 'all required steps succeeded' } else { 'failed or skipped steps: ' + ($failedSteps -join ', ') }
             steps  = $requiredSteps
           }
@@ -211,14 +317,22 @@ jobs:
             --engine oscdimg `
             --suite-json "$env:REPORT_DIR\ci-steps.json" `
             --suite-json "$env:REPORT_DIR\guard.json" `
+            --suite-json "$env:REPORT_DIR\oscdimg-synthetic.json" `
             --suite-json "$env:REPORT_DIR\oscdimg.json" `
+            --suite-json "$env:REPORT_DIR\real-image-coverage.json" `
             --suite-json "$env:REPORT_DIR\roundtrip.json" `
             --suite-json "$env:REPORT_DIR\license.json"
           $reportExit = $LASTEXITCODE
-          python tests/ci/check-no-windows-images.py --dir "$env:REPORT_DIR"
+          python tests/ci/check-no-windows-images.py --dir "$env:REPORT_DIR" --dir (Join-Path (Get-Location).Path "logs")
           $guardExit = $LASTEXITCODE
           if ($guardExit -ne 0) { exit $guardExit }
-          if ($failedSteps.Count -gt 0 -or $reportExit -ne 0) {
+          if ($realSkipped) {
+            Write-Output 'windows-ci-report: real-image coverage SKIPPED; overall status is not PASS'
+            if ($env:GITHUB_STEP_SUMMARY) {
+              Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value 'windows-ci-report: real-image coverage SKIPPED; overall status is not PASS'
+            }
+          }
+          if ($failedSteps.Count -gt 0 -or $reportExit -ne 0 -or $realSkipped) {
             Write-Error ("windows-ci-report: FAIL (" + ($failedSteps -join ', ') + ")")
             exit 1
           }
@@ -237,5 +351,8 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-ci-report
-          path: ${{ runner.temp }}/qa-report-windows
+          path: |
+            ${{ runner.temp }}/qa-report-windows
+            logs/wim-dump-*.json
+          if-no-files-found: ignore
           retention-days: 14

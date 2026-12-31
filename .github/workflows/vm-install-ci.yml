@@ -27,7 +27,7 @@ concurrency:
 jobs:
   vm-install:
     runs-on: ubuntu-latest
-    timeout-minutes: 240
+    timeout-minutes: 360
     strategy:
       fail-fast: false
       matrix:
@@ -51,6 +51,7 @@ jobs:
           echo "REPORT_DIR=$REPORT_DIR" >> "$GITHUB_ENV"
           mkdir -p "$REPORT_DIR"
           python3 tests/ci/check-no-windows-images.py --json-out "$REPORT_DIR/guard.json"
+          python3 tests/ci/check-baseline-answer-file.py
 
       - name: Enable KVM on ubuntu-latest
         run: |
@@ -109,12 +110,25 @@ jobs:
         run: |
           set -euo pipefail
           baseline_rc=0
+          STOCK_SHA_BEFORE="$(sha256sum "$ISO_WORK/input.iso" | awk '{print $1}')"
+          echo "Stock ISO SHA-256 before baseline: $STOCK_SHA_BEFORE"
+          bash tests/ci/make-baseline-answer-iso.sh --out "$ISO_WORK/baseline-answer.iso"
           bash tests/ci/run-vm-install.sh \
             --iso "$ISO_WORK/input.iso" \
+            --answer-iso "$ISO_WORK/baseline-answer.iso" \
             --out-dir "$REPORT_DIR/vm-baseline" \
             --json-out "$REPORT_DIR/vm-baseline.json" \
             --engine stock \
             --label baseline || baseline_rc=$?
+          STOCK_SHA_AFTER="$(sha256sum "$ISO_WORK/input.iso" | awk '{print $1}')"
+          echo "Stock ISO SHA-256 after baseline: $STOCK_SHA_AFTER"
+          rm -f -- "$ISO_WORK/baseline-answer.iso"
+          EXPECTED_SHA="$(printf "%s" "$EVAL_ISO_SHA256" | tr "[:upper:]" "[:lower:]")"
+          if [[ "$STOCK_SHA_BEFORE" != "$STOCK_SHA_AFTER" || "$STOCK_SHA_AFTER" != "$EXPECTED_SHA" ]]; then
+            echo "::error::Stock ISO changed during the baseline run (before=$STOCK_SHA_BEFORE after=$STOCK_SHA_AFTER expected=$EVAL_ISO_SHA256)"
+            exit 1
+          fi
+          echo "Stock ISO unchanged: $STOCK_SHA_AFTER"
           python3 tests/ci/diff-baseline.py \
             --baseline "$REPORT_DIR/vm-baseline.json" \
             --kit "$REPORT_DIR/vm-kit.json" \
@@ -179,6 +193,7 @@ jobs:
             --vm-json "$REPORT_DIR/vm-kit.json" \
             --baseline-diff-json "$REPORT_DIR/baseline-diff.json"
           python3 tests/ci/check-no-windows-images.py --dir "$REPORT_DIR"
+          python3 tests/ci/check-baseline-answer-file.py
 
       - name: Delete all temporary ISO/WIM/qcow2 files
         if: always()

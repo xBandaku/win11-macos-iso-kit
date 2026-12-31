@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Verdict logic for the VM install harness (tests/ci/run-vm-install.sh).
 
-A PASS requires positive evidence: the VM was not stopped by the timeout, QEMU did
-not exit with an error, and SetupComplete (setupcomplete.log) or a first-logon
-marker (first-logon.log) was extracted from the installed disk. Anything else is
-FAIL. Standard library only.
+PASS requires first-logon evidence: first-logon.log or the kit marker
+state/first-logon.done. For the stock baseline, the test-only answer file writes
+C:\\Windows\\Temp\\baseline-first-logon.marker, which the harness reports as
+first-logon evidence.
+
+SetupComplete alone is PASS-pending, not PASS. A timeout, missing first-logon
+evidence, or a QEMU error is FAIL. Standard library only.
 """
 
 from __future__ import annotations
@@ -36,29 +39,32 @@ def judge(
 ) -> tuple[str, list[str]]:
     reasons: list[str] = []
     if timed_out:
-        reasons.append("timeout: VM was stopped by the harness timeout before install evidence appeared")
+        reasons.append("timeout: VM was stopped by the harness timeout before first-logon evidence appeared")
     if qemu_exit not in (0,):
         reasons.append(f"qemu exited with status {qemu_exit}")
-    if not (setupcomplete or first_logon):
-        reasons.append("missing evidence: neither setupcomplete.log nor first-logon.log was found")
     if expected_driver and not driver_evidence:
         reasons.append(f"expected driver {expected_driver} not found in setupact.log")
-    return ("fail" if reasons else "pass"), reasons
+    if reasons:
+        return "fail", reasons
+    if first_logon:
+        return "pass", []
+    if setupcomplete:
+        return "pass-pending", [
+            "setupcomplete.log is present but first-logon evidence is missing; not a PASS"
+        ]
+    return "fail", ["missing evidence: first-logon evidence was not found"]
 
 
 def evidence_ok(result: dict) -> tuple[bool, list[str]]:
-    """Check a result JSON for a genuine pass with positive evidence."""
+    """Check a result JSON for a genuine pass with first-logon evidence."""
     problems: list[str] = []
     status = str(result.get("status", "missing")).lower()
     if status != "pass":
         problems.append(f"status={status}")
     if _truthy(result.get("timed_out", False)):
         problems.append("timed_out=true")
-    if not (
-        _truthy(result.get("setupcomplete_log_present"))
-        or _truthy(result.get("first_logon_log_present"))
-    ):
-        problems.append("no setupcomplete.log or first-logon.log evidence")
+    if not _truthy(result.get("first_logon_log_present")) and not _truthy(result.get("first_logon_marker_present")):
+        problems.append("no first-logon evidence")
     return (not problems), problems
 
 

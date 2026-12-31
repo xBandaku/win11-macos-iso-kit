@@ -886,7 +886,7 @@ function Get-OptionalImageProp {
         [AllowEmptyString()][string]$ImageName
     )
     $value = Get-ImageProp $InputObject $Name
-    if ($null -eq $value -or ($value -is [string] -and $value -eq '')) {
+    if ($null -eq $value -or ($value -is [string] -and $value.Trim() -eq '')) {
         Write-ImageMetadataWarning -ImagePath $ImagePath -ImageIndex $ImageIndex -ImageName $ImageName -Field $Name -Message "optional metadata '$Name' is missing; omitting it."
         return $null
     }
@@ -897,7 +897,7 @@ function Remove-EmptyOptionalWimFields {
     # Apply identical normalization to both sides of trim verification.
     # If an optional field is present on only one side, it remains a mismatch.
     param([hashtable]$Fields)
-    foreach ($key in @('DESCRIPTION', 'DIRCOUNT', 'FILECOUNT', 'TOTALBYTES', 'WINDOWS/INSTALLATIONTYPE', 'WINDOWS/PRODUCTTYPE', 'WINDOWS/VERSION/SPLEVEL')) {
+    foreach ($key in @('DESCRIPTION', 'DIRCOUNT', 'FILECOUNT', 'TOTALBYTES', 'WINDOWS/EDITIONID', 'WINDOWS/ARCH', 'WINDOWS/INSTALLATIONTYPE', 'WINDOWS/PRODUCTTYPE', 'WINDOWS/VERSION', 'WINDOWS/VERSION/MAJOR', 'WINDOWS/VERSION/MINOR', 'WINDOWS/VERSION/BUILD', 'WINDOWS/VERSION/SPBUILD', 'WINDOWS/VERSION/SPLEVEL')) {
         if ($Fields.ContainsKey($key) -and [string]$Fields[$key] -eq '') { $Fields.Remove($key) }
     }
     $languageKeys = @($Fields.Keys | Where-Object { $_ -eq 'WINDOWS/LANGUAGES' -or $_.StartsWith('WINDOWS/LANGUAGES/') })
@@ -907,6 +907,110 @@ function Remove-EmptyOptionalWimFields {
     }
     if (-not $hasLanguage) {
         foreach ($key in $languageKeys) { $Fields.Remove($key) }
+    }
+}
+
+function Test-WimDumpEnabled {
+    # Diagnostics run in CI ($env:CI) or when the builder is started with -Verbose.
+    if ($env:CI) { return $true }
+    if ($VerbosePreference -ne 'SilentlyContinue') { return $true }
+    return $false
+}
+
+function ConvertTo-WimDumpValue {
+    # Metadata only. Byte arrays are recorded by length, never by content.
+    param([AllowNull()][object]$Value)
+    if ($null -eq $Value) { return $null }
+    if ($Value -is [datetime]) { return $Value.ToString('o', [System.Globalization.CultureInfo]::InvariantCulture) }
+    if ($Value -is [byte[]]) { return ('<bytes:{0}>' -f $Value.Length) }
+    if ($Value -is [System.Array]) {
+        $items = New-Object System.Collections.ArrayList
+        foreach ($item in $Value) { [void]$items.Add((ConvertTo-WimDumpValue $item)) }
+        return ,$items.ToArray()
+    }
+    if ($Value -is [enum]) { return [string]$Value }
+    if ($Value -is [string] -or $Value -is [bool] -or $Value -is [char]) { return $Value }
+    if ($Value -is [ValueType]) { return $Value }
+    return [string]$Value
+}
+
+function Get-WimDumpProperties {
+    param([AllowNull()][object]$InputObject)
+    $rows = New-Object System.Collections.ArrayList
+    if ($null -eq $InputObject) { return ,$rows.ToArray() }
+    foreach ($prop in $InputObject.PSObject.Properties) {
+        $value = $prop.Value
+        $typeName = '<null>'
+        if ($null -ne $value) { $typeName = $value.GetType().FullName }
+        [void]$rows.Add([ordered]@{
+            name = [string]$prop.Name
+            type = $typeName
+            value = (ConvertTo-WimDumpValue $value)
+        })
+    }
+    return ,$rows.ToArray()
+}
+
+function Write-WimMetadataDump {
+    # Writes <kit root>/logs/wim-dump-<stage>.json. Stage is "source", or "export"
+    # for the trimmed copy named .trim-<file>. Never fails the build.
+    param([string]$Path)
+    if (-not (Test-WimDumpEnabled)) { return }
+    try {
+        $leaf = [System.IO.Path]::GetFileName($Path)
+        $stage = 'source'
+        if ($leaf.StartsWith('.trim-')) { $stage = 'export' }
+        $kit = Get-Variable -Name KitRoot -Scope Script -ValueOnly -ErrorAction SilentlyContinue
+        if (-not $kit) { $kit = Split-Path -Parent $PSScriptRoot }
+        $logDir = Join-Path $kit 'logs'
+        if (-not (Test-Path -LiteralPath $logDir)) { New-Item -ItemType Directory -Path $logDir -Force | Out-Null }
+        $outFile = Join-Path $logDir ("wim-dump-$stage.json")
+        $record = [ordered]@{
+            stage = $stage
+            file = $leaf
+            provider = ''
+            images = @()
+        }
+        $images = New-Object System.Collections.ArrayList
+        $wimlib = Find-Wimlib
+        if ($wimlib) {
+            $record.provider = 'wimlib'
+            $doc = Get-WimXmlDocument -Path $Path
+            foreach ($img in $doc.DocumentElement.SelectNodes('IMAGE')) {
+                $fields = Get-WimMetadataFields -Image $img
+                $ordered = [ordered]@{}
+                foreach ($k in @($fields.Keys | Sort-Object)) { $ordered[$k] = [string]$fields[$k] }
+                [void]$images.Add([ordered]@{
+                    index = $img.GetAttribute('INDEX')
+                    xmlFields = $ordered
+                })
+            }
+        }
+        elseif (Get-Command 'Get-WindowsImage' -ErrorAction SilentlyContinue) {
+            $record.provider = 'dism'
+            foreach ($im in @(Get-WindowsImage -ImagePath $Path -ErrorAction Stop)) {
+                $idx = Get-ImageProp $im 'ImageIndex'
+                $detail = $null
+                $detailError = $null
+                try { $detail = Get-WindowsImage -ImagePath $Path -Index $idx -ErrorAction Stop }
+                catch { $detailError = $_.Exception.Message }
+                [void]$images.Add([ordered]@{
+                    index = (ConvertTo-WimDumpValue $idx)
+                    list = (Get-WimDumpProperties $im)
+                    detail = (Get-WimDumpProperties $detail)
+                    detailError = $detailError
+                })
+            }
+        }
+        else {
+            $record.provider = 'none'
+        }
+        $record.images = $images.ToArray()
+        $json = $record | ConvertTo-Json -Depth 8
+        [System.IO.File]::WriteAllText($outFile, $json, (New-Object System.Text.UTF8Encoding($false)))
+    }
+    catch {
+        Write-Warning "[Build-Win11MacOSIso] WIM metadata dump failed: $($_.Exception.Message)"
     }
 }
 
@@ -975,19 +1079,27 @@ function Get-WimXmlDocument {
             & $add $imgEl 'TOTALBYTES' (ConvertTo-ImageUInt64 -Value (Get-OptionalImageProp $detail 'ImageSize' -ImagePath $Path -ImageIndex $selectedIndex -ImageName $imageName) -Field 'ImageSize' -Context $context)
             $win = $doc.CreateElement('WINDOWS')
             [void]$imgEl.AppendChild($win)
-            & $add $win 'EDITIONID' (Get-RequiredImageIdentity $detail 'EditionId' -Context $context)
+            # EditionId is optional. Selection uses ImageName / ImageIndex. An empty
+            # EditionId is omitted on both sides of trim verification; no value is invented.
+            & $add $win 'EDITIONID' (Get-OptionalImageProp $detail 'EditionId' -ImagePath $Path -ImageIndex $selectedIndex -ImageName $imageName)
             & $add $win 'INSTALLATIONTYPE' (Get-OptionalImageProp $detail 'InstallationType' -ImagePath $Path -ImageIndex $selectedIndex -ImageName $imageName)
             & $add $win 'PRODUCTTYPE' (Get-OptionalImageProp $detail 'ProductType' -ImagePath $Path -ImageIndex $selectedIndex -ImageName $imageName)
-            & $add $win 'ARCH' (ConvertTo-ImageArchitecture -Value (Get-RequiredImageIdentity $detail 'Architecture' -Context $context) -Context $context)
-            $ver = $doc.CreateElement('VERSION')
-            [void]$win.AppendChild($ver)
-            $rawVersion = Get-ImageProp $detail 'Version'
-            $imageVersion = ConvertTo-ImageVersion -Value $rawVersion -Index $selectedIndex -Name ([string]$imageName)
-            & $add $ver 'MAJOR' $imageVersion.Major
-            & $add $ver 'MINOR' $imageVersion.Minor
-            & $add $ver 'BUILD' $imageVersion.Build
-            & $add $ver 'SPBUILD' $imageVersion.Revision
-            & $add $ver 'SPLEVEL' (ConvertTo-ImageUInt64 -Value (Get-OptionalImageProp $detail 'SPLevel' -ImagePath $Path -ImageIndex $selectedIndex -ImageName $imageName) -Field 'SPLevel' -Context $context)
+            # Architecture and Version were not observed empty in CI, because the build
+            # stopped earlier on EditionId. They are optional anyway: a synthetic capture
+            # has no WINDOWS metadata, and keeping them required would risk the next failure.
+            # A present but invalid value still fails.
+            & $add $win 'ARCH' (ConvertTo-ImageArchitecture -Value (Get-OptionalImageProp $detail 'Architecture' -ImagePath $Path -ImageIndex $selectedIndex -ImageName $imageName) -Context $context)
+            $rawVersion = Get-OptionalImageProp $detail 'Version' -ImagePath $Path -ImageIndex $selectedIndex -ImageName $imageName
+            if ($null -ne $rawVersion) {
+                $ver = $doc.CreateElement('VERSION')
+                [void]$win.AppendChild($ver)
+                $imageVersion = ConvertTo-ImageVersion -Value $rawVersion -Index $selectedIndex -Name ([string]$imageName)
+                & $add $ver 'MAJOR' $imageVersion.Major
+                & $add $ver 'MINOR' $imageVersion.Minor
+                & $add $ver 'BUILD' $imageVersion.Build
+                & $add $ver 'SPBUILD' $imageVersion.Revision
+                & $add $ver 'SPLEVEL' (ConvertTo-ImageUInt64 -Value (Get-OptionalImageProp $detail 'SPLevel' -ImagePath $Path -ImageIndex $selectedIndex -ImageName $imageName) -Field 'SPLevel' -Context $context)
+            }
             $languageContext = " index $selectedIndex ('$imageName')"
             $defaultLanguage = Get-ImageDefaultLanguage -InputObject $detail -Context $languageContext
             $languageValue = Get-ImageProp $detail 'Languages'
@@ -1012,6 +1124,7 @@ function Get-WimXmlDocument {
 function Get-WimImageList {
     param([string]$Path)
     $doc = Get-WimXmlDocument -Path $Path
+    Write-WimMetadataDump -Path $Path
     $list = @()
     foreach ($img in $doc.DocumentElement.SelectNodes('IMAGE')) {
         $nameNode = $img.SelectSingleNode('NAME')

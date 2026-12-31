@@ -60,6 +60,32 @@ if ($RunBuilder) {
         param([string]$ImagePath, [uint32]$Index, $ErrorAction)
         Add-Content -LiteralPath (Join-Path $env:VFIX_TMP 'calls.txt') -Value "Get-WindowsImage $ImagePath $Index"
         $trimmed = ((Split-Path -Leaf $ImagePath) -like '.trim-*')
+        if ($env:VFIX_MATRIX) {
+            $homeDetail = New-MockDetailImage -Index 1 -Name 'Windows 11 Home'
+            $homeDetail.EditionId = 'Core'
+            $proDetail = New-MockDetailImage -Index 2 -Name 'Windows 11 Pro'
+            $wanted = @($env:VFIX_MATRIX -split ',' | Where-Object { $_ })
+            if ($wanted -contains 'CI-SYNTHETIC') { $wanted = @('EditionId', 'ImageDescription') }
+            foreach ($img in @($homeDetail, $proDetail)) {
+                foreach ($field in $wanted) {
+                    if ($field -eq 'Languages') { $img.Languages = $null; $img.DefaultLanguageIndex = [int]0 }
+                    elseif ($field -eq 'EditionId' -or $field -eq 'ImageDescription' -or $field -eq 'InstallationType' -or $field -eq 'ProductType' -or $field -eq 'Version') { $img.$field = '' }
+                    else { $img.$field = $null }
+                }
+            }
+            $images = @($homeDetail, $proDetail)
+            if ($trimmed) {
+                $exportedIndex = [int](Get-Content -LiteralPath (Join-Path $env:VFIX_TMP 'exports.txt') -TotalCount 1)
+                $exportedImage = @($images | Where-Object { $_.ImageIndex -eq $exportedIndex })[0]
+                $exportedImage.ImageIndex = [uint32]1
+                $images = @($exportedImage)
+            }
+            if (-not $PSBoundParameters.ContainsKey('Index')) {
+                foreach ($d in $images) { New-MockBasicImage -Index $d.ImageIndex -Name $d.ImageName }
+                return
+            }
+            return @($images | Where-Object { $_.ImageIndex -eq $Index })[0]
+        }
         if ($env:VFIX_SPARSE) {
             $scenario = $env:VFIX_SPARSE
             $homeDetail = New-MockDetailImage -Index 1 -Name 'Windows 11 Home'
@@ -342,8 +368,8 @@ function Get-DismPropertyGuardErrors {
         }
         elseif ($object -eq '$detail') {
             if ($detailAllow -notcontains $property) { [void]$problems.Add("undocumented detailed property: $property") }
-            $required = @('ImageIndex', 'ImageName', 'EditionId', 'Architecture', 'Version')
-            $optional = @('ImageDescription', 'SPLevel', 'Languages', 'DefaultLanguageIndex', 'InstallationType', 'ProductType', 'DirectoryCount', 'FileCount', 'ImageSize')
+            $required = @('ImageIndex', 'ImageName')
+            $optional = @('EditionId', 'Architecture', 'Version', 'ImageDescription', 'SPLevel', 'Languages', 'DefaultLanguageIndex', 'InstallationType', 'ProductType', 'DirectoryCount', 'FileCount', 'ImageSize')
             if ($cmd.GetCommandName() -eq 'Get-RequiredImageIdentity' -and $required -notcontains $property) {
                 [void]$problems.Add("optional property read as required identity: $property")
             }
@@ -370,7 +396,7 @@ Test-Case 'static guard allows only documented DISM properties through safe acce
     $text = [System.IO.File]::ReadAllText((Resolve-Path -LiteralPath $Builder).Path)
     $errors = @(Get-DismPropertyGuardErrors -Text $text)
     if ($errors.Count -gt 0) { throw ($errors -join '; ') }
-    $needle = "Get-RequiredImageIdentity " + '$detail' + " 'EditionId'"
+    $needle = "Get-RequiredImageIdentity " + '$detail' + " 'ImageName'"
     $badText = $text.Replace($needle, ("Get-RequiredImageIdentity " + '$detail' + " 'DefaultLanguage'"))
     if (@(Get-DismPropertyGuardErrors -Text $badText).Count -eq 0) { throw 'guard did not detect an undocumented property' }
     $badText = $text.Replace($needle, ('(' + '$detail.DefaultLanguage' + ')'))
@@ -452,7 +478,7 @@ Test-Case 'missing default language index falls back only for a single language'
     }
 }
 
-foreach ($identityField in @('ImageName', 'EditionId', 'Architecture', 'Version')) {
+foreach ($identityField in @('ImageName')) {
     $field = $identityField
     Test-Case "missing identity field $field fails with a clear error" {
         foreach ($remove in @($true, $false)) {
@@ -545,7 +571,7 @@ if (-not $TempDir) {
 }
 $root = Join-Path $TempDir 'version-mock'
 $savedEnv = @{}
-foreach ($key in @('PATH', 'VFIX_TMP', 'VFIX_VERSION', 'VFIX_TRIM_VERSION', 'VFIX_NULL', 'VFIX_TRIM', 'VFIX_LANG_CASE', 'VFIX_TRIM_LANG_MISMATCH', 'VFIX_SPARSE', 'VFIX_EDITION')) {
+foreach ($key in @('PATH', 'VFIX_TMP', 'VFIX_VERSION', 'VFIX_TRIM_VERSION', 'VFIX_NULL', 'VFIX_TRIM', 'VFIX_LANG_CASE', 'VFIX_TRIM_LANG_MISMATCH', 'VFIX_SPARSE', 'VFIX_EDITION', 'VFIX_MATRIX')) {
     $savedEnv[$key] = [Environment]::GetEnvironmentVariable($key)
 }
 
@@ -558,7 +584,7 @@ function New-Executable {
 
 function Invoke-MockBuild {
     param([string]$Version = '10.0.26100.1', [string]$TrimVersion = '10.0.26100.1', [switch]$Trim, [switch]$NullVersion)
-    foreach ($n in @('output.iso', 'captured', 'calls.txt')) {
+    foreach ($n in @('output.iso', 'captured', 'calls.txt', 'exports.txt')) {
         $p = Join-Path $root $n
         if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Recurse -Force }
     }
@@ -627,10 +653,11 @@ exit 42
             throw ('changed version was not rejected:' + [Environment]::NewLine + $r.Log)
         }
     }
-    Test-Case 'mocked Windows build rejects a missing Version with a clear error' {
+    Test-Case 'mocked Windows build accepts a missing Version and warns' {
         $r = Invoke-MockBuild -NullVersion
-        if ($r.Code -eq 0 -or (Test-Path -LiteralPath (Join-Path $root 'captured')) -or $r.Log -notlike "*reported an unparseable Version '<null>'*") {
-            throw ('missing version was not rejected:' + [Environment]::NewLine + $r.Log)
+        Assert-Captured $r
+        if ($r.Log -notlike "*optional metadata 'Version' is missing*") {
+            throw ('missing version did not warn:' + [Environment]::NewLine + $r.Log)
         }
     }
     Test-Case 'realistic multi-language DISM objects pass mocked -Edition + -DriversPath + -TrimEditions' {
@@ -723,9 +750,6 @@ exit 42
         @('negative', 'DefaultLanguageIndex=-1'),
         @('multiple-missing', 'DefaultLanguageIndex=<missing>'),
         @('missing-ImageName', "Missing required image property 'ImageName' for image index 2"),
-        @('missing-EditionId', "Missing required image property 'EditionId' for image index 2"),
-        @('missing-Architecture', "Missing required image property 'Architecture' for image index 2"),
-        @('missing-Version', "index 2 ('Windows 11 Pro') reported an unparseable Version"),
         @('trim-add-language', 'WINDOWS/LANGUAGES/LANGUAGE differs'),
         @('trim-remove-language', 'WINDOWS/LANGUAGES/LANGUAGE differs'),
         @('trim-remove-count', 'FILECOUNT differs')
@@ -743,6 +767,200 @@ exit 42
             }
         }
     }
+
+function Get-OptionalMatrixFields {
+    return @(
+        'EditionId', 'Languages', 'ImageDescription', 'InstallationType', 'ProductType',
+        'SPLevel', 'DirectoryCount', 'FileCount', 'ImageSize', 'Architecture', 'Version'
+    )
+}
+
+function Set-MockFieldEmpty {
+    param([object]$Image, [string]$Field)
+    if ($Field -eq 'Languages') {
+        $Image.Languages = $null
+        $Image.DefaultLanguageIndex = [int]0
+        return
+    }
+    if ($Field -eq 'EditionId' -or $Field -eq 'ImageDescription' -or $Field -eq 'InstallationType' -or $Field -eq 'ProductType' -or $Field -eq 'Version') {
+        $Image.$Field = ''
+        return
+    }
+    $Image.$Field = $null
+}
+
+$matrixFields = @(Get-OptionalMatrixFields)
+$matrixCases = New-Object System.Collections.ArrayList
+foreach ($f in $matrixFields) { [void]$matrixCases.Add(@($f)) }
+for ($i = 0; $i -lt $matrixFields.Count; $i++) {
+    for ($j = $i + 1; $j -lt $matrixFields.Count; $j++) {
+        [void]$matrixCases.Add(@($matrixFields[$i], $matrixFields[$j]))
+    }
+}
+[void]$matrixCases.Add(@($matrixFields))
+[void]$matrixCases.Add(@('CI-SYNTHETIC'))
+
+foreach ($combo in $matrixCases) {
+    $fields = @($combo)
+    $label = if ($fields.Count -eq $matrixFields.Count -and $fields -notcontains 'CI-SYNTHETIC') { 'all-empty' } elseif ($fields -contains 'CI-SYNTHETIC') { 'ci-synthetic-home' } else { $fields -join '+' }
+    $script:matrixCaseLabel = $label
+    $script:matrixActive = $fields
+    Test-Case "optional-field matrix $label succeeds through trim" {
+        $env:VFIX_MATRIX = ($script:matrixActive -join ',')
+        $env:VFIX_EDITION = 'Windows 11 Pro'
+        $env:VFIX_SPARSE = ''
+        try {
+            $r = Invoke-MockBuild -Trim
+        }
+        finally {
+            $env:VFIX_MATRIX = ''
+            $env:VFIX_EDITION = ''
+        }
+        if (-not (Test-Path -LiteralPath (Join-Path $root 'captured'))) {
+            throw ('matrix build did not reach oscdimg:' + [Environment]::NewLine + $r.Log)
+        }
+        if ($r.Log -notmatch 'Trim verification passed') {
+            throw ('matrix trim verification did not pass:' + [Environment]::NewLine + $r.Log)
+        }
+        $emptied = @($script:matrixActive)
+        if ($emptied -contains 'CI-SYNTHETIC') { $emptied = @('EditionId', 'ImageDescription') }
+        $versionEmpty = $emptied -contains 'Version'
+        foreach ($f in $emptied) {
+            if ($f -eq 'SPLevel' -and $versionEmpty) { continue }
+            $needle = if ($f -eq 'Languages') { 'no language metadata' } else { "optional metadata '$f' is missing" }
+            if ($r.Log -notlike "*$needle*") {
+                throw ("missing warning for $f in $script:matrixCaseLabel:" + [Environment]::NewLine + $r.Log)
+            }
+        }
+    }
+}
+
+Test-Case 'missing ImageName fails with a clear error' {
+    $d = New-MockDetailImage -Index 2 -Name 'Windows 11 Pro'
+    $d.ImageName = ''
+    function Find-Wimlib { return $null }
+    $script:identityImage = $d
+    function Get-WindowsImage {
+        param([string]$ImagePath, [uint32]$Index, $ErrorAction)
+        if (-not $PSBoundParameters.ContainsKey('Index')) { return (New-MockBasicImage -Index 2 -Name 'Windows 11 Pro') }
+        return $script:identityImage
+    }
+    $message = ''
+    try { $null = Get-WimXmlDocument -Path 'mock.wim' } catch { $message = $_.Exception.Message }
+    if ($message -notlike "Missing required image property 'ImageName'*") { throw "unexpected result: $message" }
+}
+
+Test-Case 'missing ImageIndex fails with a clear error' {
+    function Find-Wimlib { return $null }
+    function Get-WindowsImage {
+        param([string]$ImagePath, [uint32]$Index, $ErrorAction)
+        $basic = New-MockBasicImage -Index 1 -Name 'Windows 11 Home'
+        $basic.PSObject.Properties.Remove('ImageIndex')
+        return $basic
+    }
+    $message = ''
+    try { $null = Get-WimXmlDocument -Path 'mock.wim' } catch { $message = $_.Exception.Message }
+    if ($message -notlike "*ImageIndex*") { throw "unexpected result: $message" }
+}
+
+Test-Case 'unidentifiable edition fails clearly' {
+    function Find-Wimlib { return $null }
+    function Get-WindowsImage {
+        param([string]$ImagePath, [uint32]$Index, $ErrorAction)
+        if (-not $PSBoundParameters.ContainsKey('Index')) {
+            return @(
+                (New-MockBasicImage -Index 1 -Name 'Windows 11 Home'),
+                (New-MockBasicImage -Index 2 -Name 'Windows 11 Pro')
+            )
+        }
+        $name = if ($Index -eq 2) { 'Windows 11 Pro' } else { 'Windows 11 Home' }
+        return (New-MockDetailImage -Index $Index -Name $name)
+    }
+    $message = ''
+    try { $null = Resolve-EditionSelection -Path 'mock.wim' -Wanted 'Windows 11 Enterprise' } catch { $message = $_.Exception.Message }
+    if ($message -notlike "*-Edition 'Windows 11 Enterprise' was not found*") { throw "unexpected result: $message" }
+}
+
+Test-Case 'real WIM metadata fixture matches wimlib XML and DISM-shaped mapping' {
+    $fixturePath = Join-Path $PSScriptRoot '../fixtures/real-wim-metadata-26300.json'
+    $fixture = Get-Content -LiteralPath $fixturePath -Raw | ConvertFrom-Json
+    if (@($fixture.images).Count -ne 11) { throw "expected 11 images, got $(@($fixture.images).Count)" }
+    $real = '/tmp/isom/install.wim'
+    if (Test-Path -LiteralPath $real) {
+        $xmlPath = Join-Path ([System.IO.Path]::GetTempPath()) ('real-wim-' + [guid]::NewGuid().ToString('N') + '.xml')
+        & /usr/bin/wimlib-imagex info $real --extract-xml $xmlPath | Out-Null
+        $bytes = [System.IO.File]::ReadAllBytes($xmlPath)
+        $text = [System.Text.Encoding]::Unicode.GetString($bytes)
+        Remove-Item -LiteralPath $xmlPath -Force
+        $doc = ConvertFrom-WimXmlText -Text $text
+        foreach ($img in @($fixture.images)) {
+            $node = $doc.DocumentElement.SelectSingleNode("IMAGE[@INDEX='$($img.index)']")
+            if ($null -eq $node) { throw "wimlib XML missing index $($img.index)" }
+            if ($node.SelectSingleNode('NAME').InnerText -cne $img.name) { throw "name mismatch index $($img.index)" }
+            if ($node.SelectSingleNode('DESCRIPTION').InnerText -cne $img.description) { throw "description mismatch index $($img.index)" }
+            if ($node.SelectSingleNode('WINDOWS/EDITIONID').InnerText -cne $img.editionId) { throw "edition mismatch index $($img.index)" }
+            $langs = @($node.SelectNodes('WINDOWS/LANGUAGES/LANGUAGE') | ForEach-Object { $_.InnerText })
+            if (($langs -join ',') -cne (@($img.languages) -join ',')) { throw "language mismatch index $($img.index)" }
+        }
+    }
+    $details = @(foreach ($img in @($fixture.images)) {
+        $d = New-MockDetailImage -Index ([uint32]$img.index) -Name ([string]$img.name) -Version ([string]$img.version)
+        $d.ImageDescription = [string]$img.description
+        $d.EditionId = [string]$img.editionId
+        $d.Architecture = [int]$img.architecture
+        $d.InstallationType = [string]$img.installationType
+        $d.ProductType = [string]$img.productType
+        $d.Languages = [string[]]@($img.languages)
+        $d.DefaultLanguageIndex = [int]0
+        $d.DirectoryCount = [int]$img.directoryCount
+        $d.FileCount = [int]$img.fileCount
+        $d.ImageSize = [uint64]$img.totalBytes
+        $d.SPLevel = [int]$img.spLevel
+        $d
+    })
+    $mapped = New-TestImageDoc -Details $details
+    foreach ($img in @($fixture.images)) {
+        $node = $mapped.DocumentElement.SelectSingleNode("IMAGE[@INDEX='$($img.index)']")
+        if ($node.SelectSingleNode('WINDOWS/EDITIONID').InnerText -cne $img.editionId) { throw "mapped edition mismatch index $($img.index)" }
+        if ($node.SelectSingleNode('NAME').InnerText -cne $img.name) { throw "mapped name mismatch index $($img.index)" }
+        if ($node.SelectSingleNode('WINDOWS/LANGUAGES/DEFAULT').InnerText -cne $img.defaultLanguage) { throw "mapped language mismatch index $($img.index)" }
+    }
+}
+
+Test-Case 'CI diagnostic dump records DISM property names and types' {
+    $savedCi = $env:CI
+    $env:CI = 'true'
+    $logDir = Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'logs'
+    # PSScriptRoot is tests/ps, so kit root is two levels up.
+    try {
+        function Find-Wimlib { return $null }
+        function Get-WindowsImage {
+            param([string]$ImagePath, [uint32]$Index, $ErrorAction)
+            if (-not $PSBoundParameters.ContainsKey('Index')) {
+                return (New-MockBasicImage -Index 1 -Name 'Windows 11 Home')
+            }
+            $d = New-MockDetailImage -Index 1 -Name 'Windows 11 Home'
+            $d.EditionId = ''
+            $d.ImageDescription = ''
+            return $d
+        }
+        $script:KitRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../..')).Path
+        Write-WimMetadataDump -Path 'mock-install.wim'
+        $dump = Join-Path $logDir 'wim-dump-source.json'
+        if (-not (Test-Path -LiteralPath $dump)) { throw "dump not written: $dump" }
+        $json = Get-Content -LiteralPath $dump -Raw | ConvertFrom-Json
+        if ($json.provider -ne 'dism') { throw "provider $($json.provider)" }
+        $detailNames = @($json.images[0].detail | ForEach-Object { $_.name })
+        if ($detailNames -notcontains 'EditionId' -or $detailNames -notcontains 'ImageName') { throw ('detail properties: ' + ($detailNames -join ',')) }
+        $listNames = @($json.images[0].list | ForEach-Object { $_.name })
+        if ($listNames -notcontains 'ImageIndex') { throw 'list properties missing ImageIndex' }
+        if ((Get-Item -LiteralPath $dump).Length -gt 200000) { throw 'dump is unexpectedly large' }
+    }
+    finally {
+        $env:CI = $savedCi
+        if (Test-Path -LiteralPath $logDir) { Remove-Item -LiteralPath $logDir -Recurse -Force }
+    }
+}
 }
 finally {
     foreach ($key in $savedEnv.Keys) { [Environment]::SetEnvironmentVariable($key, $savedEnv[$key]) }
