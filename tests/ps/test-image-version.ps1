@@ -330,6 +330,33 @@ Test-Case 'invalid and negative language indexes and missing properties fail cle
         catch { $message = $_.Exception.Message }
         if ($message -notlike '*reported invalid language metadata*') { throw "index '$badIndex' was accepted or gave '$message'" }
     }
+    # Real Windows DISM returns single-language metadata as a plain [string], not [string[]].
+    $plain = New-MockDetailImage -Index 1 -Name 'Windows 11 Enterprise Evaluation'
+    $plain.Languages = 'en-US'
+    $plain.DefaultLanguageIndex = [int]0
+    $gotPlain = Get-ImageDefaultLanguage -InputObject $plain -Context " index 1 ('Windows 11 Enterprise Evaluation')"
+    if ($gotPlain -ne 'en-US') { throw "plain string Languages returned '$gotPlain'" }
+    $plainMissing = New-MockDetailImage -Index 1 -Name 'Windows 11 Enterprise Evaluation'
+    $plainMissing.Languages = 'en-US'
+    $plainMissing.PSObject.Properties.Remove('DefaultLanguageIndex')
+    $gotPlainMissing = Get-ImageDefaultLanguage -InputObject $plainMissing -Context " index 1"
+    if ($gotPlainMissing -ne 'en-US') { throw "plain string Languages without DefaultLanguageIndex returned '$gotPlainMissing'" }
+    foreach ($badPlain in @('', '   ')) {
+        $dBad = New-MockDetailImage -Index 1 -Name 'Windows 11 Enterprise Evaluation'
+        $dBad.Languages = $badPlain
+        $dBad.DefaultLanguageIndex = [int]0
+        $msg = ''
+        try { $null = Get-ImageDefaultLanguage -InputObject $dBad -Context ' index 1' }
+        catch { $msg = $_.Exception.Message }
+        if ($msg -notlike '*reported invalid language metadata*') { throw "blank string Languages '$badPlain' was accepted" }
+    }
+    $plainRange = New-MockDetailImage -Index 1 -Name 'Windows 11 Enterprise Evaluation'
+    $plainRange.Languages = 'en-US'
+    $plainRange.DefaultLanguageIndex = [int]1
+    $msgRange = ''
+    try { $null = Get-ImageDefaultLanguage -InputObject $plainRange -Context ' index 1' }
+    catch { $msgRange = $_.Exception.Message }
+    if ($msgRange -notlike '*reported invalid language metadata*') { throw "plain string Languages with index 1 was accepted" }
     $basic = New-MockBasicImage -Index 6 -Name 'Windows 11 Pro'
     if ($null -ne (Get-ImageProp $basic 'DefaultLanguageIndex')) { throw 'optional missing property was not null' }
     $message = ''

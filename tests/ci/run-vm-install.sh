@@ -119,6 +119,7 @@ SWTPM_PID=$!
 sleep 1
 
 QMP_SOCK="${WORK}/qmp.sock"
+QMP_EVENTS_SOCK="${WORK}/qmp-events.sock"
 T0="$(date +%s)"
 
 # locking=off lets the harness attach the qcow2 read-only with qemu-nbd while the VM runs,
@@ -150,6 +151,7 @@ qemu-system-x86_64 \
   -netdev "user,id=net0" \
   -device "e1000e,netdev=net0" \
   -qmp "unix:${QMP_SOCK},server,nowait" \
+  -qmp "unix:${QMP_EVENTS_SOCK},server,nowait" \
   2>"${OUT_DIR}/logs/qemu.stderr.log" &
 QEMU_PID=$!
 
@@ -157,7 +159,7 @@ QEMU_PID=$!
 # between the short per-command QMP connections.
 QMP_EVENTS="${WORK}/qmp-events.log"
 : > "${QMP_EVENTS}"
-python3 - "${QMP_SOCK}" "${QMP_EVENTS}" <<'PY' &
+python3 - "${QMP_EVENTS_SOCK}" "${QMP_EVENTS}" <<'PY' &
 import json, socket, sys, time
 sock_path, log_path = sys.argv[1], sys.argv[2]
 deadline = time.time() + 30
@@ -460,6 +462,7 @@ PY
 
 BOOT_OK=0
 SHOT=0
+SHOTS_SAVED=0
 TIMED_OUT=0
 EVIDENCE_SEEN=0
 REBOOT_INTO_MEDIA=0
@@ -488,9 +491,16 @@ while kill -0 "${QEMU_PID}" 2>/dev/null; do
   if (( NOW >= NEXT_SHOT )); then
     SHOT=$((SHOT + 1))
     PPM="${WORK}/shot_$(printf '%03d' "${SHOT}").ppm"
+    SHOT_PNG="${OUT_DIR}/screenshots/shot_$(printf '%03d' "${SHOT}").png"
     if qmp screendump "${PPM}" && [[ -s "${PPM}" ]]; then
       BOOT_OK=1
-      to_png "${PPM}" "${OUT_DIR}/screenshots/shot_$(printf '%03d' "${SHOT}").png" || echo "[vm-install:${LABEL}] WARN: PNG conversion failed for shot ${SHOT}"
+      if to_png "${PPM}" "${SHOT_PNG}" && [[ -s "${SHOT_PNG}" ]]; then
+        SHOTS_SAVED=$((SHOTS_SAVED + 1))
+      else
+        echo "[vm-install:${LABEL}] WARN: PNG conversion failed for shot ${SHOT}"
+      fi
+    else
+      echo "[vm-install:${LABEL}] WARN: QMP screendump failed for shot ${SHOT}"
     fi
     NEXT_SHOT=$((NOW + 20))
     check_reboot_into_media "${OUT_DIR}/screenshots/shot_$(printf '%03d' "${SHOT}").png"
@@ -627,7 +637,7 @@ python3 "${SCRIPT_DIR}/vm-verdict.py" \
   --json-out "${VERDICT_JSON}" >/dev/null || VERDICT_RC=$?
 
 mkdir -p -- "$(dirname -- "${JSON_OUT}")"
-python3 - "${JSON_OUT}" "${VERDICT_JSON}" "${LABEL}" "${ENGINE}" "${BOOT_OK}" "${SETUP_OK}" "${DURATION}" "${SHOT}" "${SETUPCOMPLETE_OK}" "${FIRSTLOGON_OK}" "${SETUPERR_LINES}" "${EXPECT_DRIVER}" "${DRIVER_EVIDENCE}" "${TIMED_OUT}" "${QEMU_EXIT}" "${EVIDENCE_SEEN}" "${DISK_SIZE}" "${DISK_PAGE_SEEN}" "${DISK_PAGE_ADVANCED}" "${DISK_PAGE_STUCK}" "${DISK_ATTEMPTS}" "${ANSWER_ISO}" "${INSTALL_CD_EJECTED}" <<'PY'
+python3 - "${JSON_OUT}" "${VERDICT_JSON}" "${LABEL}" "${ENGINE}" "${BOOT_OK}" "${SETUP_OK}" "${DURATION}" "${SHOTS_SAVED}" "${SETUPCOMPLETE_OK}" "${FIRSTLOGON_OK}" "${SETUPERR_LINES}" "${EXPECT_DRIVER}" "${DRIVER_EVIDENCE}" "${TIMED_OUT}" "${QEMU_EXIT}" "${EVIDENCE_SEEN}" "${DISK_SIZE}" "${DISK_PAGE_SEEN}" "${DISK_PAGE_ADVANCED}" "${DISK_PAGE_STUCK}" "${DISK_ATTEMPTS}" "${ANSWER_ISO}" "${INSTALL_CD_EJECTED}" <<'PY'
 import json, sys, time
 (out, verdict_path, label, engine, boot_ok, setup_ok, dur, shots, sc_ok, fl_ok,
  err_lines, exp_drv, drv_ev, timed_out, qemu_exit, evidence_seen, disk,

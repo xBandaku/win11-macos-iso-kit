@@ -108,3 +108,12 @@ def test_verdict_cli_reboot_into_media() -> None:
     assert proc.returncode == 1
     assert payload["status"] == "fail"
     assert payload["reasons"][0].startswith("reboot-into-media")
+
+
+def test_run_vm_install_uses_dedicated_qmp_event_socket() -> None:
+    """QMP event listener must not share the command socket, or QEMU blocks screendump/send-key/eject."""
+    script = (CI / "run-vm-install.sh").read_text(encoding="utf-8")
+    assert 'QMP_EVENTS_SOCK="${WORK}/qmp-events.sock"' in script
+    assert '-qmp "unix:${QMP_SOCK},server,nowait"' in script
+    assert '-qmp "unix:${QMP_EVENTS_SOCK},server,nowait"' in script
+    assert 'python3 - "${QMP_EVENTS_SOCK}" "${QMP_EVENTS}"' in script

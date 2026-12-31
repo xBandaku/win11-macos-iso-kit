@@ -807,10 +807,16 @@ function Get-ImageDefaultLanguage {
     }
     $errorText = "Install image$Context reported invalid language metadata: Languages=$(Format-ImageRawValue $languages), DefaultLanguageIndex=$indexText."
     if ($null -eq $languages) { return $null }
-    if ($languages -is [string] -or -not ($languages -is [System.Collections.IEnumerable])) {
+    if ($languages -is [string]) {
+        if ([string]::IsNullOrWhiteSpace($languages)) { throw $errorText }
+        $list = @($languages)
+    }
+    elseif ($languages -is [System.Collections.IEnumerable]) {
+        $list = @($languages)
+    }
+    else {
         throw $errorText
     }
-    $list = @($languages)
     if ($list.Count -eq 0) { return $null }
     foreach ($language in $list) {
         if ($language -isnot [string] -or [string]::IsNullOrWhiteSpace($language)) { throw $errorText }
@@ -1112,7 +1118,7 @@ function Get-WimXmlDocument {
                 }
                 $langs = $doc.CreateElement('LANGUAGES')
                 [void]$win.AppendChild($langs)
-                foreach ($l in $languageValue) { & $add $langs 'LANGUAGE' $l }
+                foreach ($l in @($languageValue)) { & $add $langs 'LANGUAGE' $l }
                 & $add $langs 'DEFAULT' $defaultLanguage
             }
         }

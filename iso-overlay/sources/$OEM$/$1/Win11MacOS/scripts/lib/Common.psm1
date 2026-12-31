@@ -1326,6 +1326,26 @@ namespace WinMacOSSafeDelete
             return a;
         }
 
+        static uint TraverseAccess()
+        {
+            return Native.FILE_READ_ATTRIBUTES | Native.SYNCHRONIZE;
+        }
+
+        public static Entry OpenPathTraverse(string path, bool shareDelete)
+        {
+            uint share = Native.FILE_SHARE_READ | Native.FILE_SHARE_WRITE | (shareDelete ? Native.FILE_SHARE_DELETE : 0u);
+            SafeFileHandle h = Native.CreateFileW(path, TraverseAccess(), share, IntPtr.Zero,
+                Native.OPEN_EXISTING, Native.FILE_FLAG_OPEN_REPARSE_POINT | Native.FILE_FLAG_BACKUP_SEMANTICS, IntPtr.Zero);
+            if (h.IsInvalid)
+            {
+                int err = Marshal.GetLastWin32Error();
+                h.Dispose();
+                if (err == Native.ERROR_FILE_NOT_FOUND || err == Native.ERROR_PATH_NOT_FOUND) return null;
+                throw new IOException("Could not open " + path + " (error " + err + ")");
+            }
+            return Wrap(h, path);
+        }
+
         public static Entry OpenPath(string path)
         {
             SafeFileHandle h = Native.CreateFileW(path, Access(true), Native.FILE_SHARE_READ | Native.FILE_SHARE_WRITE, IntPtr.Zero,
@@ -1351,9 +1371,15 @@ namespace WinMacOSSafeDelete
 
         public static Entry OpenChild(SafeFileHandle parent, string name)
         {
+            return OpenChild(parent, name, true);
+        }
+
+        public static Entry OpenChild(SafeFileHandle parent, string name, bool forDelete)
+        {
             if (string.IsNullOrEmpty(name) || name == "." || name == ".." || name.IndexOf('\\') >= 0 || name.IndexOf('/') >= 0 || name.IndexOf(':') >= 0)
                 throw new IOException("Refusing delete: invalid child name");
-            for (int attempt = 0; attempt < 2; attempt++)
+            int maxAttempts = forDelete ? 2 : 1;
+            for (int attempt = 0; attempt < maxAttempts; attempt++)
             {
                 IntPtr nameBuf = Marshal.StringToHGlobalUni(name);
                 IntPtr usBuf = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(UNICODE_STRING)));
@@ -1371,7 +1397,7 @@ namespace WinMacOSSafeDelete
                     oa.Attributes = Native.OBJ_CASE_INSENSITIVE;
                     IO_STATUS_BLOCK iosb;
                     SafeFileHandle h;
-                    uint access = Access(attempt == 0);
+                    uint access = forDelete ? Access(attempt == 0) : TraverseAccess();
                     int status = Native.NtCreateFile(out h, access, ref oa, out iosb, IntPtr.Zero, 0,
                         Native.FILE_SHARE_READ | Native.FILE_SHARE_WRITE, Native.FILE_OPEN,
                         Native.FILE_OPEN_REPARSE_POINT | Native.FILE_OPEN_FOR_BACKUP_INTENT | Native.FILE_SYNCHRONOUS_IO_NONALERT,
@@ -1380,7 +1406,7 @@ namespace WinMacOSSafeDelete
                     uint err = Native.RtlNtStatusToDosError(status);
                     if (h != null) h.Dispose();
                     if (err == Native.ERROR_FILE_NOT_FOUND || err == Native.ERROR_PATH_NOT_FOUND) return null;
-                    if (attempt == 1) throw new IOException("Could not open " + name + " relative to its parent (error " + err + ")");
+                    if (attempt == maxAttempts - 1) throw new IOException("Could not open " + name + " relative to its parent (error " + err + ")");
                 }
                 finally
                 {
@@ -1509,7 +1535,7 @@ function Open-WinMacOSSafeDeleteChain {
         [switch]$AllowFinalReparse,
         [Parameter(Mandatory = $true)][AllowEmptyCollection()][System.Collections.Generic.List[object]]$Opened
     )
-    $entry = [WinMacOSSafeDelete.Ops]::OpenPath($DriveRoot)
+    $entry = [WinMacOSSafeDelete.Ops]::OpenPathTraverse($DriveRoot, $true)
     if ($null -eq $entry) { return $null }
     $Opened.Add($entry)
     if ($entry.IsReparse) { throw "Refusing delete: $DriveRoot is a junction, symbolic link or other reparse point" }
@@ -1517,10 +1543,10 @@ function Open-WinMacOSSafeDeleteChain {
     for ($i = 0; $i -lt $Parts.Count; $i++) {
         $name = [string]$Parts[$i]
         $current = $current + '\' + $name
-        $child = [WinMacOSSafeDelete.Ops]::OpenChild($entry.Handle, $name)
+        $isFinal = ($i -eq $Parts.Count - 1)
+        $child = [WinMacOSSafeDelete.Ops]::OpenChild($entry.Handle, $name, $isFinal)
         if ($null -eq $child) { return $null }
         $Opened.Add($child)
-        $isFinal = ($i -eq $Parts.Count - 1)
         if ($child.IsReparse -and -not ($isFinal -and $AllowFinalReparse)) {
             throw "Refusing delete: $current is a junction, symbolic link or other reparse point"
         }
@@ -1626,7 +1652,7 @@ function Remove-WinMacOSSafeItemHandle {
     } finally {
         Close-WinMacOSSafeDeleteEntries -Opened $opened
     }
-    $after = [WinMacOSSafeDelete.Ops]::OpenPath($FullPath)
+    $after = [WinMacOSSafeDelete.Ops]::OpenPathTraverse($FullPath, $true)
     if ($null -eq $after) { return $true }
     [WinMacOSSafeDelete.Ops]::Close($after)
     return $false
@@ -3206,6 +3232,7 @@ Export-ModuleMember -Function @(
     'Assert-WinMacOSNoReparsePoint',
     'Remove-WinMacOSSafeItem',
     'Assert-WinMacOSSafeDeletePath',
+    'Test-WinMacOSSafeDeleteHandleMode',
     'Get-WinMacOSUserDeleteRoots',
     'Get-WinMacOSKitDeleteRoots',
     'Protect-WinMacOSScriptsDirectory',

@@ -82,7 +82,7 @@ def test_01_02_token_high_label_acl_and_sddl(tmp_path: Path) -> None:
         r"""
 $tok = Join-Path $env:QA_TMP 'api.token'
 [IO.File]::WriteAllText($tok, 'test-token-value')
-Set-RestrictedAcl -Path $tok -OwnerOnly
+Set-RestrictedAcl -Path $tok
 & icacls $tok /setintegritylevel High | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "icacls /setintegritylevel High failed ($LASTEXITCODE)" }
 $icOut = (& icacls $tok 2>&1) -join [Environment]::NewLine
@@ -110,7 +110,7 @@ def test_03_files_bundle_authenticode_pin(tmp_path: Path) -> None:
     """Checklist #3: Files bundle pin format + optional live Authenticode check when QA_ALLOW_NETWORK=1."""
     pins_file = SCRIPTS / "download-pins.json"
     pins = json.loads(pins_file.read_text(encoding="utf-8"))
-    files_pin = next((p for p in pins.get("pins", []) if p.get("id") == "files-community-fallback"), None)
+    files_pin = next((p for p in pins.get("downloads", []) if p.get("id") == "files-community-fallback"), None)
     assert files_pin is not None
     assert files_pin["signaturePolicy"] == "require-valid"
     assert files_pin["expectedThumbprint"] == "8CE51C0995500AE31A86F9D62454D6F8129A57D6"
@@ -189,7 +189,8 @@ def test_07_enable_xlimited_step_refuses_high_integrity_and_allows_medium(tmp_pa
         tmp_path,
         r"""
 $rid = & (Get-Module Extras) { Get-XLimitedStepIntegrityRid }
-$enabled = [bool](Enable-XLimitedStep)
+$enabled = $false
+try { Enable-XLimitedStep; $enabled = $true } catch { $enabled = $false }
 $flag = & (Get-Module Extras) { $script:XLimitedStepActive }
 $root = Join-Path $env:QA_TMP 'chain-root'
 $sub = Join-Path $root 'sub'
@@ -253,8 +254,9 @@ def test_09_env_limited_step_ignored_when_elevated(tmp_path: Path) -> None:
         tmp_path,
         r"""
 $flagBefore = & (Get-Module Extras) { $script:XLimitedStepActive }
-$deferred = [bool](Test-XDeferUserDelete)
-$enabled = [bool](Enable-XLimitedStep)
+$deferred = [bool](& (Get-Module Extras) { Test-XDeferUserDelete })
+$enabled = $false
+try { Enable-XLimitedStep; $enabled = $true } catch { $enabled = $false }
 $flagAfter = & (Get-Module Extras) { $script:XLimitedStepActive }
 @{ before = [bool]$flagBefore; deferred = $deferred; enabled = $enabled; after = [bool]$flagAfter } | ConvertTo-Json | Set-Content -LiteralPath $env:QA_OUT -Encoding UTF8
 """,

@@ -53,7 +53,8 @@ exit `$code
     $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$runnerPs1`""
     $principal = New-ScheduledTaskPrincipal -UserId $userName -LogonType Password -RunLevel Limited
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Seconds $TimeoutSeconds)
-    Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal -Settings $settings -User $userName -Password $rawPass -Force | Out-Null
+    $task = New-ScheduledTask -Action $action -Principal $principal -Settings $settings
+    Register-ScheduledTask -TaskName $taskName -InputObject $task -User $userName -Password $rawPass -Force | Out-Null
 
     Start-ScheduledTask -TaskName $taskName
     $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
