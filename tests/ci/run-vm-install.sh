@@ -275,27 +275,59 @@ Image.open(sys.argv[1]).save(sys.argv[2])
 PY
 }
 
-# Mount an NTFS partition read-only, falling back to norecover / ntfs3 when
-# Windows left the volume dirty or hibernated. Never writes to the disk image.
+# Return 0 if partition should be skipped before attempting an NTFS mount (EFI/vfat, swap,
+# or small unformatted GPT MSR < 100 MiB). Logs the skip reason when log_err=1.
+should_skip_partition() {
+  local part="$1" log_err="${2:-0}" fstype="" size_bytes=0
+  fstype="$(sudo blkid -o value -s TYPE "${part}" 2>/dev/null || true)"
+  size_bytes="$(sudo blockdev --getsize64 "${part}" 2>/dev/null || echo 0)"
+  case "${fstype}" in
+    vfat|msdos|fat|fat16|fat32|swap|ext2|ext3|ext4)
+      [[ "${log_err}" -eq 1 ]] && log_action "Skipping non-NTFS partition ${part} (fstype=${fstype}, size=${size_bytes}B)"
+      return 0
+      ;;
+  esac
+  if [[ -z "${fstype}" && "${size_bytes}" -lt 104857600 ]]; then
+    [[ "${log_err}" -eq 1 ]] && log_action "Skipping small unformatted partition ${part} (likely GPT MSR; size=${size_bytes}B)"
+    return 0
+  fi
+  return 1
+}
+
+log_partition_table() {
+  local dev="$1" out=""
+  out="$(sudo lsblk -o NAME,SIZE,FSTYPE,PARTTYPENAME,PARTLABEL "${dev}" 2>&1 || true)"
+  log_action "Partition table for ${dev} (lsblk):"$'\n'"${out}"
+  out="$(sudo blkid "${dev}"* 2>&1 || true)"
+  log_action "Partition metadata for ${dev} (blkid):"$'\n'"${out}"
+}
+
+# Mount an NTFS partition read-only, falling back to ro,norecover / ntfs3 ro,force when
+# Windows left the volume dirty or hibernated. Never writes to the disk image (never remove_hiberfile).
 mount_ntfs_ro() {
-  local part="$1" mnt="$2" log_err="${3:-0}" err=""
-  if err="$(sudo mount -o ro -t ntfs-3g "${part}" "${mnt}" 2>&1)"; then
+  local part="$1" mnt="$2" log_err="${3:-0}" fstype="" err1="" err2="" err3=""
+  if should_skip_partition "${part}" "${log_err}"; then
+    return 1
+  fi
+  fstype="$(sudo blkid -o value -s TYPE "${part}" 2>/dev/null || true)"
+  if [[ "${fstype}" == "BitLocker" ]]; then
+    [[ "${log_err}" -eq 1 ]] && log_action "WARN: ${part} is BitLocker-encrypted (fstype=BitLocker); read-only NTFS mount cannot decrypt it"
+    return 1
+  fi
+  if err1="$(sudo mount -o ro -t ntfs-3g "${part}" "${mnt}" 2>&1)"; then
+    [[ "${log_err}" -eq 1 ]] && log_action "Mounted ${part} read-only via ntfs-3g (ro; fstype=${fstype:-unknown})"
     return 0
   fi
-  if err="$(sudo mount -o ro,norecover -t ntfs-3g "${part}" "${mnt}" 2>&1)"; then
-    [[ "${log_err}" -eq 1 ]] && log_action "Mounted ${part} read-only via ntfs-3g (ro,norecover)"
+  if err2="$(sudo mount -o ro,norecover -t ntfs-3g "${part}" "${mnt}" 2>&1)"; then
+    [[ "${log_err}" -eq 1 ]] && log_action "Mounted ${part} read-only via ntfs-3g (ro,norecover; fstype=${fstype:-unknown})"
     return 0
   fi
-  if err="$(sudo mount -o ro,force -t ntfs3 "${part}" "${mnt}" 2>&1)"; then
-    [[ "${log_err}" -eq 1 ]] && log_action "Mounted ${part} read-only via ntfs3 (ro,force)"
+  if err3="$(sudo mount -o ro,force -t ntfs3 "${part}" "${mnt}" 2>&1)"; then
+    [[ "${log_err}" -eq 1 ]] && log_action "Mounted ${part} read-only via ntfs3 (ro,force; fstype=${fstype:-unknown})"
     return 0
   fi
   if [[ "${log_err}" -eq 1 ]]; then
-    local fstype
-    fstype="$(sudo blkid -o value -s TYPE "${part}" 2>/dev/null || true)"
-    if [[ "${fstype}" == "ntfs" || -z "${fstype}" ]]; then
-      log_action "WARN: read-only NTFS mount failed for ${part} (fstype=${fstype:-unknown}): ${err}"
-    fi
+    log_action "WARN: read-only NTFS mount failed for ${part} (fstype=${fstype:-unknown}) | ntfs-3g ro: ${err1} | ntfs-3g ro,norecover: ${err2} | ntfs3 ro,force: ${err3}"
   fi
   return 1
 }
@@ -318,14 +350,32 @@ evidence_on_disk() {
   for part in /dev/nbd1p*; do
     [[ -b "${part}" ]] || continue
     if mount_ntfs_ro "${part}" "${MNT_DIR}" 0; then
-      # SetupComplete runs before OOBE finishes. Do not stop there.
-      # Stop only when first-logon evidence is present.
-      if [[ "${LABEL}" == "baseline" ]]; then
-        if sudo test -f "${MNT_DIR}/Windows/Temp/baseline-first-logon.marker"; then
+      if sudo test -d "${MNT_DIR}/Windows/System32"; then
+        # Mirror live kit logs read-only when on desktop so we are never blind if post-stop mount fails.
+        if [[ "${DESKTOP_SEEN:-0}" -eq 1 ]]; then
+          local rel
+          for rel in \
+            "Win11MacOS/logs/setupcomplete.log" \
+            "Win11MacOS/logs/first-logon.log" \
+            "Win11MacOS/logs/first-logon-transcript.log" \
+            "Win11MacOS/state/first-logon.done"; do
+            if sudo test -f "${MNT_DIR}/${rel}"; then
+              sudo cp -- "${MNT_DIR}/${rel}" "${OUT_DIR}/logs/live-$(basename -- "${rel}")" 2>/dev/null || true
+              sudo chmod a+r "${OUT_DIR}/logs/live-$(basename -- "${rel}")" 2>/dev/null || true
+            fi
+          done
+        fi
+        # SetupComplete runs before OOBE finishes. Do not stop there.
+        # Stop only when first-logon evidence is present.
+        if [[ "${LABEL}" == "baseline" ]]; then
+          if sudo test -f "${MNT_DIR}/Windows/Temp/baseline-first-logon.marker"; then
+            found=0
+          fi
+        # first-logon.log appears as soon as first logon STARTS; only state/first-logon.done
+        # (written after the theme and Trust Report steps) proves the kit finished.
+        elif sudo test -f "${MNT_DIR}/Win11MacOS/state/first-logon.done"; then
           found=0
         fi
-      elif sudo test -f "${MNT_DIR}/Win11MacOS/logs/first-logon.log" || sudo test -f "${MNT_DIR}/Win11MacOS/state/first-logon.done"; then
-        found=0
       fi
       sudo umount "${MNT_DIR}" 2>/dev/null
     fi
@@ -611,7 +661,7 @@ while kill -0 "${QEMU_PID}" 2>/dev/null; do
     else
       echo "[vm-install:${LABEL}] WARN: QMP screendump failed for shot ${SHOT}"
     fi
-    NEXT_SHOT=$((NOW + 20))
+    if [[ "${DESKTOP_SEEN}" -eq 1 ]]; then NEXT_SHOT=$((NOW + 60)); else NEXT_SHOT=$((NOW + 20)); fi
     SHOT_FILE="${OUT_DIR}/screenshots/shot_$(printf '%03d' "${SHOT}").png"
     check_reboot_into_media "${SHOT_FILE}"
     if [[ "${REBOOT_INTO_MEDIA}" -eq 0 ]]; then
@@ -681,13 +731,22 @@ if kill -0 "${QEMU_PID}" 2>/dev/null; then
     fi
   fi
   # Request graceful ACPI shutdown first so Windows flushes NTFS cleanly before disk inspection.
+  ACPI_T0="$(date +%s)"
   qmp system_powerdown >/dev/null 2>&1 || true
   for _ in $(seq 1 45); do
     kill -0 "${QEMU_PID}" 2>/dev/null || break
     sleep 1
   done
+  ACPI_ELAPSED=$(( $(date +%s) - ACPI_T0 ))
+  SHUTDOWN_EVENTS=0
+  if [[ -f "${QMP_EVENTS}" ]]; then
+    SHUTDOWN_EVENTS="$(grep -c '^SHUTDOWN$' "${QMP_EVENTS}" || true)"
+  fi
   if kill -0 "${QEMU_PID}" 2>/dev/null; then
+    log_action "ACPI system_powerdown: guest did not exit within 45s (SHUTDOWN events=${SHUTDOWN_EVENTS}); falling back to QMP quit"
     qmp quit || kill "${QEMU_PID}" 2>/dev/null
+  else
+    log_action "ACPI system_powerdown: guest shut down cleanly in ${ACPI_ELAPSED}s (SHUTDOWN events=${SHUTDOWN_EVENTS})"
   fi
 fi
 
@@ -710,7 +769,10 @@ sudo modprobe nbd max_part=8
 NBD_DEV="/dev/nbd0"
 sudo qemu-nbd --read-only --connect="${NBD_DEV}" "${DISK_QCOW2}"
 sleep 2
-sudo partprobe "${NBD_DEV}" 2>/dev/null
+sudo partprobe "${NBD_DEV}" 2>/dev/null || true
+sudo udevadm settle 2>/dev/null || true
+sleep 1
+log_partition_table "${NBD_DEV}"
 
 copy_if() {  # copy_if <src> <dest-name>
   if sudo test -f "$1"; then
@@ -727,7 +789,8 @@ for part in "${NBD_DEV}p"*; do
     # WinPE / Setup staging logs (present while Setup is running or if left behind).
     copy_if "${MNT_DIR}/\$WINDOWS.~BT/Sources/Panther/setupact.log" "winpe-setupact.log" || true
     copy_if "${MNT_DIR}/\$WINDOWS.~BT/Sources/Panther/setuperr.log" "winpe-setuperr.log" || true
-    if [[ -d "${MNT_DIR}/Windows" ]]; then
+    if sudo test -d "${MNT_DIR}/Windows/System32"; then
+      log_action "Identified Windows OS partition on ${part} (Windows/System32 present)"
       SETUP_OK=1
       for rel in \
         "Win11MacOS/logs/setupcomplete.log" \
@@ -760,7 +823,7 @@ for part in "${NBD_DEV}p"*; do
       [[ -f "${OUT_DIR}/logs/setupcomplete.log" ]] && SETUPCOMPLETE_OK=1
       if [[ "${LABEL}" == "baseline" ]]; then
         [[ -f "${OUT_DIR}/logs/baseline-first-logon.marker" ]] && FIRSTLOGON_OK=1
-      elif [[ -f "${OUT_DIR}/logs/first-logon.log" || -f "${OUT_DIR}/logs/first-logon.done" || -f "${OUT_DIR}/logs/kit-state-first-logon.done" ]]; then
+      elif [[ -f "${OUT_DIR}/logs/first-logon.done" || -f "${OUT_DIR}/logs/kit-state-first-logon.done" ]]; then
         FIRSTLOGON_OK=1
       fi
       if [[ -f "${OUT_DIR}/logs/setuperr.log" ]]; then
