@@ -204,7 +204,8 @@ jobs:
             reason = if ($failedSteps.Count -eq 0) { 'all required steps succeeded' } else { 'failed or skipped steps: ' + ($failedSteps -join ', ') }
             steps  = $requiredSteps
           }
-          $stepSummary | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath "$env:REPORT_DIR\ci-steps.json" -Encoding UTF8
+          $stepJson = $stepSummary | ConvertTo-Json -Depth 4
+          [System.IO.File]::WriteAllText("$env:REPORT_DIR\ci-steps.json", $stepJson, (New-Object System.Text.UTF8Encoding($false)))
           python tests/ci/make-report.py `
             --output-dir "$env:REPORT_DIR" `
             --engine oscdimg `

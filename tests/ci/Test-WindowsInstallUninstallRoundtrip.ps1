@@ -56,11 +56,12 @@ finally {
     if (-not [string]::IsNullOrWhiteSpace($JsonOut)) {
         $dir = Split-Path -Parent $JsonOut
         if ($dir -and -not (Test-Path -LiteralPath $dir)) { [void][IO.Directory]::CreateDirectory($dir) }
-        @{
+        $jsonText = (@{
             suite = 'windows-install-uninstall-roundtrip'
             status = $status
             details = $details
             error = $errText
-        } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $JsonOut -Encoding UTF8
+        } | ConvertTo-Json -Depth 4)
+        [System.IO.File]::WriteAllText($JsonOut, $jsonText, (New-Object System.Text.UTF8Encoding($false)))
     }
 }

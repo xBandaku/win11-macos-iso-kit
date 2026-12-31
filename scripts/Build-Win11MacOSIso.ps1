@@ -634,6 +634,98 @@ function ConvertFrom-WimXmlText {
     return $doc
 }
 
+function ConvertTo-ImageVersion {
+    # Get-WindowsImage on Windows returns Version as a string; other providers may
+    # return [version]. Always return a normalized four-part [version].
+    # An omitted Build or Revision (-1 in System.Version) is treated as 0, so
+    # "10.0.26100" and "10.0.26100.0" are equal.
+    param(
+        [AllowNull()][object]$Value,
+        [object]$Index = '?',
+        [AllowEmptyString()][string]$Name = ''
+    )
+    $parsed = $null
+    $raw = '<null>'
+    $success = $false
+    if ($Value -is [System.Management.Automation.PSObject] -and $null -ne $Value) {
+        $Value = $Value.PSObject.BaseObject
+    }
+    if ($null -ne $Value) {
+        if ($Value -is [version]) {
+            $parsed = $Value
+            $success = $true
+        }
+        else {
+            try {
+                if ($Value -is [string]) { $raw = $Value }
+                else { $raw = [string]$Value }
+                $candidate = $null
+                $success = [version]::TryParse($raw.Trim(), [ref]$candidate)
+                if ($success) { $parsed = $candidate }
+            }
+            catch { $success = $false }
+        }
+    }
+    if (-not $success -or $null -eq $parsed) {
+        throw "Install image index $Index ('$Name') reported an unparseable Version '$raw'."
+    }
+    if ($parsed.Build -lt 0 -or $parsed.Revision -lt 0) {
+        $buildPart = [int]$parsed.Build
+        $revisionPart = [int]$parsed.Revision
+        if ($buildPart -lt 0) { $buildPart = 0 }
+        if ($revisionPart -lt 0) { $revisionPart = 0 }
+        $parsed = New-Object System.Version($parsed.Major, $parsed.Minor, $buildPart, $revisionPart)
+    }
+    return $parsed
+}
+
+function Add-NormalizedWimVersion {
+    # Collapse structured wimlib XML and dotted version metadata into one normalized
+    # string field. Images that contain no version metadata remain without that field.
+    param([hashtable]$Fields, [System.Xml.XmlElement]$Image)
+    $rootKey = 'WINDOWS/VERSION'
+    $parts = @('MAJOR', 'MINOR', 'BUILD', 'SPBUILD')
+    $present = $Fields.ContainsKey($rootKey)
+    foreach ($part in $parts) {
+        if ($Fields.ContainsKey("$rootKey/$part")) { $present = $true }
+    }
+    if (-not $present) { return }
+
+    $index = $Image.GetAttribute('INDEX')
+    $name = ''
+    $nameNode = $Image.SelectSingleNode('NAME')
+    if ($nameNode) { $name = $nameNode.InnerText }
+
+    $raw = $null
+    if ($Fields.ContainsKey($rootKey)) {
+        $raw = [string]$Fields[$rootKey]
+        $Fields.Remove($rootKey)
+    }
+    else {
+        $values = New-Object System.Collections.ArrayList
+        $gap = $false
+        $bad = $false
+        foreach ($part in $parts) {
+            $key = "$rootKey/$part"
+            if ($Fields.ContainsKey($key)) {
+                $text = [string]$Fields[$key]
+                $Fields.Remove($key)
+                if ($gap -or $text -notmatch '^[0-9]+$') { $bad = $true }
+                [void]$values.Add($text)
+            }
+            else { $gap = $true }
+        }
+        $raw = $values -join '.'
+        if ($bad) {
+            $node = $Image.SelectSingleNode('WINDOWS/VERSION')
+            $shown = $raw
+            if ($node) { $shown = $node.OuterXml }
+            throw "Install image index $index ('$name') reported an unparseable Version '$shown'."
+        }
+    }
+    $Fields[$rootKey] = (ConvertTo-ImageVersion -Value $raw -Index $index -Name $name).ToString()
+}
+
 function Get-WimXmlDocument {
     # Returns the WIM XML metadata (all images, or one image when -Index is given).
     param([string]$Path, [int]$Index = 0)
@@ -692,12 +784,14 @@ function Get-WimXmlDocument {
             & $add $win 'ARCH' $detail.Architecture
             $ver = $doc.CreateElement('VERSION')
             [void]$win.AppendChild($ver)
-            if ($detail.Version) {
-                & $add $ver 'MAJOR' $detail.Version.Major
-                & $add $ver 'MINOR' $detail.Version.Minor
-                & $add $ver 'BUILD' $detail.Version.Build
-                & $add $ver 'SPBUILD' $detail.Version.Revision
-            }
+            $versionProperty = $detail.PSObject.Properties['Version']
+            $rawVersion = $null
+            if ($null -ne $versionProperty) { $rawVersion = $versionProperty.Value }
+            $imageVersion = ConvertTo-ImageVersion -Value $rawVersion -Index $im.ImageIndex -Name ([string]$detail.ImageName)
+            & $add $ver 'MAJOR' $imageVersion.Major
+            & $add $ver 'MINOR' $imageVersion.Minor
+            & $add $ver 'BUILD' $imageVersion.Build
+            & $add $ver 'SPBUILD' $imageVersion.Revision
             $langs = $doc.CreateElement('LANGUAGES')
             [void]$win.AppendChild($langs)
             foreach ($l in @($detail.Languages)) { & $add $langs 'LANGUAGE' $l }
@@ -838,6 +932,8 @@ function Test-TrimmedImage {
     if ($problems.Count -gt 0) { return @($problems) }
     $a = Get-WimMetadataFields -Image $srcImgs[0].Node
     $b = Get-WimMetadataFields -Image $dstImgs[0].Node
+    Add-NormalizedWimVersion -Fields $a -Image $srcImgs[0].Node
+    Add-NormalizedWimVersion -Fields $b -Image $dstImgs[0].Node
     $keys = @(@($a.Keys) + @($b.Keys) | Sort-Object -Unique)
     foreach ($k in $keys) {
         $va = if ($a.ContainsKey($k)) { $a[$k] } else { '(absent)' }

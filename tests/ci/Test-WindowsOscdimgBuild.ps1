@@ -120,13 +120,14 @@ finally {
     if (-not [string]::IsNullOrWhiteSpace($JsonOut)) {
         $dir = Split-Path -Parent $JsonOut
         if ($dir -and -not (Test-Path -LiteralPath $dir)) { [void][IO.Directory]::CreateDirectory($dir) }
-        @{
+        $jsonText = (@{
             suite = 'windows-oscdimg-build'
             status = $status
             output_iso_sha256 = $lastHash
             cases = $cases
             error = $errText
-        } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $JsonOut -Encoding UTF8
+        } | ConvertTo-Json -Depth 5)
+        [System.IO.File]::WriteAllText($JsonOut, $jsonText, (New-Object System.Text.UTF8Encoding($false)))
     }
     Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
 }

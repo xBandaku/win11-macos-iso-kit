@@ -278,6 +278,23 @@ PY
   else bad "${B}: combined build"; cat "${O}/combo.log"; fi
 done
 
+# ---- image version parsing (Windows Get-WindowsImage returns a string)
+if [[ -n "${PWSH_BIN}" ]]; then
+  version_rc=0
+  "${PWSH_BIN}" -NoLogo -NoProfile -NonInteractive -File "${SCRIPT_DIR}/ps/test-image-version.ps1" -Builder "${BUILD_PS1}" -TempDir "${TMP}" > "${TMP}/version.log" 2>&1 || version_rc=$?
+  version_checks=0
+  while IFS= read -r line; do
+    case "${line}" in
+      '[v12] PASS: '*) ok "${line#\[v12\] PASS: }"; version_checks=$((version_checks + 1)) ;;
+      '[v12] FAIL: '*) bad "${line#\[v12\] FAIL: }"; version_checks=$((version_checks + 1)) ;;
+      *) printf '%s\n' "${line}" ;;
+    esac
+  done < "${TMP}/version.log"
+  if [[ "${version_checks}" -eq 0 ]] || { [[ "${version_rc}" -ne 0 ]] && ! grep -q '^\[v12\] FAIL:' "${TMP}/version.log"; }; then
+    bad "image version tests did not complete (exit ${version_rc})"
+  fi
+fi
+
 # ---- path traversal in the drivers path argument (bash and ps treat it as a literal path)
 # A '..' component inside the folder cannot be produced by the filesystem; the scanners still
 # reject any relative component equal to '..'. Check the source contains that guard.

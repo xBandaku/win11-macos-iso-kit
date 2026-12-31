@@ -43,7 +43,7 @@ def git_meta(repo_root: Path) -> dict:
 def load_optional_json(path: Path | None) -> dict | None:
     if path is None or not path.is_file():
         return None
-    return json.loads(path.read_text(encoding="utf-8"))
+    return json.loads(path.read_text(encoding="utf-8-sig"))
 
 
 def main() -> int:
