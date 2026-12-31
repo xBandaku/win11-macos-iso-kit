@@ -66,7 +66,7 @@ def load_config(config_path: str | Path | None = None) -> AgentConfig:
     ])
     for candidate in candidates:
         if candidate.is_file():
-            with candidate.open("r", encoding="utf-8") as fh:
+            with candidate.open("r", encoding="utf-8-sig") as fh:
                 loaded = json.load(fh)
             if isinstance(loaded, dict):
                 data.update(loaded)

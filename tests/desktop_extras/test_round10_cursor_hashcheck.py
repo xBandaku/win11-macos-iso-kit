@@ -26,7 +26,7 @@ def run_case(tmp_path, case, throw_stmt):
     )
     body = body.replace("$trustEntries=New-Object System.Collections.Generic.List[object]", prefix, 1)
     body = body.replace("Save-TestResult @{", "Save-TestResult @{\n critical=@($criticalFailures.ToArray())\n", 1)
-    call = ". ([scriptblock]::Create((Get-KitSection 'FirstLogon-Setup.ps1' '# Record actual cursor verification results and write the Trust Report.' 'Set-Content -LiteralPath $doneMarker')))"
+    call = ". ([scriptblock]::Create((Get-KitSection 'FirstLogon-Setup.ps1' '# Record actual cursor verification results and write the Trust Report.' 'Write-WinMacOSAtomicText -Path $doneMarker')))"
     body = body.replace(call, "try { " + call + " } catch { $script:Logs.Add([string]$_.Exception.Message) }", 1)
     return run_ps(tmp_path, FUNCS, SETUP + "\n" + body)
 

@@ -101,7 +101,7 @@ Match Group administrators
        AuthorizedKeysFile __PROGRAMDATA__/ssh/administrators_authorized_keys
 "@
 
-Set-Content -LiteralPath $sshdConfig -Value $hardenedConfig -Encoding UTF8
+Write-WinMacOSAtomicText -Path $sshdConfig -Content $hardenedConfig -ErrorAction Stop
 
 # Validate config before restarting sshd
 $sshdExe = Join-Path $env:SystemRoot 'System32\OpenSSH\sshd.exe'

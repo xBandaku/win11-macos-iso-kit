@@ -55,6 +55,9 @@ EOF
 # shellcheck disable=SC2317  # invoked by the EXIT trap
 cleanup() {
   set +e
+  if [[ -n "${OUT_DIR:-}" && -d "${OUT_DIR}/logs" ]]; then
+    printf '%s [vm-install:%s] Free disk at end of VM job: %s KiB available on /\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${LABEL}" "$(df -Pk / | awk 'NR==2 {print $4}')" >> "${OUT_DIR}/logs/driver-actions.log" 2>/dev/null || true
+  fi
   if [[ -n "${MNT_DIR:-}" ]] && mountpoint -q "${MNT_DIR}" 2>/dev/null; then
     sudo umount "${MNT_DIR}" 2>/dev/null
   fi
@@ -455,12 +458,19 @@ ensure_live_nbd_export() {
 
 
 # Kernel NBD partition nodes can exist while reads of those partitions return EIO.
-# Fall back to a sparse userspace copy of the live export, then attach each GPT
-# partition read-only with losetup offsets. The copy is taken while QEMU is running.
+# Never copy the whole live disk. If partition nodes fail, attach each GPT partition
+# read-only with losetup offsets directly on the whole-device export. A later bounded
+# read is capped at 512 MiB and is skipped when free space is too small.
+LIVE_NBD_BOUNDED_CAP_BYTES=$((512 * 1024 * 1024))
+
+live_nbd_free_kb() {
+  df -Pk "${WORK:-/tmp}" | awk 'NR==2 {print $4}'
+}
+
 live_nbd_partition_reads_fail() {
   local part
   local saw=0
-  for part in /dev/nbd1p*; do
+  for part in "$@"; do
     [[ -b "${part}" ]] || continue
     saw=1
     if ! sudo dd if="${part}" of=/dev/null bs=512 count=1 status=none 2>/dev/null; then
@@ -473,44 +483,76 @@ live_nbd_partition_reads_fail() {
   return 1
 }
 
-live_nbd_userspace_parts() {
-  local raw="${WORK}/live-nbd.raw"
+live_nbd_gpt_offsets() {
+  local dev="$1"
+  sudo dd if="${dev}" bs=512 skip=1 count=33 status=none 2>/dev/null | python3 -c '
+import struct, sys
+data = sys.stdin.buffer.read()
+if len(data) < 92 or data[:8] != b"EFI PART":
+    sys.exit(0)
+part_lba = struct.unpack_from("<Q", data, 72)[0]
+num = struct.unpack_from("<I", data, 80)[0]
+entsz = struct.unpack_from("<I", data, 84)[0]
+base = (part_lba - 1) * 512
+table = data[base:]
+for i in range(num):
+    e = table[i * entsz:(i + 1) * entsz]
+    if len(e) < 48 or e[:16] == bytes([0]) * 16:
+        continue
+    start = struct.unpack_from("<Q", e, 32)[0]
+    end = struct.unpack_from("<Q", e, 40)[0]
+    if end >= start:
+        print(start, end - start + 1)
+'
+}
+
+live_nbd_offset_parts() {
+  local dev="$1"
   local start count loopdev idx=0
   LIVE_LOOP_DEVS=()
-  rm -f -- "${raw}"
-  if ! qemu-img convert -f raw -O raw "nbd://127.0.0.1:${LIVE_NBD_PORT}/disk0" "${raw}"; then
-    log_action "WARN: userspace copy of live NBD export failed"
-    return 1
-  fi
-  while IFS=' ' read -r start count; do
+  while IFS=" " read -r start count; do
     [[ -n "${start}" && -n "${count}" ]] || continue
-    idx=$((idx + 1))
-    loopdev="$(sudo losetup -r -o $((start * 512)) --sizelimit $((count * 512)) -f --show "${raw}")" || continue
+    loopdev="$(sudo losetup -r -o $((start * 512)) --sizelimit $((count * 512)) -f --show "${dev}")" || continue
     LIVE_LOOP_DEVS+=("${loopdev}")
-    printf '%s\n' "${loopdev}"
-  done < <(python3 - "${raw}" <<'PY'
-import struct, sys
-path = sys.argv[1]
-with open(path, "rb") as f:
-    f.seek(512)
-    hdr = f.read(92)
-    if hdr[:8] != b"EFI PART":
-        sys.exit(0)
-    part_lba = struct.unpack_from("<Q", hdr, 72)[0]
-    num = struct.unpack_from("<I", hdr, 80)[0]
-    entsz = struct.unpack_from("<I", hdr, 84)[0]
-    f.seek(part_lba * 512)
-    for _ in range(num):
-        e = f.read(entsz)
-        if len(e) < 48 or e[:16] == bytes([0]) * 16:
-            continue
-        start = struct.unpack_from("<Q", e, 32)[0]
-        end = struct.unpack_from("<Q", e, 40)[0]
-        if end >= start:
-            print(start, end - start + 1)
-PY
-  )
-  log_action "Live NBD userspace fallback attached ${idx} GPT partition(s) read-only from sparse copy" >&2
+    idx=$((idx + 1))
+    printf "%s\n" "${loopdev}"
+  done < <(live_nbd_gpt_offsets "${dev}" || true)
+  log_action "Live NBD offset fallback attached ${idx} GPT partition(s) read-only from ${dev}" >&2
+}
+
+live_nbd_bounded_efi_probe() {
+  local dev="$1"
+  local start count size free written fstype
+  local out="${WORK}/live-efi-bounded.img"
+  while IFS=" " read -r start count; do
+    size=$((count * 512))
+    if (( size <= 0 || size > LIVE_NBD_BOUNDED_CAP_BYTES )); then
+      continue
+    fi
+    free="$(live_nbd_free_kb)"
+    if [[ -z "${free}" ]] || (( free * 1024 < size + 64 * 1024 * 1024 )); then
+      log_action "Live-poll failure: bounded read skipped; free space ${free:-unknown} KiB is below the ${size}-byte partition plus reserve"
+      return 1
+    fi
+    rm -f -- "${out}"
+    if sudo dd if="${dev}" of="${out}" bs=512 skip="${start}" count="${count}" status=none 2>/dev/null; then
+      written="$(stat -c %s "${out}" 2>/dev/null || echo 0)"
+      if (( written > LIVE_NBD_BOUNDED_CAP_BYTES )); then
+        rm -f -- "${out}"
+        log_action "Live-poll failure: bounded read exceeded the 512 MiB cap (${written} bytes); removed"
+        return 1
+      fi
+      fstype="$(blkid -o value -s TYPE "${out}" 2>/dev/null || true)"
+      if [[ "${fstype}" == "vfat" ]]; then
+        log_action "Bounded live read copied ${written} bytes (cap ${LIVE_NBD_BOUNDED_CAP_BYTES}) from offset ${start}"
+        rm -f -- "${out}"
+        return 0
+      fi
+      rm -f -- "${out}"
+    fi
+  done < <(live_nbd_gpt_offsets "${dev}" || true)
+  rm -f -- "${out}"
+  return 1
 }
 
 live_nbd_userspace_cleanup() {
@@ -519,7 +561,7 @@ live_nbd_userspace_cleanup() {
     if [[ -n "${dev}" ]]; then sudo losetup -d "${dev}" 2>/dev/null || true; fi
   done
   LIVE_LOOP_DEVS=()
-  rm -f -- "${WORK}/live-nbd.raw"
+  rm -f -- "${WORK}/live-nbd.raw" "${WORK}/live-efi-bounded.img"
 }
 
 evidence_on_disk() {
@@ -540,17 +582,27 @@ evidence_on_disk() {
     compgen -G "/dev/nbd1p*" >/dev/null 2>&1 && break
     sleep 0.5
   done
-  local use_userspace=0
+  local use_offsets=0
   local -a live_parts=()
-  if [[ "${kernel_nbd}" -eq 0 ]] || live_nbd_partition_reads_fail; then
-    [[ "${log_live}" -eq 1 ]] && log_action "WARN: live NBD kernel partition reads failed; using userspace export copy"
-    sudo qemu-nbd --disconnect /dev/nbd1 2>/dev/null || true
-    use_userspace=1
-    mapfile -t live_parts < <(live_nbd_userspace_parts || true)
+  local -a kernel_parts=()
+  for part in /dev/nbd1p*; do
+    [[ -b "${part}" ]] && kernel_parts+=("${part}")
+  done
+  if [[ "${kernel_nbd}" -eq 0 ]]; then
+    [[ "${log_live}" -eq 1 ]] && log_action "Live-poll failure: kernel NBD connect failed; not copying the live disk. Post-shutdown reads remain authoritative."
+  elif live_nbd_partition_reads_fail "${kernel_parts[@]}"; then
+    [[ "${log_live}" -eq 1 ]] && log_action "WARN: live NBD kernel partition reads failed; attaching GPT offsets on /dev/nbd1"
+    use_offsets=1
+    mapfile -t live_parts < <(live_nbd_offset_parts /dev/nbd1 || true)
+    if [[ "${#live_parts[@]}" -eq 0 ]] || live_nbd_partition_reads_fail "${live_parts[@]}"; then
+      [[ "${log_live}" -eq 1 ]] && log_action "WARN: live NBD offset partitions were not readable; trying a bounded read"
+      live_nbd_userspace_cleanup
+      live_nbd_bounded_efi_probe /dev/nbd1 || true
+      [[ "${log_live}" -eq 1 ]] && log_action "Live-poll failure: live partition reads failed. Continuing; post-shutdown dislocker reads remain authoritative."
+      live_parts=()
+    fi
   else
-    for part in /dev/nbd1p*; do
-      [[ -b "${part}" ]] && live_parts+=("${part}")
-    done
+    live_parts=("${kernel_parts[@]}")
   fi
   for part in "${live_parts[@]}"; do
     [[ -b "${part}" ]] || continue
@@ -587,11 +639,10 @@ evidence_on_disk() {
     fi
     [[ ${found} -eq 0 ]] && break
   done
-  if [[ "${use_userspace}" -eq 1 ]]; then
+  if [[ "${use_offsets}" -eq 1 ]]; then
     live_nbd_userspace_cleanup
-  else
-    sudo qemu-nbd --disconnect /dev/nbd1 2>/dev/null || true
   fi
+  sudo qemu-nbd --disconnect /dev/nbd1 2>/dev/null || true
   return ${found}
 }
 
@@ -600,6 +651,7 @@ DISLOCKER_DIR="${WORK}/dislocker"
 mkdir -p -- "${MNT_DIR}" "${DISLOCKER_DIR}"
 
 ACTION_LOG="${OUT_DIR}/logs/driver-actions.log"
+printf '%s [vm-install:%s] Free disk at start of VM job: %s KiB available on /\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${LABEL}" "$(df -Pk / | awk 'NR==2 {print $4}')" | tee -a "${ACTION_LOG}"
 DISK_ATTEMPTS=0
 DISK_MAX_ATTEMPTS=8
 DISK_PAGE_SEEN=0
@@ -859,7 +911,15 @@ while kill -0 "${QEMU_PID}" 2>/dev/null; do
     LAST_KEY=${NOW}
   fi
 
-  if (( NOW >= NEXT_SHOT )); then
+  FREE_KB="$(df -Pk / | awk 'NR==2 {print $4}')"
+  if [[ -n "${FREE_KB}" ]] && (( FREE_KB < 3 * 1024 * 1024 )); then
+    if [[ "${LIVE_POLL_STOPPED:-0}" -eq 0 ]]; then
+      LIVE_POLL_STOPPED=1
+      log_action "Stopping live polling: free disk space is ${FREE_KB} KiB, below the 3 GiB guard. Post-shutdown reads remain authoritative."
+    fi
+  fi
+
+  if [[ "${LIVE_POLL_STOPPED:-0}" -eq 0 ]] && (( NOW >= NEXT_SHOT )); then
     SHOT=$((SHOT + 1))
     PPM="${WORK}/shot_$(printf '%03d' "${SHOT}").ppm"
     SHOT_PNG="${OUT_DIR}/screenshots/shot_$(printf '%03d' "${SHOT}").png"
@@ -915,7 +975,7 @@ while kill -0 "${QEMU_PID}" 2>/dev/null; do
     LAST_KEEP_AWAKE=${NOW}
   fi
 
-  if (( NOW >= NEXT_EVIDENCE )); then
+  if [[ "${LIVE_POLL_STOPPED:-0}" -eq 0 ]] && (( NOW >= NEXT_EVIDENCE )); then
     if evidence_on_disk; then
       echo "[vm-install:${LABEL}] First-logon evidence found on disk; stopping VM"
       EVIDENCE_SEEN=1

@@ -831,7 +831,7 @@ if (-not (Test-Path -LiteralPath $configFile)) {
             webhook_url             = $null
             backend                 = 'auto'
         }
-        Set-Content -LiteralPath $configFile -Value ($cfg | ConvertTo-Json -Depth 6) -Encoding UTF8
+        Write-WinMacOSAtomicText -Path $configFile -Content ($cfg | ConvertTo-Json -Depth 6) -ErrorAction Stop
     }
 }
 

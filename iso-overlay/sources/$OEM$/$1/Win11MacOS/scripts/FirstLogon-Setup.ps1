@@ -76,7 +76,7 @@ function Write-WinMacOSEarlyFailureMarker {
             }
         }
     }
-    Write-WinMacOSAtomicText -Path $failedMarker -Content $Content -ErrorAction Stop
+    Write-WinMacOSHandleRelativeText -Directory $kitRoot -CreateChildDirectory 'state' -FileName 'first-logon.failed' -Content $Content -ErrorAction Stop
     if (Test-Path -LiteralPath $doneMarker) {
         [void](Remove-WinMacOSSafeItem -Path $doneMarker -Root @($kitRoot) -FileOnly -LogName 'first-logon.log' -ErrorAction Stop)
     }
@@ -123,7 +123,7 @@ try {
     if (-not (Test-Path -LiteralPath $stagedFlag)) {
         Write-WinMacOSLog -Message 'staged.flag absent; running machine-level safe debloat fallback.' -LogName 'first-logon.log'
         & (Join-Path $scriptsDir 'Invoke-LightDebloat.ps1') -Scope Machine
-        Set-Content -LiteralPath $stagedFlag -Value "staged-by-firstlogon=$((Get-Date).ToUniversalTime().ToString('o'))" -Encoding UTF8
+        Write-WinMacOSAtomicText -Path $stagedFlag -Content "staged-by-firstlogon=$((Get-Date).ToUniversalTime().ToString('o'))" -ErrorAction Stop
     }
 
     # 2. Wait for winget (up to 30 retries x 10s)
@@ -152,6 +152,13 @@ try {
     $installedByKit = New-Object System.Collections.Generic.List[string]
     $trustEntries = New-Object System.Collections.Generic.List[object]
     $downloadPins = Get-WinMacOSDownloadPins -ManifestPath (Join-Path $scriptsDir 'download-pins.json')
+    foreach ($requiredPin in @('winget-app-installer', 'winget-app-installer-deps', 'files-community-fallback', 'alt-app-switcher')) {
+        if (-not $downloadPins.ContainsKey($requiredPin) -or -not $downloadPins[$requiredPin]) {
+            $pinMessage = "Missing $requiredPin entry in download-pins.json"
+            Add-WinMacOSCriticalFailure -Reason $pinMessage
+            throw (New-WinMacOSVerificationException -Kind policy -Message $pinMessage)
+        }
+    }
 
     if ($wingetReady) {
         # Upgrade outdated inbox App Installer (< 1.10, e.g. v1.6.10121 on Win11 Eval ISO)
@@ -302,13 +309,14 @@ try {
                 if (-not $res.Success -and $pkg -eq 'FilesCommunity.Files') {
                     Write-WinMacOSLog -Message 'Files winget install failed; attempting pinned Files fallback package.' -Level 'WARN' -LogName 'first-logon.log'
                     $filesPin = $downloadPins['files-community-fallback']
-                    $stagingDir = Initialize-WinMacOSStagingDirectory
-                    $dlPath = Join-Path $stagingDir ('files-' + [guid]::NewGuid().ToString('N') + '.msixbundle')
+                    $stagingDir = $null
                     $filesResult = 'FAIL'
                     $filesHashCheck = 'FAIL'
                     $filesSigner = 'Unverified'
                     try {
-                        if (-not $filesPin) { throw 'Missing files-community-fallback entry in download-pins.json' }
+                        $stagingDir = Initialize-WinMacOSStagingDirectory
+                        $dlPath = Join-Path $stagingDir ('files-' + [guid]::NewGuid().ToString('N') + '.msixbundle')
+                        if (-not $filesPin) { throw (New-WinMacOSVerificationException -Kind policy -Message 'Missing files-community-fallback entry in download-pins.json') }
                         Invoke-SafeHttpsDownload -Url ([string]$filesPin.url) -Destination $dlPath -ExpectedSha256 ([string]$filesPin.sha256)
                         $filesHashCheck = 'PASS'
                         $sigCheck = Test-WinMacOSAuthenticodeSignature -Path $dlPath -SignaturePolicy ([string]$filesPin.signaturePolicy) -ExpectedSigner ([string]$filesPin.expectedSigner) -Pin $filesPin -FailClosed
@@ -321,7 +329,10 @@ try {
                         $filesResult = "FAIL ($($_.Exception.Message))"
                         [void](Register-WinMacOSDownloadFailure -Step 'Files pinned fallback' -ErrorRecord $_)
                     } finally {
-                        Clear-WinMacOSStagingDirectory
+                        try { Clear-WinMacOSStagingDirectory } catch {
+                            $filesResult = "FAIL ($($_.Exception.Message))"
+                            [void](Register-WinMacOSDownloadFailure -Step 'Files pinned fallback cleanup' -ErrorRecord $_)
+                        }
                     }
                     $trustEntries.Add([PSCustomObject]@{
                         Name      = if ($filesPin) { [string]$filesPin.name } else { 'Files (fallback)' }
@@ -350,6 +361,7 @@ try {
                 $errDetail = ($_ | Out-String).Trim()
                 $errStack = [string]$_.ScriptStackTrace
                 Write-WinMacOSLog -Message "Desktop package $pkg failed with exception: $errDetail | Stack: $errStack" -Level 'ERROR' -LogName 'first-logon.log'
+                [void](Register-WinMacOSDownloadFailure -Step 'Desktop package' -ErrorRecord $_)
                 $trustEntries.Add([PSCustomObject]@{
                     Name    = $pkg
                     Source  = "winget:$pkg"
@@ -392,7 +404,7 @@ try {
             $aasStagingDir = Initialize-WinMacOSStagingDirectory
             $aasZip = Join-Path $aasStagingDir ('aas-' + [guid]::NewGuid().ToString('N') + '.zip')
             $aasStageExtract = Join-Path $aasStagingDir ('aas-extract-' + [guid]::NewGuid().ToString('N'))
-            if (-not $aasPin) { throw 'Missing alt-app-switcher entry in download-pins.json' }
+            if (-not $aasPin) { throw (New-WinMacOSVerificationException -Kind policy -Message 'Missing alt-app-switcher entry in download-pins.json') }
             Write-WinMacOSLog -Message "Downloading pinned AltAppSwitcher $($aasPin.version) into locked staging ($aasStagingDir)..." -LogName 'first-logon.log'
             Invoke-SafeHttpsDownload -Url ([string]$aasPin.url) -Destination $aasZip -ExpectedSha256 ([string]$aasPin.sha256)
             $aasHashCheck = 'PASS'
@@ -678,14 +690,14 @@ try {
 
     if ((Test-Path variable:criticalFailures) -and $criticalFailures.Count -gt 0) {
         $failSummary = "status=failed`nfailed-at=$((Get-Date).ToUniversalTime().ToString('o'))`nreasons=" + ($criticalFailures -join '; ')
-        Set-Content -LiteralPath $failedMarker -Value $failSummary -Encoding UTF8
+        Write-WinMacOSAtomicText -Path $failedMarker -Content $failSummary -ErrorAction Stop
         if (Test-Path -LiteralPath $doneMarker) { Remove-Item -LiteralPath $doneMarker -Force -ErrorAction SilentlyContinue }
         Write-WinMacOSLog -Message "FirstLogon-Setup finished with $($criticalFailures.Count) critical failure(s); first-logon.done NOT written: $($criticalFailures -join '; ')" -Level 'ERROR' -LogName 'first-logon.log'
         throw "FirstLogon-Setup failed critical step(s): $($criticalFailures -join '; ')"
     }
 
     if ((Test-Path variable:failedMarker) -and (Test-Path -LiteralPath $failedMarker)) { Remove-Item -LiteralPath $failedMarker -Force -ErrorAction SilentlyContinue }
-    Set-Content -LiteralPath $doneMarker -Value "status=ok`ncompleted-at=$((Get-Date).ToUniversalTime().ToString('o'))" -Encoding UTF8
+    Write-WinMacOSAtomicText -Path $doneMarker -Content "status=ok`ncompleted-at=$((Get-Date).ToUniversalTime().ToString('o'))" -ErrorAction Stop
     Write-WinMacOSLog -Message '=== Win11 macOS-Edition FirstLogon-Setup completed ===' -LogName 'first-logon.log'
 } catch {
     $errDetail = ($_ | Out-String).Trim()
@@ -695,7 +707,7 @@ try {
     } catch {}
     try {
         if (-not (Test-Path -LiteralPath $failedMarker)) {
-            Set-Content -LiteralPath $failedMarker -Value "status=failed`nfailed-at=$((Get-Date).ToUniversalTime().ToString('o'))`nerror=$($_.Exception.Message)" -Encoding UTF8
+            Write-WinMacOSAtomicText -Path $failedMarker -Content "status=failed`nfailed-at=$((Get-Date).ToUniversalTime().ToString('o'))`nerror=$($_.Exception.Message)" -ErrorAction Stop
         }
     } catch {}
     throw

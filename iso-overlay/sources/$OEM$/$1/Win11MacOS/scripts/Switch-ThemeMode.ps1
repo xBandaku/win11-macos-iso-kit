@@ -38,7 +38,7 @@ if ($Mode -eq 'auto') {
     if (Test-Path -LiteralPath $admConfig) {
         $yaml = Get-Content -LiteralPath $admConfig -Raw -Encoding UTF8
         $yaml = [regex]::Replace($yaml, '(?m)^Enabled:\s*(true|false)', 'Enabled: true')
-        Set-Content -LiteralPath $admConfig -Value $yaml -Encoding UTF8
+        Write-WinMacOSAtomicText -Path $admConfig -Content $yaml -ErrorAction Stop
     }
     Write-WinMacOSLog -Message 'Theme mode set to Auto (Auto Dark Mode enabled).' -LogName 'theme-switch.log'
     exit 0
@@ -57,7 +57,7 @@ if (Test-Path -LiteralPath $wpPath) {
 if (Test-Path -LiteralPath $admConfig) {
     $yaml = Get-Content -LiteralPath $admConfig -Raw -Encoding UTF8
     $yaml = [regex]::Replace($yaml, '(?m)^Enabled:\s*(true|false)', 'Enabled: false')
-    Set-Content -LiteralPath $admConfig -Value $yaml -Encoding UTF8
+    Write-WinMacOSAtomicText -Path $admConfig -Content $yaml -ErrorAction Stop
 }
 
 $flowSettings = Join-Path $env:APPDATA 'FlowLauncher\Settings\Settings.json'
@@ -65,7 +65,7 @@ if (Test-Path -LiteralPath $flowSettings) {
     try {
         $cfg = Get-Content -LiteralPath $flowSettings -Raw -Encoding UTF8 | ConvertFrom-Json
         $cfg.Theme = if ($Mode -eq 'light') { 'Win11Light' } else { 'Win11Dark' }
-        Set-Content -LiteralPath $flowSettings -Value ($cfg | ConvertTo-Json -Depth 10) -Encoding UTF8
+        Write-WinMacOSAtomicText -Path $flowSettings -Content ($cfg | ConvertTo-Json -Depth 10) -ErrorAction Stop
     } catch {}
 }
 

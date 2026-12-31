@@ -302,7 +302,7 @@ if($case -like 'tampered-file*') {
  }
  [IO.File]::WriteAllText($recordPath,(ConvertTo-Json -InputObject $fake))
 }
-. ([scriptblock]::Create((Get-KitSection 'FirstLogon-Setup.ps1' '# Record actual cursor verification results and write the Trust Report.' 'Set-Content -LiteralPath $doneMarker')))
+. ([scriptblock]::Create((Get-KitSection 'FirstLogon-Setup.ps1' '# Record actual cursor verification results and write the Trust Report.' 'Write-WinMacOSAtomicText -Path $doneMarker')))
 $report=[IO.Path]::Combine($script:LogDir,'trust-report.txt')
 $content=if(Test-Path -LiteralPath $report){[IO.File]::ReadAllText($report)}else{''}
 Save-TestResult @{

@@ -71,11 +71,12 @@ function Write-WinMacOSLog {
     Initialize-WinMacOSDirectories
     $ts = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
     $line = "[$ts] [$Level] $Message"
-    $logPath = Join-Path $script:LogDir $LogName
     try {
-        Add-Content -LiteralPath $logPath -Value $line -Encoding UTF8
+        # Append relative to an opened kit-root handle so a planted logs junction
+        # cannot redirect the write. The log line includes its own newline.
+        Write-WinMacOSHandleRelativeText -Directory $script:KitRoot -CreateChildDirectory 'logs' -FileName $LogName -Content ($line + [char]10) -Append -ErrorAction Stop
     } catch {
-        # Fallback if log file is locked
+        # Fallback if log file is locked or the handle-relative write is refused.
     }
     Write-Host $line
 }
@@ -3254,6 +3255,255 @@ function Remove-WinMacOSAgentInstallSuccess {
     [System.IO.File]::Delete($record)
 }
 
+
+function Initialize-WinMacOSHandleWriteNative {
+    if ('WinMacOSHandleWrite.Ops' -as [type]) { return }
+    $source = @'
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+
+namespace WinMacOSHandleWrite
+{
+    [StructLayout(LayoutKind.Sequential)]
+    public struct UNICODE_STRING { public ushort Length; public ushort MaximumLength; public IntPtr Buffer; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct OBJECT_ATTRIBUTES
+    {
+        public int Length; public IntPtr RootDirectory; public IntPtr ObjectName; public uint Attributes;
+        public IntPtr SecurityDescriptor; public IntPtr SecurityQualityOfService;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct IO_STATUS_BLOCK { public IntPtr Status; public IntPtr Information; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct FILE_ATTRIBUTE_TAG_INFO { public uint FileAttributes; public uint ReparseTag; }
+
+    public static class Native
+    {
+        public const uint FILE_READ_ATTRIBUTES = 0x0080;
+        public const uint FILE_WRITE_DATA = 0x0002;
+        public const uint FILE_APPEND_DATA = 0x0004;
+        public const uint FILE_ADD_FILE = 0x0002;
+        public const uint FILE_ADD_SUBDIRECTORY = 0x0004;
+        public const uint FILE_LIST_DIRECTORY = 0x0001;
+        public const uint SYNCHRONIZE = 0x00100000;
+        public const uint FILE_SHARE_READ = 1;
+        public const uint FILE_SHARE_WRITE = 2;
+        public const uint OPEN_EXISTING = 3;
+        public const uint FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000;
+        public const uint FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
+        public const uint FILE_ATTRIBUTE_DIRECTORY = 0x10;
+        public const uint FILE_ATTRIBUTE_REPARSE_POINT = 0x400;
+        public const int FileAttributeTagInfo = 9;
+        public const uint FILE_OPEN_IF = 3;
+        public const uint FILE_OVERWRITE_IF = 5;
+        public const uint FILE_DIRECTORY_FILE = 0x00000001;
+        public const uint FILE_NON_DIRECTORY_FILE = 0x00000040;
+        public const uint FILE_OPEN_REPARSE_POINT = 0x00200000;
+        public const uint FILE_OPEN_FOR_BACKUP_INTENT = 0x00004000;
+        public const uint FILE_SYNCHRONOUS_IO_NONALERT = 0x00000020;
+        public const uint OBJ_CASE_INSENSITIVE = 0x40;
+        public const uint FILE_BEGIN = 0;
+        public const uint FILE_END = 2;
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr sec, uint disp, uint flags, IntPtr templ);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool GetFileInformationByHandleEx(SafeFileHandle h, int cls, IntPtr info, uint size);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool WriteFile(SafeFileHandle h, byte[] buffer, uint count, out uint written, IntPtr overlapped);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool SetFilePointerEx(SafeFileHandle h, long distance, out long newPointer, uint method);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool SetEndOfFile(SafeFileHandle h);
+
+        [DllImport("ntdll.dll")]
+        public static extern int NtCreateFile(out SafeFileHandle handle, uint access, ref OBJECT_ATTRIBUTES oa, out IO_STATUS_BLOCK iosb,
+            IntPtr alloc, uint attrs, uint share, uint disposition, uint options, IntPtr ea, uint eaLen);
+
+        [DllImport("ntdll.dll")]
+        public static extern uint RtlNtStatusToDosError(int status);
+    }
+
+    public static class Ops
+    {
+        static void CheckName(string name)
+        {
+            if (string.IsNullOrEmpty(name) || name == "." || name == ".." || name.IndexOf('\\') >= 0 || name.IndexOf('/') >= 0 || name.IndexOf(':') >= 0)
+                throw new IOException("Refusing handle-relative write: invalid child name");
+        }
+
+        static void RequireNotReparse(SafeFileHandle h, string name, bool mustBeDirectory)
+        {
+            int size = Marshal.SizeOf(typeof(FILE_ATTRIBUTE_TAG_INFO));
+            IntPtr buf = Marshal.AllocHGlobal(size);
+            try
+            {
+                if (!Native.GetFileInformationByHandleEx(h, Native.FileAttributeTagInfo, buf, (uint)size))
+                {
+                    int err = Marshal.GetLastWin32Error();
+                    throw new IOException("Could not read attributes of " + name + " (error " + err + ")");
+                }
+                FILE_ATTRIBUTE_TAG_INFO info = (FILE_ATTRIBUTE_TAG_INFO)Marshal.PtrToStructure(buf, typeof(FILE_ATTRIBUTE_TAG_INFO));
+                if ((info.FileAttributes & Native.FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+                    throw new IOException("Refusing handle-relative write: " + name + " is a reparse point");
+                bool isDir = (info.FileAttributes & Native.FILE_ATTRIBUTE_DIRECTORY) != 0;
+                if (mustBeDirectory && !isDir)
+                    throw new IOException("Refusing handle-relative write: " + name + " is not a directory");
+                if (!mustBeDirectory && isDir)
+                    throw new IOException("Refusing handle-relative write: " + name + " is a directory");
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(buf);
+            }
+        }
+
+        public static SafeFileHandle OpenDirectory(string path)
+        {
+            uint access = Native.FILE_LIST_DIRECTORY | Native.FILE_ADD_FILE | Native.FILE_ADD_SUBDIRECTORY | Native.FILE_READ_ATTRIBUTES | Native.SYNCHRONIZE;
+            SafeFileHandle h = Native.CreateFileW(path, access, Native.FILE_SHARE_READ | Native.FILE_SHARE_WRITE, IntPtr.Zero,
+                Native.OPEN_EXISTING, Native.FILE_FLAG_OPEN_REPARSE_POINT | Native.FILE_FLAG_BACKUP_SEMANTICS, IntPtr.Zero);
+            if (h.IsInvalid)
+            {
+                int err = Marshal.GetLastWin32Error();
+                h.Dispose();
+                throw new IOException("Could not open directory " + path + " (error " + err + ")");
+            }
+            try { RequireNotReparse(h, path, true); }
+            catch { h.Dispose(); throw; }
+            return h;
+        }
+
+        static SafeFileHandle OpenChild(SafeFileHandle parent, string name, uint access, uint disposition, uint options)
+        {
+            CheckName(name);
+            IntPtr nameBuf = Marshal.StringToHGlobalUni(name);
+            IntPtr usBuf = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(UNICODE_STRING)));
+            try
+            {
+                UNICODE_STRING us = new UNICODE_STRING();
+                us.Length = (ushort)(name.Length * 2);
+                us.MaximumLength = (ushort)(name.Length * 2 + 2);
+                us.Buffer = nameBuf;
+                Marshal.StructureToPtr(us, usBuf, false);
+                OBJECT_ATTRIBUTES oa = new OBJECT_ATTRIBUTES();
+                oa.Length = Marshal.SizeOf(typeof(OBJECT_ATTRIBUTES));
+                oa.RootDirectory = parent.DangerousGetHandle();
+                oa.ObjectName = usBuf;
+                oa.Attributes = Native.OBJ_CASE_INSENSITIVE;
+                IO_STATUS_BLOCK iosb;
+                SafeFileHandle h;
+                int status = Native.NtCreateFile(out h, access, ref oa, out iosb, IntPtr.Zero, 0,
+                    Native.FILE_SHARE_READ | Native.FILE_SHARE_WRITE, disposition, options, IntPtr.Zero, 0);
+                if (status < 0)
+                {
+                    uint err = Native.RtlNtStatusToDosError(status);
+                    if (h != null) h.Dispose();
+                    throw new IOException("Could not open " + name + " relative to its parent (error " + err + ")");
+                }
+                return h;
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(usBuf);
+                Marshal.FreeHGlobal(nameBuf);
+            }
+        }
+
+        public static SafeFileHandle OpenOrCreateDirectory(SafeFileHandle parent, string name)
+        {
+            uint access = Native.FILE_LIST_DIRECTORY | Native.FILE_ADD_FILE | Native.FILE_ADD_SUBDIRECTORY | Native.FILE_READ_ATTRIBUTES | Native.SYNCHRONIZE;
+            SafeFileHandle h = OpenChild(parent, name, access, Native.FILE_OPEN_IF,
+                Native.FILE_DIRECTORY_FILE | Native.FILE_OPEN_REPARSE_POINT | Native.FILE_OPEN_FOR_BACKUP_INTENT | Native.FILE_SYNCHRONOUS_IO_NONALERT);
+            try { RequireNotReparse(h, name, true); }
+            catch { h.Dispose(); throw; }
+            return h;
+        }
+
+        public static void WriteFileRelative(SafeFileHandle parent, string name, string content, bool append)
+        {
+            uint access = Native.FILE_READ_ATTRIBUTES | Native.SYNCHRONIZE | (append ? Native.FILE_APPEND_DATA : Native.FILE_WRITE_DATA);
+            uint disposition = append ? Native.FILE_OPEN_IF : Native.FILE_OVERWRITE_IF;
+            SafeFileHandle h = OpenChild(parent, name, access, disposition,
+                Native.FILE_NON_DIRECTORY_FILE | Native.FILE_OPEN_REPARSE_POINT | Native.FILE_SYNCHRONOUS_IO_NONALERT);
+            try
+            {
+                RequireNotReparse(h, name, false);
+                byte[] bytes = new UTF8Encoding(false).GetBytes(content ?? "");
+                if (!append)
+                {
+                    long pos;
+                    if (!Native.SetFilePointerEx(h, 0, out pos, Native.FILE_BEGIN))
+                        throw new IOException("Could not seek " + name);
+                }
+                uint written;
+                if (bytes.Length > 0 && !Native.WriteFile(h, bytes, (uint)bytes.Length, out written, IntPtr.Zero))
+                    throw new IOException("Could not write " + name + " (error " + Marshal.GetLastWin32Error() + ")");
+                if (!append && !Native.SetEndOfFile(h))
+                    throw new IOException("Could not truncate " + name + " (error " + Marshal.GetLastWin32Error() + ")");
+            }
+            finally
+            {
+                h.Dispose();
+            }
+        }
+    }
+}
+'@
+    Add-Type -TypeDefinition $source -Language CSharp -ErrorAction Stop
+}
+
+function Write-WinMacOSHandleRelativeText {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][string]$Directory,
+        [Parameter(Mandatory = $true)][string]$FileName,
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Content,
+        [switch]$Append,
+        [string]$CreateChildDirectory
+    )
+    if (-not (Test-WinMacOSSafeDeleteHandleMode)) {
+        $targetDir = $Directory
+        if ($CreateChildDirectory) {
+            $targetDir = Join-Path $Directory $CreateChildDirectory
+            if (-not (Test-Path -LiteralPath $targetDir)) {
+                New-Item -ItemType Directory -Path $targetDir -Force | Out-Null
+            }
+        }
+        $path = Join-Path $targetDir $FileName
+        if ($Append) {
+            [System.IO.File]::AppendAllText($path, $Content, (New-Object System.Text.UTF8Encoding($false)))
+        } else {
+            [System.IO.File]::WriteAllText($path, $Content, (New-Object System.Text.UTF8Encoding($false)))
+        }
+        return
+    }
+    Initialize-WinMacOSHandleWriteNative
+    $dirHandle = [WinMacOSHandleWrite.Ops]::OpenDirectory($Directory)
+    $childHandle = $null
+    try {
+        $parent = $dirHandle
+        if ($CreateChildDirectory) {
+            $childHandle = [WinMacOSHandleWrite.Ops]::OpenOrCreateDirectory($dirHandle, $CreateChildDirectory)
+            $parent = $childHandle
+        }
+        [WinMacOSHandleWrite.Ops]::WriteFileRelative($parent, $FileName, $Content, [bool]$Append)
+    } finally {
+        if ($null -ne $childHandle) { $childHandle.Dispose() }
+        $dirHandle.Dispose()
+    }
+}
+
 Export-ModuleMember -Function @(
     'Initialize-WinMacOSDirectories',
     'Write-WinMacOSLog',
@@ -3262,6 +3512,7 @@ Export-ModuleMember -Function @(
     'Set-RestrictedAcl',
     'Protect-WinMacOSBackupDirectory',
     'Write-WinMacOSAtomicText',
+    'Write-WinMacOSHandleRelativeText',
     'Test-FileSha256',
     'Set-WinMacOSCursorVerification',
     'Get-WinMacOSCursorVerification',

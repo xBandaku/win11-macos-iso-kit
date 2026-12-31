@@ -40,6 +40,14 @@ jobs:
       EVAL_EDITION: "Windows 11 Enterprise Evaluation"
 
     steps:
+      - name: Free runner disk space
+        run: |
+          echo "Disk before cleanup:"
+          df -h
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+          echo "Disk after cleanup:"
+          df -h
+
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 

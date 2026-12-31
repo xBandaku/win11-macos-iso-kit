@@ -337,7 +337,7 @@ if ($EnableLan) {
     $cfg.lan_enabled = $true
     $cfg.host = '0.0.0.0'
     $port = if ($cfg.port) { [int]$cfg.port } else { 8765 }
-    Set-Content -LiteralPath $configFile -Value ($cfg | ConvertTo-Json -Depth 6) -Encoding UTF8
+    Write-WinMacOSAtomicText -Path $configFile -Content ($cfg | ConvertTo-Json -Depth 6) -ErrorAction Stop
 
     if (-not (Get-NetFirewallRule -Name $lanRuleName -ErrorAction SilentlyContinue)) {
         New-NetFirewallRule -Name $lanRuleName `
@@ -359,7 +359,7 @@ if ($LocalhostOnly) {
     $cfg = Get-Content -LiteralPath $configFile -Raw -Encoding UTF8 | ConvertFrom-Json
     $cfg.lan_enabled = $false
     $cfg.host = '127.0.0.1'
-    Set-Content -LiteralPath $configFile -Value ($cfg | ConvertTo-Json -Depth 6) -Encoding UTF8
+    Write-WinMacOSAtomicText -Path $configFile -Content ($cfg | ConvertTo-Json -Depth 6) -ErrorAction Stop
 
     Remove-NetFirewallRule -Name $lanRuleName -ErrorAction SilentlyContinue
     Stop-AgentTasks
@@ -371,7 +371,7 @@ if ($LocalhostOnly) {
 if ($EnableShellExec) {
     $cfg = Get-Content -LiteralPath $configFile -Raw -Encoding UTF8 | ConvertFrom-Json
     $cfg | Add-Member -NotePropertyName 'shell_exec_enabled' -NotePropertyValue $true -Force
-    Set-Content -LiteralPath $configFile -Value ($cfg | ConvertTo-Json -Depth 6) -Encoding UTF8
+    Write-WinMacOSAtomicText -Path $configFile -Content ($cfg | ConvertTo-Json -Depth 6) -ErrorAction Stop
     Stop-AgentTasks
     Start-AgentTasks
     Write-WinMacOSLog -Message 'Enabled non-elevated shell_exec in Agent Control config.json.' -LogName $logName
@@ -381,7 +381,7 @@ if ($EnableShellExec) {
 if ($DisableShellExec) {
     $cfg = Get-Content -LiteralPath $configFile -Raw -Encoding UTF8 | ConvertFrom-Json
     $cfg | Add-Member -NotePropertyName 'shell_exec_enabled' -NotePropertyValue $false -Force
-    Set-Content -LiteralPath $configFile -Value ($cfg | ConvertTo-Json -Depth 6) -Encoding UTF8
+    Write-WinMacOSAtomicText -Path $configFile -Content ($cfg | ConvertTo-Json -Depth 6) -ErrorAction Stop
     Stop-AgentTasks
     Start-AgentTasks
     Write-WinMacOSLog -Message 'Disabled shell_exec in Agent Control config.json.' -LogName $logName
