@@ -106,3 +106,23 @@ def test_c13cd4b_desktop_and_black_screen_screenshots() -> None:
         proc = subprocess.run([sys.executable, str(DET), str(p)], capture_output=True, text=True, check=True)
         d = json.loads(proc.stdout)
         assert d["screen"] == expected, (fname, d)
+
+def test_guest_crash_classify_text() -> None:
+    from importlib.machinery import SourceFileLoader
+    det = SourceFileLoader("detect_setup_screen", str(DET)).load_module()
+    res = det.classify("Your device ran into a problem and needs to restart.\n10% complete\nStop code: SYSTEM SERVICE EXCEPTION (0x3B)")
+    assert res["screen"] == "guest-crash", res
+    assert res.get("stop_code") == "SYSTEM_SERVICE_EXCEPTION (0x3B)", res
+    res2 = det.classify("Your PC ran into a problem and needs to restart.\nStop code: WORKER_THREAD_RETURNED_AT_BAD_IRQL")
+    assert res2["screen"] == "guest-crash", res2
+    assert res2.get("stop_code") == "WORKER_THREAD_RETURNED_AT_BAD_IRQL", res2
+
+
+def test_guest_crash_detected_on_86d64a4_shot_085() -> None:
+    p = Path("/workspace/isokit-ci/86d64a4/art-52986231770/vm-install-report-xorriso/vm-kit/screenshots/shot_085.png")
+    if not p.is_file() or shutil.which("tesseract") is None or shutil.which("ffmpeg") is None:
+        pytest.skip("86d64a4 shot_085.png not available")
+    proc = subprocess.run([sys.executable, str(DET), str(p)], capture_output=True, text=True, check=True)
+    d = json.loads(proc.stdout)
+    assert d["screen"] == "guest-crash", d
+    assert "SYSTEM_SERVICE_EXCEPTION" in (d.get("stop_code") or ""), d

@@ -171,3 +171,22 @@ def test_timeout_names_stuck_oobe_page() -> None:
     )
     assert status == "fail"
     assert any("oobe-privacy" in r for r in reasons), reasons
+
+def test_guest_crash_fails_verdict() -> None:
+    status, reasons = verdict.judge(
+        timed_out=False,
+        qemu_exit=0,
+        setupcomplete=False,
+        first_logon=False,
+        guest_crash="SYSTEM_SERVICE_EXCEPTION (0x3B)",
+    )
+    assert status == "fail"
+    assert any("guest crashed: SYSTEM_SERVICE_EXCEPTION (0x3B)" in r for r in reasons), reasons
+    proc = subprocess.run(
+        [sys.executable, str(CI / "vm-verdict.py"), "--guest-crash", "SYSTEM_SERVICE_EXCEPTION (0x3B)"],
+        capture_output=True, text=True, check=False,
+    )
+    assert proc.returncode == 1
+    payload = json.loads(proc.stdout)
+    assert payload["status"] == "fail"
+    assert any("guest crashed: SYSTEM_SERVICE_EXCEPTION (0x3B)" in r for r in payload["reasons"]), payload

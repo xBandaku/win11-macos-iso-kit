@@ -6,7 +6,7 @@ Prints JSON:
     "screen": "disk-page" | "setup-error" | "boot-prompt" | "reboot-into-media"
               | "oobe-privacy" | "oobe-region" | "oobe-keyboard"
               | "oobe-network" | "oobe-account" | "oobe-eula"
-              | "desktop" | "black-screen" | "other",
+              | "desktop" | "black-screen" | "guest-crash" | "other",
     "cant_install": bool,
     "ocr": "...",
     "oobe_targets": {"toggles": [[abs_x, abs_y], ...], "action": [abs_x, abs_y] | null, "action_label": str | null}
@@ -164,8 +164,28 @@ def find_oobe_privacy_targets(path: Path) -> dict:
     return {"toggles": toggles, "action": action, "action_label": action_label}
 
 
+def extract_stop_code(text: str) -> str | None:
+    m = re.search(r"stop\s*code\s*[:\-]?\s*([A-Z0-9_ ]+(?:\(0x[0-9A-Fa-f]+\))?)", text, flags=re.IGNORECASE)
+    if not m:
+        return None
+    raw = re.sub(r"\s+", " ", m.group(1)).strip()
+    # Normalize "SYSTEM SERVICE EXCEPTION (0x3B)" -> "SYSTEM_SERVICE_EXCEPTION (0x3B)"
+    code_match = re.match(r"^([A-Za-z0-9_ ]+?)\s*(\((0x[0-9A-Fa-f]+)\))?$", raw)
+    if code_match:
+        name = re.sub(r"\s+", "_", code_match.group(1).strip().upper())
+        hex_part = code_match.group(2)
+        return f"{name} {hex_part}".strip() if hex_part else name
+    return raw
+
+
 def classify(text: str) -> dict:
     c = re.sub(r"\s+", " ", text.lower())
+    crash = (
+        "your device ran into a problem" in c
+        or "your pc ran into a problem" in c
+        or bool(re.search(r"stop\s*code\s*[:\-]", c))
+    )
+    stop_code = extract_stop_code(text) if crash else None
     hits = sum(1 for k in ("unallocated", "disk 0", "total size") if k in c)
     disk = "select location" in c or hits >= 2
     err = "encountered an unexpected error" in c or bool(re.search(r"error code:\s*0x", c))
@@ -198,7 +218,9 @@ def classify(text: str) -> dict:
         or "windows 11 license terms" in c
     )
 
-    if media:
+    if crash:
+        screen = "guest-crash"
+    elif media:
         screen = "reboot-into-media"
     elif err:
         screen = "setup-error"
@@ -228,10 +250,13 @@ def classify(text: str) -> dict:
         screen = "boot-prompt"
     else:
         screen = "other"
-    return {
+    res = {
         "screen": screen,
         "cant_install": "can't be installed on this drive" in c or "cant be installed on this drive" in c or "be installed on this drive" in c,
     }
+    if stop_code:
+        res["stop_code"] = stop_code
+    return res
 
 
 def main() -> int:

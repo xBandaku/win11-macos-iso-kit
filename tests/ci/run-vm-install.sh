@@ -55,8 +55,11 @@ EOF
 # shellcheck disable=SC2317  # invoked by the EXIT trap
 cleanup() {
   set +e
-  if [[ -n "${MNT_DIR}" ]] && mountpoint -q "${MNT_DIR}" 2>/dev/null; then
+  if [[ -n "${MNT_DIR:-}" ]] && mountpoint -q "${MNT_DIR}" 2>/dev/null; then
     sudo umount "${MNT_DIR}" 2>/dev/null
+  fi
+  if [[ -n "${DISLOCKER_DIR:-}" ]] && mountpoint -q "${DISLOCKER_DIR}" 2>/dev/null; then
+    sudo umount "${DISLOCKER_DIR}" 2>/dev/null
   fi
   if [[ -n "${NBD_DEV}" ]]; then
     sudo qemu-nbd --disconnect "${NBD_DEV}" 2>/dev/null
@@ -133,10 +136,17 @@ if [[ -n "${ANSWER_ISO}" ]]; then
   echo "[vm-install:${LABEL}] Attaching test-only answer ISO as second CD-ROM (bootindex 2, never ejected): ${ANSWER_ISO}"
 fi
 
+# Disable nested virtualization exposure (-vmx/-svm) and enable Hyper-V enlightenments
+# in the test VM so Windows 11 24H2 does not crash under GitHub nested KVM.
+CPU_MODEL="host,hv_relaxed,hv_spinlocks=0x1fff,hv_vapic,hv_time,hv_vpindex,hv_runtime,hv_synic,hv_stimer,hv_reset,hv_frequencies"
+if grep -qw vmx /proc/cpuinfo 2>/dev/null; then CPU_MODEL="${CPU_MODEL},-vmx"; fi
+if grep -qw svm /proc/cpuinfo 2>/dev/null; then CPU_MODEL="${CPU_MODEL},-svm"; fi
+echo "[vm-install:${LABEL}] QEMU CPU model: ${CPU_MODEL}"
+
 qemu-system-x86_64 \
   -enable-kvm \
   -machine "q35,smm=on" \
-  -cpu host \
+  -cpu "${CPU_MODEL}" \
   -m 8192 \
   -smp 4 \
   -display none \
@@ -311,7 +321,39 @@ mount_ntfs_ro() {
   fi
   fstype="$(sudo blkid -o value -s TYPE "${part}" 2>/dev/null || true)"
   if [[ "${fstype}" == "BitLocker" ]]; then
-    [[ "${log_err}" -eq 1 ]] && log_action "WARN: ${part} is BitLocker-encrypted (fstype=BitLocker); read-only NTFS mount cannot decrypt it"
+    if ! command -v dislocker >/dev/null 2>&1; then
+      [[ "${log_err}" -eq 1 ]] && log_action "WARN: ${part} is BitLocker-encrypted (fstype=BitLocker) and dislocker is not installed"
+      return 1
+    fi
+    mkdir -p -- "${DISLOCKER_DIR}"
+    if mountpoint -q "${DISLOCKER_DIR}" 2>/dev/null; then
+      sudo umount "${DISLOCKER_DIR}" 2>/dev/null || true
+    fi
+    local dl_err=""
+    if ! dl_err="$(sudo dislocker -V "${part}" --clearkey --readonly -- "${DISLOCKER_DIR}" 2>&1)"; then
+      [[ "${log_err}" -eq 1 ]] && log_action "WARN: dislocker --clearkey --readonly failed on ${part} (clear key unavailable or unsupported): ${dl_err}"
+      return 1
+    fi
+    if ! sudo test -e "${DISLOCKER_DIR}/dislocker-file"; then
+      [[ "${log_err}" -eq 1 ]] && log_action "WARN: dislocker mounted ${part} but dislocker-file is missing"
+      sudo umount "${DISLOCKER_DIR}" 2>/dev/null || true
+      return 1
+    fi
+    local dl_file="${DISLOCKER_DIR}/dislocker-file"
+    if err1="$(sudo mount -o ro,loop -t ntfs-3g "${dl_file}" "${mnt}" 2>&1)"; then
+      [[ "${log_err}" -eq 1 ]] && log_action "Mounted BitLocker partition ${part} read-only via dislocker --clearkey + ntfs-3g (ro,loop)"
+      return 0
+    fi
+    if err2="$(sudo mount -o ro,loop,norecover -t ntfs-3g "${dl_file}" "${mnt}" 2>&1)"; then
+      [[ "${log_err}" -eq 1 ]] && log_action "Mounted BitLocker partition ${part} read-only via dislocker --clearkey + ntfs-3g (ro,loop,norecover)"
+      return 0
+    fi
+    if err3="$(sudo mount -o ro,loop,force -t ntfs3 "${dl_file}" "${mnt}" 2>&1)"; then
+      [[ "${log_err}" -eq 1 ]] && log_action "Mounted BitLocker partition ${part} read-only via dislocker --clearkey + ntfs3 (ro,loop,force)"
+      return 0
+    fi
+    [[ "${log_err}" -eq 1 ]] && log_action "WARN: dislocker --clearkey succeeded on ${part} but read-only NTFS loop mount failed | ntfs-3g ro,loop: ${err1} | ntfs-3g ro,loop,norecover: ${err2} | ntfs3 ro,loop,force: ${err3}"
+    sudo umount "${DISLOCKER_DIR}" 2>/dev/null || true
     return 1
   fi
   if err1="$(sudo mount -o ro -t ntfs-3g "${part}" "${mnt}" 2>&1)"; then
@@ -338,18 +380,37 @@ wake_display() {
   qmp mouse-move 16448 16384 >/dev/null 2>&1 || true
 }
 
-# Look for completion evidence on the disk while the VM runs (read-only).
+umount_ntfs_ro() {
+  local mnt="$1"
+  if mountpoint -q "${mnt}" 2>/dev/null; then
+    sudo umount "${mnt}" 2>/dev/null || true
+  fi
+  if [[ -n "${DISLOCKER_DIR:-}" ]] && mountpoint -q "${DISLOCKER_DIR}" 2>/dev/null; then
+    sudo umount "${DISLOCKER_DIR}" 2>/dev/null || true
+  fi
+}
+
+# Look for completion evidence on the disk while the VM runs (read-only via transient snapshot overlay).
 evidence_on_disk() {
-  local found=1 part
+  local found=1 part log_live=0 live_snap="${WORK}/live-poll.qcow2"
+  [[ "${DESKTOP_SEEN:-0}" -eq 1 ]] && log_live=1
   sudo modprobe nbd max_part=8 2>/dev/null
-  if ! sudo qemu-nbd --read-only --connect=/dev/nbd1 "${DISK_QCOW2}" 2>/dev/null; then
+  rm -f -- "${live_snap}"
+  if ! qemu-img create -q -f qcow2 -F qcow2 -b "${DISK_QCOW2}" "${live_snap}" 2>/dev/null; then
+    [[ "${log_live}" -eq 1 ]] && log_action "WARN: live poll could not create transient snapshot overlay"
+    return 1
+  fi
+  if ! sudo qemu-nbd --read-only --connect=/dev/nbd1 "${live_snap}" 2>/dev/null; then
+    [[ "${log_live}" -eq 1 ]] && log_action "WARN: live poll could not attach /dev/nbd1 read-only"
+    rm -f -- "${live_snap}"
     return 1
   fi
   sleep 1
-  sudo partprobe /dev/nbd1 2>/dev/null
+  sudo partprobe /dev/nbd1 2>/dev/null || true
+  sudo udevadm settle 2>/dev/null || true
   for part in /dev/nbd1p*; do
     [[ -b "${part}" ]] || continue
-    if mount_ntfs_ro "${part}" "${MNT_DIR}" 0; then
+    if mount_ntfs_ro "${part}" "${MNT_DIR}" "${log_live}"; then
       if sudo test -d "${MNT_DIR}/Windows/System32"; then
         # Mirror live kit logs read-only when on desktop so we are never blind if post-stop mount fails.
         if [[ "${DESKTOP_SEEN:-0}" -eq 1 ]]; then
@@ -377,16 +438,18 @@ evidence_on_disk() {
           found=0
         fi
       fi
-      sudo umount "${MNT_DIR}" 2>/dev/null
+      umount_ntfs_ro "${MNT_DIR}"
     fi
     [[ ${found} -eq 0 ]] && break
   done
-  sudo qemu-nbd --disconnect /dev/nbd1 2>/dev/null
+  sudo qemu-nbd --disconnect /dev/nbd1 2>/dev/null || true
+  rm -f -- "${live_snap}"
   return ${found}
 }
 
 MNT_DIR="${WORK}/mnt"
-mkdir -p -- "${MNT_DIR}"
+DISLOCKER_DIR="${WORK}/dislocker"
+mkdir -p -- "${MNT_DIR}" "${DISLOCKER_DIR}"
 
 ACTION_LOG="${OUT_DIR}/logs/driver-actions.log"
 DISK_ATTEMPTS=0
@@ -622,6 +685,7 @@ SHOTS_SAVED=0
 TIMED_OUT=0
 EVIDENCE_SEEN=0
 REBOOT_INTO_MEDIA=0
+GUEST_CRASH=""
 SETUP_STARTED=0
 INSTALL_CD_EJECTED=0
 DESKTOP_SEEN=0
@@ -676,6 +740,12 @@ while kill -0 "${QEMU_PID}" 2>/dev/null; do
         else
           LAST_OOBE_PAGE=""
         fi
+      elif [[ "${SHOT_SCREEN}" == "guest-crash" ]]; then
+        STOP_CODE="$(python3 "${SCRIPT_DIR}/detect-setup-screen.py" "${SHOT_FILE}" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("stop_code") or "UNKNOWN")')"
+        GUEST_CRASH="${STOP_CODE}"
+        cp -f -- "${SHOT_FILE}" "${OUT_DIR}/screenshots/guest-crash.png" || true
+        log_action "guest-crash detected on $(basename -- "${SHOT_FILE}"): stop_code=${GUEST_CRASH}; stopping VM immediately"
+        break
       elif [[ "${SHOT_SCREEN}" == "black-screen" && "${SETUP_STARTED}" -eq 1 && "${INSTALL_CD_EJECTED}" -eq 1 ]]; then
         BLACK_SCREEN_COUNT=$((BLACK_SCREEN_COUNT + 1))
         log_action "Black screen detected on $(basename -- "${SHOT_FILE}") (count=${BLACK_SCREEN_COUNT}); sending display wake input"
@@ -837,7 +907,7 @@ for part in "${NBD_DEV}p"*; do
         done
       fi
     fi
-    sudo umount "${MNT_DIR}"
+    umount_ntfs_ro "${MNT_DIR}"
   fi
 done
 
@@ -855,14 +925,15 @@ python3 "${SCRIPT_DIR}/vm-verdict.py" \
   --driver-evidence "${DRIVER_EVIDENCE}" \
   --reboot-into-media "${REBOOT_INTO_MEDIA}" \
   --oobe-stuck-page "${OOBE_STUCK_PAGE}" \
+  --guest-crash "${GUEST_CRASH}" \
   --json-out "${VERDICT_JSON}" >/dev/null || VERDICT_RC=$?
 
 mkdir -p -- "$(dirname -- "${JSON_OUT}")"
-python3 - "${JSON_OUT}" "${VERDICT_JSON}" "${LABEL}" "${ENGINE}" "${BOOT_OK}" "${SETUP_OK}" "${DURATION}" "${SHOTS_SAVED}" "${SETUPCOMPLETE_OK}" "${FIRSTLOGON_OK}" "${SETUPERR_LINES}" "${EXPECT_DRIVER}" "${DRIVER_EVIDENCE}" "${TIMED_OUT}" "${QEMU_EXIT}" "${EVIDENCE_SEEN}" "${DISK_SIZE}" "${DISK_PAGE_SEEN}" "${DISK_PAGE_ADVANCED}" "${DISK_PAGE_STUCK}" "${DISK_ATTEMPTS}" "${ANSWER_ISO}" "${INSTALL_CD_EJECTED}" <<'PY'
+python3 - "${JSON_OUT}" "${VERDICT_JSON}" "${LABEL}" "${ENGINE}" "${BOOT_OK}" "${SETUP_OK}" "${DURATION}" "${SHOTS_SAVED}" "${SETUPCOMPLETE_OK}" "${FIRSTLOGON_OK}" "${SETUPERR_LINES}" "${EXPECT_DRIVER}" "${DRIVER_EVIDENCE}" "${TIMED_OUT}" "${QEMU_EXIT}" "${EVIDENCE_SEEN}" "${DISK_SIZE}" "${DISK_PAGE_SEEN}" "${DISK_PAGE_ADVANCED}" "${DISK_PAGE_STUCK}" "${DISK_ATTEMPTS}" "${ANSWER_ISO}" "${INSTALL_CD_EJECTED}" "${GUEST_CRASH}" <<'PY'
 import json, sys, time
 (out, verdict_path, label, engine, boot_ok, setup_ok, dur, shots, sc_ok, fl_ok,
  err_lines, exp_drv, drv_ev, timed_out, qemu_exit, evidence_seen, disk,
- disk_seen, disk_adv, disk_stuck, disk_attempts, answer_iso, install_cd_ejected) = sys.argv[1:24]
+ disk_seen, disk_adv, disk_stuck, disk_attempts, answer_iso, install_cd_ejected, guest_crash) = sys.argv[1:25]
 verdict = json.loads(open(verdict_path, encoding="utf-8").read())
 shots_dir = None
 data = {
@@ -883,6 +954,7 @@ data = {
     "disk_page_attempts": int(disk_attempts),
     "reboot_into_media": verdict.get("reasons") is not None and any(str(x).startswith("reboot-into-media") for x in verdict.get("reasons", [])),
     "install_cd_ejected": bool(int(install_cd_ejected)),
+    "guest_crash": guest_crash or None,
     "answer_file": ("stock media + test-only answer file" if label == "baseline" and answer_iso else "stock-kit-autounattend"),
     "duration_sec": int(dur),
     "screenshots": int(shots),

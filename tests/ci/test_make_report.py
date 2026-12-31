@@ -97,3 +97,30 @@ def test_make_report_skipped_real_image_is_not_pass(tmp_path: Path) -> None:
     md = (out_dir / "build-report.md").read_text(encoding="utf-8")
     assert "SKIPPED" in md
     assert "PASS" not in md.split("Overall Status:", 1)[1].splitlines()[0]
+
+
+def test_make_report_missing_required_result_is_fail(tmp_path: Path) -> None:
+    guard = tmp_path / "guard.json"
+    guard.write_text(json.dumps({"suite": "guard", "status": "pass"}), encoding="utf-8")
+    out_dir = tmp_path / "out-missing"
+    proc = _run_make_report(
+        out_dir,
+        "--suite-json", str(guard),
+        "--vm-json", str(tmp_path / "vm-kit.json"),
+        "--require-json", str(tmp_path / "vm-kit.json"),
+    )
+    report = json.loads((out_dir / "build-report.json").read_text(encoding="utf-8"))
+    assert report["overall_status"] == "fail"
+    assert report["missing_required_results"] == [str(tmp_path / "vm-kit.json")]
+    assert "REQUIRED result missing" in proc.stderr
+
+
+def test_make_report_present_required_result_passes(tmp_path: Path) -> None:
+    vm = tmp_path / "vm-kit.json"
+    vm.write_text(json.dumps({"status": "pass", "boot_ok": True}), encoding="utf-8")
+    out_dir = tmp_path / "out-present"
+    proc = _run_make_report(out_dir, "--vm-json", str(vm), "--require-json", str(vm))
+    assert proc.returncode == 0, proc.stderr
+    report = json.loads((out_dir / "build-report.json").read_text(encoding="utf-8"))
+    assert report["overall_status"] == "pass"
+    assert report["missing_required_results"] == []

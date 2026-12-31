@@ -57,6 +57,13 @@ def main() -> int:
     ap.add_argument("--suite-json", type=Path, action="append", default=[], help="Suite result JSON(s)")
     ap.add_argument("--vm-json", type=Path, default=None)
     ap.add_argument("--baseline-diff-json", type=Path, default=None)
+    ap.add_argument(
+        "--require-json",
+        type=Path,
+        action="append",
+        default=[],
+        help="A result JSON that must exist and load; a missing one makes the report FAIL",
+    )
     args = ap.parse_args()
 
     try:
@@ -75,7 +82,12 @@ def main() -> int:
     vm_result = load_optional_json(args.vm_json)
     baseline_diff = load_optional_json(args.baseline_diff_json)
 
+    missing_required = sorted(str(p) for p in args.require_json if load_optional_json(p) is None)
+    for m in missing_required:
+        print(f"[make-report] REQUIRED result missing: {m}", file=sys.stderr)
     any_fail = any(str(s.get("status", "")).lower() == "fail" for s in suites)
+    if missing_required:
+        any_fail = True
     any_skipped = any(str(s.get("status", "")).lower() == "skipped" for s in suites)
     if vm_result and vm_result.get("status") == "fail":
         any_fail = True
@@ -94,6 +106,7 @@ def main() -> int:
         },
         "suites": suites,
         "vm_install": vm_result,
+        "missing_required_results": missing_required,
         "baseline_diff": baseline_diff,
     }
 

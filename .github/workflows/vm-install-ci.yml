@@ -66,7 +66,7 @@ jobs:
           sudo apt-get install -y -qq \
             qemu-system-x86 qemu-utils ovmf swtpm swtpm-tools \
             xorriso genisoimage p7zip-full wimtools \
-            tesseract-ocr ntfs-3g ffmpeg
+            tesseract-ocr ntfs-3g dislocker ffmpeg
 
       - name: Download and verify official Win11 Enterprise Eval ISO
         run: |
@@ -82,7 +82,7 @@ jobs:
           esac
           curl --fail --silent --show-error --location \
             --proto '=https' --proto-redir '=https' \
-            --retry 3 --retry-delay 10 --connect-timeout 30 \
+            --retry 5 --retry-delay 15 --retry-all-errors --continue-at - --connect-timeout 30 \
             --output "$ISO_WORK/input.iso" "$FINAL"
           printf '%s  %s\n' "$EVAL_ISO_SHA256" "$ISO_WORK/input.iso" | sha256sum --check --strict -
 
@@ -191,7 +191,11 @@ jobs:
             --suite-json "$REPORT_DIR/vm-edition-drivers.json" \
             --suite-json "$REPORT_DIR/vm-trim.json" \
             --vm-json "$REPORT_DIR/vm-kit.json" \
-            --baseline-diff-json "$REPORT_DIR/baseline-diff.json"
+            --baseline-diff-json "$REPORT_DIR/baseline-diff.json" \
+            --require-json "$REPORT_DIR/vm-kit.json" \
+            --require-json "$REPORT_DIR/baseline-diff.json" \
+            --require-json "$REPORT_DIR/vm-edition-drivers.json" \
+            --require-json "$REPORT_DIR/vm-trim.json"
           python3 tests/ci/check-no-windows-images.py --dir "$REPORT_DIR"
           python3 tests/ci/check-baseline-answer-file.py
 

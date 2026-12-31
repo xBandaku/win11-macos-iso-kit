@@ -474,7 +474,7 @@ jobs:
             throw "Unexpected Microsoft redirect URL: $final"
           }
 
-          & curl.exe --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --retry 3 --retry-delay 10 --connect-timeout 30 --output $isoPath $final
+          & curl.exe --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --retry 5 --retry-delay 15 --retry-all-errors --continue-at - --connect-timeout 30 --output $isoPath $final
           if ($LASTEXITCODE -ne 0) {
             Remove-Item -LiteralPath $isoPath -Force -ErrorAction SilentlyContinue
             Set-CoverageSkipped "Eval ISO download unavailable: download failed (curl exit $LASTEXITCODE). Real-image coverage SKIPPED."
