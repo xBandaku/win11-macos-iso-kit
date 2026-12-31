@@ -74,3 +74,35 @@ def test_oobe_privacy_detected_on_saved_981b973_screenshots() -> None:
         targets = d.get("oobe_targets") or {}
         assert len(targets.get("toggles") or []) >= 2, targets
         assert targets.get("action") is not None, targets
+
+def test_desktop_classify_text() -> None:
+    from importlib.machinery import SourceFileLoader
+    det = SourceFileLoader("detect_setup_screen", str(DET)).load_module()
+    assert det.classify("Recycle Bin\nWindows 11 Enterprise Evaluation\nBuild 26100")["screen"] == "desktop"
+    assert det.classify("Pinned\nRecommended\nSearch for apps, settings, and documents")["screen"] == "desktop"
+
+
+def test_black_screen_detected_on_synthetic_png(tmp_path: Path) -> None:
+    if shutil.which("ffmpeg") is None:
+        pytest.skip("ffmpeg not available")
+    black_png = tmp_path / "black.png"
+    subprocess.run(
+        ["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=c=black:s=320x200", "-vframes", "1", str(black_png)],
+        check=True,
+    )
+    proc = subprocess.run([sys.executable, str(DET), str(black_png)], capture_output=True, text=True, check=True)
+    d = json.loads(proc.stdout)
+    assert d["screen"] == "black-screen", d
+
+
+def test_c13cd4b_desktop_and_black_screen_screenshots() -> None:
+    base = Path("/workspace/isokit-ci/c13cd4b/art-52951918009/vm-install-report-xorriso/vm-kit/screenshots")
+    if not base.is_dir() or shutil.which("tesseract") is None or shutil.which("ffmpeg") is None:
+        pytest.skip("c13cd4b screenshots not available")
+    for fname, expected in (("shot_154.png", "desktop"), ("shot_156.png", "black-screen")):
+        p = base / fname
+        if not p.is_file():
+            pytest.skip(f"missing {p}")
+        proc = subprocess.run([sys.executable, str(DET), str(p)], capture_output=True, text=True, check=True)
+        d = json.loads(proc.stdout)
+        assert d["screen"] == expected, (fname, d)

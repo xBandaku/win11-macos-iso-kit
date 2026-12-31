@@ -5,7 +5,8 @@ Prints JSON:
   {
     "screen": "disk-page" | "setup-error" | "boot-prompt" | "reboot-into-media"
               | "oobe-privacy" | "oobe-region" | "oobe-keyboard"
-              | "oobe-network" | "oobe-account" | "oobe-eula" | "other",
+              | "oobe-network" | "oobe-account" | "oobe-eula"
+              | "desktop" | "black-screen" | "other",
     "cant_install": bool,
     "ocr": "...",
     "oobe_targets": {"toggles": [[abs_x, abs_y], ...], "action": [abs_x, abs_y] | null, "action_label": str | null}
@@ -27,6 +28,25 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from importlib.machinery import SourceFileLoader
 
 _boot = SourceFileLoader("boot_order", str(Path(__file__).resolve().parent / "boot-order.py")).load_module()
+
+
+def is_black_frame(path: Path, mean_threshold: float = 2.0, max_threshold: int = 16) -> bool:
+    """Return True only when the frame is effectively solid black (display off / sleep).
+
+    Checks both mean and max luminance so black-background text screens (like the
+    UEFI 'Press any key to boot from CD' prompt) are not misclassified as black.
+    """
+    proc = subprocess.run(
+        [
+            "ffmpeg", "-loglevel", "error", "-i", str(path),
+            "-vf", "scale=160:100,format=gray", "-f", "rawvideo", "-vframes", "1", "-",
+        ],
+        capture_output=True, check=False, timeout=30,
+    )
+    if proc.returncode != 0 or not proc.stdout:
+        return False
+    data = proc.stdout
+    return (sum(data) / len(data)) < mean_threshold and max(data) < max_threshold
 
 
 def _image_dims(path: Path) -> tuple[int, int]:
@@ -196,6 +216,14 @@ def classify(text: str) -> dict:
         screen = "oobe-account"
     elif oobe_eula:
         screen = "oobe-eula"
+    elif (
+        "recycle bin" in c
+        or ("windows 11" in c and "evaluation" in c and "build" in c)
+        or ("pinned" in c and "recommended" in c)
+        or "search for apps" in c
+        or "type here to search" in c
+    ):
+        screen = "desktop"
     elif boot:
         screen = "boot-prompt"
     else:
@@ -213,6 +241,14 @@ def main() -> int:
     path = Path(sys.argv[1])
     if not path.is_file() or path.stat().st_size == 0:
         print(json.dumps({"screen": "other", "cant_install": False, "ocr": "", "error": "missing screendump"}))
+        return 0
+    if is_black_frame(path):
+        print(json.dumps({
+            "screen": "black-screen",
+            "cant_install": False,
+            "ocr": "",
+            "oobe_targets": None,
+        }))
         return 0
     try:
         text = ocr(path)

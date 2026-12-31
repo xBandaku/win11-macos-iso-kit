@@ -233,6 +233,11 @@ elif cmd == "send-key-seq":
     sys.exit(0)
 elif cmd == "quit":
     msg = {"execute": "quit"}
+elif cmd == "system_powerdown":
+    msg = {"execute": "system_powerdown"}
+elif cmd == "mouse-move":
+    ax, ay = int(sys.argv[3]), int(sys.argv[4])
+    msg = {"execute": "input-send-event", "arguments": {"events": [{"type": "abs", "data": {"axis": "x", "value": ax}}, {"type": "abs", "data": {"axis": "y", "value": ay}}]}}
 elif cmd == "click":
     ax, ay = int(sys.argv[3]), int(sys.argv[4])
     for evs in (
@@ -270,6 +275,37 @@ Image.open(sys.argv[1]).save(sys.argv[2])
 PY
 }
 
+# Mount an NTFS partition read-only, falling back to norecover / ntfs3 when
+# Windows left the volume dirty or hibernated. Never writes to the disk image.
+mount_ntfs_ro() {
+  local part="$1" mnt="$2" log_err="${3:-0}" err=""
+  if err="$(sudo mount -o ro -t ntfs-3g "${part}" "${mnt}" 2>&1)"; then
+    return 0
+  fi
+  if err="$(sudo mount -o ro,norecover -t ntfs-3g "${part}" "${mnt}" 2>&1)"; then
+    [[ "${log_err}" -eq 1 ]] && log_action "Mounted ${part} read-only via ntfs-3g (ro,norecover)"
+    return 0
+  fi
+  if err="$(sudo mount -o ro,force -t ntfs3 "${part}" "${mnt}" 2>&1)"; then
+    [[ "${log_err}" -eq 1 ]] && log_action "Mounted ${part} read-only via ntfs3 (ro,force)"
+    return 0
+  fi
+  if [[ "${log_err}" -eq 1 ]]; then
+    local fstype
+    fstype="$(sudo blkid -o value -s TYPE "${part}" 2>/dev/null || true)"
+    if [[ "${fstype}" == "ntfs" || -z "${fstype}" ]]; then
+      log_action "WARN: read-only NTFS mount failed for ${part} (fstype=${fstype:-unknown}): ${err}"
+    fi
+  fi
+  return 1
+}
+
+wake_display() {
+  qmp send-key shift_l >/dev/null 2>&1 || true
+  qmp mouse-move 16384 16384 >/dev/null 2>&1 || true
+  qmp mouse-move 16448 16384 >/dev/null 2>&1 || true
+}
+
 # Look for completion evidence on the disk while the VM runs (read-only).
 evidence_on_disk() {
   local found=1 part
@@ -281,7 +317,7 @@ evidence_on_disk() {
   sudo partprobe /dev/nbd1 2>/dev/null
   for part in /dev/nbd1p*; do
     [[ -b "${part}" ]] || continue
-    if sudo mount -o ro -t ntfs-3g "${part}" "${MNT_DIR}" 2>/dev/null; then
+    if mount_ntfs_ro "${part}" "${MNT_DIR}" 0; then
       # SetupComplete runs before OOBE finishes. Do not stop there.
       # Stop only when first-logon evidence is present.
       if [[ "${LABEL}" == "baseline" ]]; then
@@ -538,6 +574,9 @@ EVIDENCE_SEEN=0
 REBOOT_INTO_MEDIA=0
 SETUP_STARTED=0
 INSTALL_CD_EJECTED=0
+DESKTOP_SEEN=0
+BLACK_SCREEN_COUNT=0
+LAST_KEEP_AWAKE=0
 DEADLINE=$((T0 + TIMEOUT_SEC))
 NEXT_SHOT=$((T0 + 20))
 NEXT_EVIDENCE=$((T0 + 300))
@@ -573,10 +612,28 @@ while kill -0 "${QEMU_PID}" 2>/dev/null; do
       echo "[vm-install:${LABEL}] WARN: QMP screendump failed for shot ${SHOT}"
     fi
     NEXT_SHOT=$((NOW + 20))
-    check_reboot_into_media "${OUT_DIR}/screenshots/shot_$(printf '%03d' "${SHOT}").png"
+    SHOT_FILE="${OUT_DIR}/screenshots/shot_$(printf '%03d' "${SHOT}").png"
+    check_reboot_into_media "${SHOT_FILE}"
     if [[ "${REBOOT_INTO_MEDIA}" -eq 0 ]]; then
-      drive_disk_page "${OUT_DIR}/screenshots/shot_$(printf '%03d' "${SHOT}").png"
-      drive_oobe_page "${OUT_DIR}/screenshots/shot_$(printf '%03d' "${SHOT}").png"
+      SHOT_INFO="$(screen_of "${SHOT_FILE}")"
+      SHOT_SCREEN="${SHOT_INFO%% *}"
+      if [[ "${SHOT_SCREEN}" == "desktop" ]]; then
+        if [[ "${DESKTOP_SEEN}" -eq 0 ]]; then
+          DESKTOP_SEEN=1
+          LAST_OOBE_PAGE=""
+          LAST_KEEP_AWAKE=${NOW}
+          log_action "Desktop detected on $(basename -- "${SHOT_FILE}"); cleared stale OOBE state"
+        else
+          LAST_OOBE_PAGE=""
+        fi
+      elif [[ "${SHOT_SCREEN}" == "black-screen" && "${SETUP_STARTED}" -eq 1 && "${INSTALL_CD_EJECTED}" -eq 1 ]]; then
+        BLACK_SCREEN_COUNT=$((BLACK_SCREEN_COUNT + 1))
+        log_action "Black screen detected on $(basename -- "${SHOT_FILE}") (count=${BLACK_SCREEN_COUNT}); sending display wake input"
+        wake_display
+        LAST_KEEP_AWAKE=${NOW}
+      fi
+      drive_disk_page "${SHOT_FILE}"
+      drive_oobe_page "${SHOT_FILE}"
     fi
     if [[ "${REBOOT_INTO_MEDIA}" -eq 1 ]]; then
       break
@@ -584,6 +641,11 @@ while kill -0 "${QEMU_PID}" 2>/dev/null; do
   fi
 
   maybe_eject_install_cd
+
+  if [[ "${DESKTOP_SEEN}" -eq 1 ]] && (( NOW - LAST_KEEP_AWAKE >= 120 )); then
+    wake_display
+    LAST_KEEP_AWAKE=${NOW}
+  fi
 
   if (( NOW >= NEXT_EVIDENCE )); then
     if evidence_on_disk; then
@@ -596,8 +658,12 @@ while kill -0 "${QEMU_PID}" 2>/dev/null; do
   sleep 1
 done
 
-# Final screendump before stopping.
+# Final screendump before stopping (wake display first if needed).
 if kill -0 "${QEMU_PID}" 2>/dev/null; then
+  if [[ "${DESKTOP_SEEN}" -eq 1 || "${BLACK_SCREEN_COUNT}" -gt 0 ]]; then
+    wake_display
+    sleep 2
+  fi
   FINAL_PPM="${WORK}/shot_final.ppm"
   if qmp screendump "${FINAL_PPM}" && [[ -s "${FINAL_PPM}" ]]; then
     to_png "${FINAL_PPM}" "${OUT_DIR}/screenshots/shot_final.png" || echo "[vm-install:${LABEL}] WARN: PNG conversion failed for final shot"
@@ -605,13 +671,24 @@ if kill -0 "${QEMU_PID}" 2>/dev/null; then
   if [[ "${TIMED_OUT}" -eq 1 && -s "${OUT_DIR}/screenshots/shot_final.png" ]]; then
     FINAL_INFO="$(screen_of "${OUT_DIR}/screenshots/shot_final.png")"
     FINAL_SCREEN="${FINAL_INFO%% *}"
-    if [[ "${FINAL_SCREEN}" == oobe-* ]]; then
+    if [[ "${FINAL_SCREEN}" == "desktop" ]]; then
+      DESKTOP_SEEN=1
+      LAST_OOBE_PAGE=""
+    elif [[ "${FINAL_SCREEN}" == oobe-* ]]; then
       OOBE_STUCK_PAGE="${FINAL_SCREEN}"
-    elif [[ -n "${LAST_OOBE_PAGE}" ]]; then
+    elif [[ "${DESKTOP_SEEN}" -eq 0 && -n "${LAST_OOBE_PAGE}" ]]; then
       OOBE_STUCK_PAGE="${LAST_OOBE_PAGE}"
     fi
   fi
-  qmp quit || kill "${QEMU_PID}" 2>/dev/null
+  # Request graceful ACPI shutdown first so Windows flushes NTFS cleanly before disk inspection.
+  qmp system_powerdown >/dev/null 2>&1 || true
+  for _ in $(seq 1 45); do
+    kill -0 "${QEMU_PID}" 2>/dev/null || break
+    sleep 1
+  done
+  if kill -0 "${QEMU_PID}" 2>/dev/null; then
+    qmp quit || kill "${QEMU_PID}" 2>/dev/null
+  fi
 fi
 
 QEMU_EXIT=0
@@ -646,7 +723,7 @@ copy_if() {  # copy_if <src> <dest-name>
 
 for part in "${NBD_DEV}p"*; do
   [[ -b "${part}" ]] || continue
-  if sudo mount -o ro -t ntfs-3g "${part}" "${MNT_DIR}" 2>/dev/null; then
+  if mount_ntfs_ro "${part}" "${MNT_DIR}" 1; then
     # WinPE / Setup staging logs (present while Setup is running or if left behind).
     copy_if "${MNT_DIR}/\$WINDOWS.~BT/Sources/Panther/setupact.log" "winpe-setupact.log" || true
     copy_if "${MNT_DIR}/\$WINDOWS.~BT/Sources/Panther/setuperr.log" "winpe-setuperr.log" || true
