@@ -65,7 +65,7 @@ jobs:
           sudo apt-get install -y -qq \
             qemu-system-x86 qemu-utils ovmf swtpm swtpm-tools \
             xorriso genisoimage p7zip-full wimtools \
-            tesseract-ocr ntfs-3g
+            tesseract-ocr ntfs-3g ffmpeg
 
       - name: Download and verify official Win11 Enterprise Eval ISO
         run: |
@@ -108,17 +108,22 @@ jobs:
         if: ${{ github.event_name == 'push' || inputs.run_baseline }}
         run: |
           set -euo pipefail
+          baseline_rc=0
           bash tests/ci/run-vm-install.sh \
             --iso "$ISO_WORK/input.iso" \
             --out-dir "$REPORT_DIR/vm-baseline" \
             --json-out "$REPORT_DIR/vm-baseline.json" \
             --engine stock \
-            --label baseline
+            --label baseline || baseline_rc=$?
           python3 tests/ci/diff-baseline.py \
             --baseline "$REPORT_DIR/vm-baseline.json" \
             --kit "$REPORT_DIR/vm-kit.json" \
             --json-out "$REPORT_DIR/baseline-diff.json" \
             --md-out "$REPORT_DIR/baseline-diff.md"
+          if [[ "${baseline_rc}" -ne 0 ]]; then
+            echo "::error::Stock baseline install did not pass with evidence (exit ${baseline_rc})"
+            exit "${baseline_rc}"
+          fi
 
       - name: Run v1.2 edition, trim-editions (>4 GB WIM), and drivers VM cases
         if: ${{ github.event_name == 'push' || inputs.run_v12_cases }}

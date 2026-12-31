@@ -8,32 +8,79 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
+# Real-shaped DISM objects. The list form has only the basic properties.
+function New-MockBasicImage {
+    param([uint32]$Index, [string]$Name)
+    return [pscustomobject]@{
+        ImageIndex = [uint32]$Index
+        ImageName = [string]$Name
+        ImageDescription = [string]$Name
+        ImageSize = [uint64]5368709120
+    }
+}
+
+function New-MockDetailImage {
+    param([uint32]$Index, [string]$Name, [AllowNull()]$Version = '10.0.26100.1', [string]$Case = '')
+    $o = [pscustomobject]@{
+        ImagePath = 'C:\sources\install.wim'
+        ImageIndex = [uint32]$Index
+        ImageName = [string]$Name
+        ImageDescription = [string]$Name
+        ImageSize = [uint64]5368709120
+        WIMBoot = [bool]$false
+        Architecture = [int]9
+        Hal = 'acpiapic'
+        Version = $Version
+        SPBuild = [int]1
+        SPLevel = [int]0
+        EditionId = 'Professional'
+        InstallationType = 'Client'
+        ProductType = 'WinNT'
+        ProductSuite = ''
+        SystemRoot = 'WINDOWS'
+        DirectoryCount = [int]10
+        FileCount = [int]100
+        CreatedTime = [datetime]'2026-01-01T00:00:00'
+        ModifiedTime = [datetime]'2026-01-02T00:00:00'
+        Languages = [string[]]@('en-US')
+        DefaultLanguageIndex = [int]0
+    }
+    switch ($Case) {
+        'multi' { $o.Languages = [string[]]@('en-US', 'de-DE', 'fr-FR'); $o.DefaultLanguageIndex = [int]1 }
+        'multi-other' { $o.Languages = [string[]]@('en-US', 'de-DE', 'fr-FR'); $o.DefaultLanguageIndex = [int]2 }
+        'range' { $o.DefaultLanguageIndex = [int]3 }
+        'empty' { $o.Languages = [string[]]@() }
+        'missing' { $o.PSObject.Properties.Remove('DefaultLanguageIndex') }
+    }
+    return $o
+}
+
 if ($RunBuilder) {
     function global:Get-WindowsImage {
-        param([string]$ImagePath, [int]$Index, $ErrorAction)
+        param([string]$ImagePath, [uint32]$Index, $ErrorAction)
         Add-Content -LiteralPath (Join-Path $env:VFIX_TMP 'calls.txt') -Value "Get-WindowsImage $ImagePath $Index"
         $trimmed = ((Split-Path -Leaf $ImagePath) -like '.trim-*')
         if (-not $PSBoundParameters.ContainsKey('Index')) {
-            if ($trimmed) { return [pscustomobject]@{ ImageIndex = 1; ImageName = 'Windows 11 Pro' } }
+            if ($trimmed) { return (New-MockBasicImage -Index 1 -Name 'Windows 11 Pro') }
             return @(
-                [pscustomobject]@{ ImageIndex = 1; ImageName = 'Windows 11 Home' }
-                [pscustomobject]@{ ImageIndex = 6; ImageName = 'Windows 11 Pro' }
+                (New-MockBasicImage -Index 1 -Name 'Windows 11 Home')
+                (New-MockBasicImage -Index 6 -Name 'Windows 11 Pro')
             )
         }
         $name = if ($Index -eq 6 -or $trimmed) { 'Windows 11 Pro' } else { 'Windows 11 Home' }
         $v = $env:VFIX_VERSION
         if ($env:VFIX_NULL -eq '1') { $v = $null }
-        if ($trimmed) { $v = $env:VFIX_TRIM_VERSION }
-        return [pscustomobject]@{
-            ImageIndex = $Index; ImageName = $name; ImageDescription = $name
-            DirectoryCount = 1; FileCount = 1; ImageSize = 10
-            EditionId = 'Professional'; InstallationType = 'Client'; ProductType = 'WinNT'
-            Architecture = 9; Version = $v; Languages = @('en-US'); DefaultLanguage = 'en-US'
+        $case = [string]$env:VFIX_LANG_CASE
+        if ($trimmed) {
+            $v = $env:VFIX_TRIM_VERSION
+            if ($env:VFIX_TRIM_LANG_MISMATCH -eq '1') { $case = 'multi-other' }
         }
+        return (New-MockDetailImage -Index $Index -Name $name -Version $v -Case $case)
     }
     function global:Export-WindowsImage {
         param([string]$SourceImagePath, [int]$SourceIndex, [string]$DestinationImagePath, [string]$CompressionType, $ErrorAction)
         Copy-Item -LiteralPath $SourceImagePath -Destination $DestinationImagePath
+        Add-Content -LiteralPath (Join-Path $env:VFIX_TMP 'exports.txt') -Value $SourceIndex
     }
     function global:Mount-WindowsImage {
         param([string]$ImagePath, [int]$Index, [string]$Path, [switch]$ReadOnly, $ErrorAction)
@@ -129,6 +176,146 @@ Test-Case 'structured and dotted XML versions normalize consistently' {
     if ($message -notlike "Install image index 6 ('Windows 11 Pro') reported an unparseable Version*") { throw "unexpected error: $message" }
 }
 
+function New-TestImageDoc {
+    param([object[]]$Details)
+    $script:providerDetails = $Details
+    function Find-Wimlib { return $null }
+    function Get-WindowsImage {
+        param([string]$ImagePath, [uint32]$Index, $ErrorAction)
+        if (-not $PSBoundParameters.ContainsKey('Index')) {
+            foreach ($d in $script:providerDetails) {
+                New-MockBasicImage -Index $d.ImageIndex -Name $d.ImageName
+            }
+            return
+        }
+        return @($script:providerDetails | Where-Object { $_.ImageIndex -eq $Index })[0]
+    }
+    return (Get-WimXmlDocument -Path 'mock.wim')
+}
+
+Test-Case 'detailed DISM properties map to normalized WIM XML' {
+    $d = New-MockDetailImage -Index 6 -Name 'Windows 11 Pro' -Case multi
+    $doc = New-TestImageDoc -Details @($d)
+    $img = $doc.DocumentElement.SelectSingleNode('IMAGE')
+    $expected = [ordered]@{
+        'NAME' = 'Windows 11 Pro'; 'DESCRIPTION' = 'Windows 11 Pro'
+        'DIRCOUNT' = '10'; 'FILECOUNT' = '100'; 'TOTALBYTES' = '5368709120'
+        'WINDOWS/EDITIONID' = 'Professional'; 'WINDOWS/INSTALLATIONTYPE' = 'Client'
+        'WINDOWS/PRODUCTTYPE' = 'WinNT'; 'WINDOWS/ARCH' = '9'
+        'WINDOWS/VERSION/MAJOR' = '10'; 'WINDOWS/VERSION/BUILD' = '26100'
+        'WINDOWS/VERSION/SPLEVEL' = '0'; 'WINDOWS/LANGUAGES/DEFAULT' = 'de-DE'
+    }
+    if ($img.GetAttribute('INDEX') -cne '6') { throw 'wrong image index' }
+    foreach ($key in $expected.Keys) {
+        $n = $img.SelectSingleNode($key)
+        if ($null -eq $n -or $n.InnerText -cne $expected[$key]) { throw "wrong XML value for $key" }
+    }
+    $languages = @($img.SelectNodes('WINDOWS/LANGUAGES/LANGUAGE') | ForEach-Object { $_.InnerText })
+    if (($languages -join ',') -cne 'en-US,de-DE,fr-FR') { throw 'wrong language list' }
+}
+
+Test-Case 'architecture names and numeric codes normalize consistently' {
+    $pairs = @{ 'x86' = '0'; 'amd64' = '9'; 'x64' = '9'; 'x86_64' = '9'; 'ARM64' = '12'; '09' = '9' }
+    foreach ($key in $pairs.Keys) {
+        if ((ConvertTo-ImageArchitecture -Value $key) -cne $pairs[$key]) { throw "wrong architecture for $key" }
+    }
+    if ((ConvertTo-ImageArchitecture -Value ([int]0)) -cne '0') { throw 'x86 numeric code lost' }
+    $a = @{ 'WINDOWS/ARCH' = 'amd64'; 'TOTALBYTES' = '05368709120' }
+    $x = ConvertFrom-WimXmlText '<WIM><IMAGE INDEX="1"/></WIM>'
+    Add-NormalizedWimNumbers -Fields $a -Image $x.DocumentElement.SelectSingleNode('IMAGE')
+    if ($a['WINDOWS/ARCH'] -cne '9' -or $a['TOTALBYTES'] -cne '5368709120') { throw 'trim fields were not normalized' }
+}
+
+foreach ($caseInfo in @(
+    @('range', 'Languages=[en-US], DefaultLanguageIndex=3'),
+    @('empty', 'Languages=[], DefaultLanguageIndex=0'),
+    @('missing', 'Languages=[en-US], DefaultLanguageIndex=<missing>')
+)) {
+    $languageCase = $caseInfo[0]
+    $expectedError = $caseInfo[1]
+    Test-Case "language metadata case '$languageCase' throws a clear error" {
+        $d = New-MockDetailImage -Index 6 -Name 'Windows 11 Pro' -Case $languageCase
+        $message = ''
+        try { $null = New-TestImageDoc -Details @($d) } catch { $message = $_.Exception.Message }
+        $expected = "Install image index 6 ('Windows 11 Pro') reported invalid language metadata: $expectedError."
+        if ($message -cne $expected) { throw "expected '$expected', got '$message'" }
+    }
+}
+
+Test-Case 'invalid and negative language indexes and missing properties fail clearly' {
+    foreach ($badIndex in @(-1, $null, '0', $false, 0.5)) {
+        $d = New-MockDetailImage -Index 6 -Name 'Windows 11 Pro'
+        $d.DefaultLanguageIndex = $badIndex
+        $message = ''
+        try { $null = Get-ImageDefaultLanguage -InputObject $d -Context " index 6 ('Windows 11 Pro')" }
+        catch { $message = $_.Exception.Message }
+        if ($message -notlike '*reported invalid language metadata*') { throw "index '$badIndex' was accepted or gave '$message'" }
+    }
+    $basic = New-MockBasicImage -Index 6 -Name 'Windows 11 Pro'
+    if ($null -ne (Get-ImageProp $basic 'DefaultLanguageIndex')) { throw 'optional missing property was not null' }
+    $message = ''
+    try { $null = Get-ImageProp $basic 'Architecture' -Required } catch { $message = $_.Exception.Message }
+    if ($message -notlike "Missing required image property 'Architecture'*") { throw "unexpected missing-property error: $message" }
+}
+
+function Get-DismPropertyGuardErrors {
+    param([Parameter(Mandatory = $true)][string]$Text)
+    $basicAllow = @('ImageIndex', 'ImageName', 'ImageDescription', 'ImageSize')
+    $detailAllow = $basicAllow + @(
+        'ImagePath', 'WIMBoot', 'Architecture', 'Hal', 'Version', 'SPBuild', 'SPLevel',
+        'EditionId', 'InstallationType', 'ProductType', 'ProductSuite', 'SystemRoot',
+        'DirectoryCount', 'FileCount', 'CreatedTime', 'ModifiedTime', 'Languages', 'DefaultLanguageIndex'
+    )
+    $tokens2 = $null; $errors2 = $null
+    $parsed = [System.Management.Automation.Language.Parser]::ParseInput($Text, [ref]$tokens2, [ref]$errors2)
+    $problems = New-Object System.Collections.ArrayList
+    $functions = @($parsed.FindAll({
+        param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-WimXmlDocument'
+    }, $true))
+    if ($functions.Count -ne 1) { return @('Get-WimXmlDocument not found') }
+    $body = $functions[0]
+
+    $accessors = @($body.FindAll({
+        param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Get-ImageProp'
+    }, $true))
+    if ($accessors.Count -eq 0) { [void]$problems.Add('no safe image property reads found') }
+    foreach ($cmd in $accessors) {
+        $elems = @($cmd.CommandElements)
+        if ($elems.Count -lt 3) { [void]$problems.Add("unrecognized property accessor: $($cmd.Extent.Text)"); continue }
+        $object = $elems[1].Extent.Text
+        $property = $elems[2].Extent.Text.Trim([char[]]@([char]39, [char]34))
+        if ($object -eq '$im') {
+            if ($basicAllow -notcontains $property) { [void]$problems.Add("undocumented list-form property: $property") }
+        }
+        elseif ($object -eq '$detail') {
+            if ($detailAllow -notcontains $property) { [void]$problems.Add("undocumented detailed property: $property") }
+        }
+        else { [void]$problems.Add("unrecognized DISM object: $($cmd.Extent.Text)"); }
+    }
+
+    $members = @($parsed.FindAll({
+        param($n) $n -is [System.Management.Automation.Language.MemberExpressionAst]
+    }, $true))
+    foreach ($m in $members) {
+        $object = $m.Expression.Extent.Text
+        if ($object -eq '$detail' -or ($object -eq '$im' -and $m.Extent.StartOffset -ge $body.Extent.StartOffset -and $m.Extent.EndOffset -le $body.Extent.EndOffset)) {
+            [void]$problems.Add("direct DISM property read: $($m.Extent.Text)")
+        }
+    }
+    return @($problems)
+}
+
+Test-Case 'static guard allows only documented DISM properties through safe accessors' {
+    $text = [System.IO.File]::ReadAllText((Resolve-Path -LiteralPath $Builder).Path)
+    $errors = @(Get-DismPropertyGuardErrors -Text $text)
+    if ($errors.Count -gt 0) { throw ($errors -join '; ') }
+    $needle = "Get-ImageProp " + '$detail' + " 'EditionId'"
+    $badText = $text.Replace($needle, ("Get-ImageProp " + '$detail' + " 'DefaultLanguage'"))
+    if (@(Get-DismPropertyGuardErrors -Text $badText).Count -eq 0) { throw 'guard did not detect an undocumented property' }
+    $badText = $text.Replace($needle, ('(' + '$detail.DefaultLanguage' + ')'))
+    if (@(Get-DismPropertyGuardErrors -Text $badText).Count -eq 0) { throw 'guard did not detect a direct property read' }
+}
+
 # Run the complete builder in a child process with Windows DISM cmdlets mocked.
 # The fake PATH hides wimlib so the builder takes the same branch as on Windows.
 $ownTemp = $false
@@ -138,7 +325,7 @@ if (-not $TempDir) {
 }
 $root = Join-Path $TempDir 'version-mock'
 $savedEnv = @{}
-foreach ($key in @('PATH', 'VFIX_TMP', 'VFIX_VERSION', 'VFIX_TRIM_VERSION', 'VFIX_NULL', 'VFIX_TRIM')) {
+foreach ($key in @('PATH', 'VFIX_TMP', 'VFIX_VERSION', 'VFIX_TRIM_VERSION', 'VFIX_NULL', 'VFIX_TRIM', 'VFIX_LANG_CASE', 'VFIX_TRIM_LANG_MISMATCH')) {
     $savedEnv[$key] = [Environment]::GetEnvironmentVariable($key)
 }
 
@@ -224,6 +411,25 @@ exit 42
         $r = Invoke-MockBuild -NullVersion
         if ($r.Code -eq 0 -or (Test-Path -LiteralPath (Join-Path $root 'captured')) -or $r.Log -notlike "*reported an unparseable Version '<null>'*") {
             throw ('missing version was not rejected:' + [Environment]::NewLine + $r.Log)
+        }
+    }
+    Test-Case 'realistic multi-language DISM objects pass mocked -Edition + -DriversPath + -TrimEditions' {
+        $env:VFIX_LANG_CASE = 'multi'
+        $r = Invoke-MockBuild -Version '10.0.26100.1' -TrimVersion '10.0.26100.1' -Trim
+        $env:VFIX_LANG_CASE = ''
+        Assert-Captured $r
+        if ($r.Log -notmatch 'Trim verification passed') { throw ('trim verification did not pass:' + [Environment]::NewLine + $r.Log) }
+        if ($r.Log -notmatch 'Trim: exporting only index 6') { throw 'Export-WindowsImage was not used' }
+        if (-not (Test-Path -LiteralPath (Join-Path $root 'exports.txt'))) { throw 'mocked Export-WindowsImage was not called' }
+    }
+    Test-Case 'mocked Windows trim rejects a changed default language' {
+        $env:VFIX_LANG_CASE = 'multi'
+        $env:VFIX_TRIM_LANG_MISMATCH = '1'
+        $r = Invoke-MockBuild -Version '10.0.26100.1' -TrimVersion '10.0.26100.1' -Trim
+        $env:VFIX_LANG_CASE = ''
+        $env:VFIX_TRIM_LANG_MISMATCH = ''
+        if ($r.Code -eq 0 -or (Test-Path -LiteralPath (Join-Path $root 'captured')) -or $r.Log -notmatch 'WINDOWS/LANGUAGES/DEFAULT differs') {
+            throw ('changed default language was not rejected:' + [Environment]::NewLine + $r.Log)
         }
     }
 }

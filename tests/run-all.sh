@@ -71,6 +71,9 @@ for ((pass = 1; pass <= PASSES; pass++)); do
   run_check "asset-mirror-parity" "$PY_BIN" "$SCRIPT_DIR/check-mirror-parity.py"
   run_check "no-windows-images" "$PY_BIN" "$SCRIPT_DIR/ci/check-no-windows-images.py"
   run_check "license-inventory-unit" "$PYTEST_BIN" -q -rs -p no:cacheprovider -o asyncio_default_fixture_loop_scope=function "$SCRIPT_DIR/ci/test_check_license_inventory.py"
+  run_check "make-report-unit" "$PYTEST_BIN" -q -rs -p no:cacheprovider -o asyncio_default_fixture_loop_scope=function "$SCRIPT_DIR/ci/test_make_report.py"
+  run_check "vm-verdict-unit" "$PYTEST_BIN" -q -rs -p no:cacheprovider -o asyncio_default_fixture_loop_scope=function "$SCRIPT_DIR/ci/test_vm_verdict.py"
+  run_check "detect-setup-screen-unit" "$PYTEST_BIN" -q -rs -p no:cacheprovider -o asyncio_default_fixture_loop_scope=function "$SCRIPT_DIR/ci/test_detect_setup_screen.py"
   run_check "builder-parity-v12" "$PY_BIN" "$SCRIPT_DIR/check-builder-parity-v12.py"
   run_check "drivers-edition-v12" "$SCRIPT_DIR/test-drivers-edition.sh"
 

@@ -1,14 +1,22 @@
 #!/usr/bin/env bash
 # run-vm-install.sh - Hands-off Windows 11 VM install with QEMU + KVM + OVMF Secure Boot + swtpm.
 #
-# Collects periodic screendumps and, after shutdown, mounts the qcow2 NTFS partition read-only
-# via qemu-nbd + ntfs-3g to extract setupcomplete.log, first-logon.log, trust-report.txt,
-# cursor-verification.json, Panther/setupact.log, and Panther/setuperr.log.
-# Supports optional --expect-driver <inf_name> to verify $WinPEDriver$ loading in setupact.log.
+# VM: q35, OVMF_CODE_4M.secboot + OVMF_VARS_4M.ms (Secure Boot), swtpm TPM 2.0,
+# 8 GB RAM, 4 vCPUs, 80 GB thin qcow2 disk (>= 64 GB Windows 11 minimum).
+#
+# Verdict (see vm-verdict.py): PASS only with positive evidence, i.e. setupcomplete.log
+# or first-logon.log extracted from the installed disk, and no timeout. A timeout,
+# missing evidence, or a QEMU error is FAIL and the script exits 1.
+#
+# Diagnostics: periodic screendumps via QMP converted to PNG, a final screendump,
+# and Panther setupact.log/setuperr.log from both \$WINDOWS.~BT\Sources\Panther and
+# Windows\Panther, collected by mounting the qcow2 read-only (qemu-nbd -r + ntfs-3g).
 # Never leaves or copies .iso/.wim/.esd/.swm/.qcow2 files into the artifact output directory.
 
 set -euo pipefail
 IFS=$'\n\t'
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
 ISO_PATH=""
 OUT_DIR=""
@@ -17,7 +25,8 @@ ENGINE="unknown"
 LABEL="kit"
 EXPECT_DRIVER=""
 TIMEOUT_SEC=2400
-DISK_SIZE="40G"
+DISK_SIZE="80G"
+BOOT_KEY_WINDOW_SEC=20
 WORK=""
 SWTPM_PID=""
 QEMU_PID=""
@@ -40,21 +49,22 @@ Options:
 EOF
 }
 
+# shellcheck disable=SC2317  # invoked by the EXIT trap
 cleanup() {
   set +e
   if [[ -n "${MNT_DIR}" ]] && mountpoint -q "${MNT_DIR}" 2>/dev/null; then
-    sudo umount "${MNT_DIR}" 2>/dev/null || true
+    sudo umount "${MNT_DIR}" 2>/dev/null
   fi
   if [[ -n "${NBD_DEV}" ]]; then
-    sudo qemu-nbd --disconnect "${NBD_DEV}" 2>/dev/null || true
+    sudo qemu-nbd --disconnect "${NBD_DEV}" 2>/dev/null
   fi
-  if [[ -n "${QEMU_PID}" ]]; then
-    kill "${QEMU_PID}" 2>/dev/null || true
-    wait "${QEMU_PID}" 2>/dev/null || true
+  if [[ -n "${QEMU_PID}" ]] && kill -0 "${QEMU_PID}" 2>/dev/null; then
+    kill "${QEMU_PID}" 2>/dev/null
+    wait "${QEMU_PID}" 2>/dev/null
   fi
   if [[ -n "${SWTPM_PID}" ]]; then
-    kill "${SWTPM_PID}" 2>/dev/null || true
-    wait "${SWTPM_PID}" 2>/dev/null || true
+    kill "${SWTPM_PID}" 2>/dev/null
+    wait "${SWTPM_PID}" 2>/dev/null
   fi
   if [[ -n "${WORK}" && -d "${WORK}" ]]; then
     rm -rf -- "${WORK}"
@@ -90,6 +100,7 @@ cp -- "${OVMF_SB_VARS}" "${WORK}/OVMF_VARS.fd"
 
 DISK_QCOW2="${WORK}/win11.qcow2"
 qemu-img create -f qcow2 "${DISK_QCOW2}" "${DISK_SIZE}" >/dev/null
+echo "[vm-install:${LABEL}] Disk: thin qcow2 ${DISK_SIZE}"
 
 mkdir -p -- "${WORK}/tpm"
 swtpm socket --tpmstate dir="${WORK}/tpm" \
@@ -101,6 +112,8 @@ sleep 1
 QMP_SOCK="${WORK}/qmp.sock"
 T0="$(date +%s)"
 
+# locking=off lets the harness attach the qcow2 read-only with qemu-nbd while the VM runs,
+# so it can look for completion evidence and stop before the timeout.
 qemu-system-x86_64 \
   -enable-kvm \
   -machine "q35,smm=on" \
@@ -109,52 +122,240 @@ qemu-system-x86_64 \
   -smp 4 \
   -display none \
   -vga std \
-  -no-reboot \
   -global "driver=cfi.pflash01,property=secure,value=on" \
   -drive "if=pflash,format=raw,readonly=on,file=${OVMF_SB_CODE}" \
   -drive "if=pflash,format=raw,file=${WORK}/OVMF_VARS.fd" \
   -chardev "socket,id=chrtpm,path=${WORK}/swtpm.sock" \
   -tpmdev "emulator,id=tpm0,chardev=chrtpm" \
   -device "tpm-tis,tpmdev=tpm0" \
-  -drive "file=${DISK_QCOW2},format=qcow2,if=ide,index=0,media=disk" \
+  -drive "file=${DISK_QCOW2},format=qcow2,if=ide,index=0,media=disk,file.locking=off" \
   -drive "file=${ISO_PATH},format=raw,if=ide,index=2,media=cdrom,readonly=on" \
   -boot order=dc \
   -qmp "unix:${QMP_SOCK},server,nowait" \
   2>"${OUT_DIR}/logs/qemu.stderr.log" &
 QEMU_PID=$!
 
-BOOT_OK=0
-SHOT=0
-DEADLINE=$((T0 + TIMEOUT_SEC))
-while kill -0 "${QEMU_PID}" 2>/dev/null; do
-  NOW="$(date +%s)"
-  if (( NOW >= DEADLINE )); then
-    echo "[vm-install:${LABEL}] Timeout reached (${TIMEOUT_SEC}s); stopping VM"
-    kill "${QEMU_PID}" 2>/dev/null || true
-    break
-  fi
-  sleep 20
-  SHOT=$((SHOT + 1))
-  PPM="${OUT_DIR}/screenshots/shot_$(printf '%03d' "${SHOT}").ppm"
-  python3 - "${QMP_SOCK}" "${PPM}" <<'PY' || true
+# QMP helper: screendump <ppm> | send-key <qcode> | quit
+qmp() {
+  python3 - "${QMP_SOCK}" "$@" <<'PY'
 import json, socket, sys
-sock, ppm = sys.argv[1], sys.argv[2]
+sock = sys.argv[1]
+cmd = sys.argv[2]
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-s.settimeout(3.0)
+s.settimeout(5.0)
 s.connect(sock)
 s.recv(4096)
 s.sendall(b'{"execute":"qmp_capabilities"}\n')
 s.recv(4096)
-s.sendall((json.dumps({"execute": "screendump", "arguments": {"filename": ppm}}) + "\n").encode())
+if cmd == "screendump":
+    msg = {"execute": "screendump", "arguments": {"filename": sys.argv[3]}}
+elif cmd == "send-key":
+    # One or more qcodes sent together as a chord, e.g. send-key alt n
+    msg = {"execute": "send-key", "arguments": {"keys": [{"type": "qcode", "data": k} for k in sys.argv[3:]]}}
+elif cmd == "send-key-seq":
+    # qcodes sent one after another, e.g. send-key-seq tab tab ret
+    for k in sys.argv[3:]:
+        s.sendall((json.dumps({"execute": "send-key", "arguments": {"keys": [{"type": "qcode", "data": k}]}}) + "\n").encode())
+        s.recv(4096)
+    s.close()
+    sys.exit(0)
+elif cmd == "quit":
+    msg = {"execute": "quit"}
+else:
+    sys.exit(2)
+s.sendall((json.dumps(msg) + "\n").encode())
 s.recv(4096)
 s.close()
 PY
-  if [[ -s "${PPM}" ]]; then
-    BOOT_OK=1
+}
+
+to_png() {
+  local src="$1" dst="$2"
+  if command -v ffmpeg >/dev/null 2>&1; then
+    ffmpeg -loglevel error -y -i "${src}" "${dst}" </dev/null && rm -f -- "${src}" && return 0
   fi
+  python3 - "${src}" "${dst}" <<'PY' && rm -f -- "${src}"
+import sys
+from PIL import Image
+Image.open(sys.argv[1]).save(sys.argv[2])
+PY
+}
+
+# Look for completion evidence on the disk while the VM runs (read-only).
+evidence_on_disk() {
+  local found=1 part
+  sudo modprobe nbd max_part=8 2>/dev/null
+  if ! sudo qemu-nbd --read-only --connect=/dev/nbd1 "${DISK_QCOW2}" 2>/dev/null; then
+    return 1
+  fi
+  sleep 1
+  sudo partprobe /dev/nbd1 2>/dev/null
+  for part in /dev/nbd1p*; do
+    [[ -b "${part}" ]] || continue
+    if sudo mount -o ro -t ntfs-3g "${part}" "${MNT_DIR}" 2>/dev/null; then
+      if [[ -f "${MNT_DIR}/Win11MacOS/logs/setupcomplete.log" || -f "${MNT_DIR}/Win11MacOS/logs/first-logon.log" ]]; then
+        found=0
+      fi
+      sudo umount "${MNT_DIR}" 2>/dev/null
+    fi
+    [[ ${found} -eq 0 ]] && break
+  done
+  sudo qemu-nbd --disconnect /dev/nbd1 2>/dev/null
+  return ${found}
+}
+
+MNT_DIR="${WORK}/mnt"
+mkdir -p -- "${MNT_DIR}"
+
+ACTION_LOG="${OUT_DIR}/logs/driver-actions.log"
+DISK_ATTEMPTS=0
+DISK_MAX_ATTEMPTS=8
+DISK_PAGE_SEEN=0
+DISK_PAGE_ADVANCED=0
+DISK_PAGE_STUCK=0
+
+log_action() {
+  printf '%s [vm-install:%s] %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${LABEL}" "$*" | tee -a "${ACTION_LOG}"
+}
+
+screen_of() {  # screen_of <png> -> prints "screen cant_install"
+  python3 "${SCRIPT_DIR}/detect-setup-screen.py" "$1" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("screen","other"), int(bool(d.get("cant_install"))))'
+}
+
+snapshot() {  # snapshot <name> -> writes OUT_DIR/screenshots/<name>.png
+  local ppm="${WORK}/$1.ppm"
+  if qmp screendump "${ppm}" && [[ -s "${ppm}" ]]; then
+    to_png "${ppm}" "${OUT_DIR}/screenshots/$1.png" || log_action "WARN: PNG conversion failed for $1"
+  fi
+}
+
+# Approach (a): when Setup shows "Select location to install Windows 11", select the
+# unallocated Disk 0 and press Next through QMP. Retry-safe: re-screendump after each
+# action and only re-send while the page is still showing, capped at DISK_MAX_ATTEMPTS.
+drive_disk_page() {
+  local png="$1" info screen cant after shot_name
+  [[ -s "${png}" ]] || return 0
+  info="$(screen_of "${png}")"
+  screen="${info%% *}"
+  cant="${info##* }"
+  if [[ "${screen}" == "setup-error" ]]; then
+    log_action "Setup error screen detected in $(basename -- "${png}"); no keys sent"
+    return 0
+  fi
+  if [[ "${DISK_PAGE_SEEN}" -eq 1 && "${DISK_PAGE_ADVANCED}" -eq 0 && "${screen}" != "disk-page" ]]; then
+    DISK_PAGE_ADVANCED=1
+    log_action "Disk page advanced (screen now: ${screen}) after ${DISK_ATTEMPTS} attempt(s)"
+    return 0
+  fi
+  [[ "${screen}" == "disk-page" ]] || return 0
+  DISK_PAGE_SEEN=1
+  if [[ "${cant}" == "1" ]]; then
+    log_action "Disk page shows that Windows can't be installed on this drive ($(basename -- "${png}"))"
+  fi
+  if [[ "${DISK_ATTEMPTS}" -ge "${DISK_MAX_ATTEMPTS}" ]]; then
+    if [[ "${DISK_PAGE_STUCK}" -eq 0 ]]; then
+      DISK_PAGE_STUCK=1
+      log_action "Disk page still showing after ${DISK_ATTEMPTS} attempts; no more keys (FAIL unless install evidence appears)"
+      snapshot "disk-page-stuck"
+    fi
+    return 0
+  fi
+  DISK_ATTEMPTS=$((DISK_ATTEMPTS + 1))
+  case $(( (DISK_ATTEMPTS - 1) % 3 )) in
+    0)
+      log_action "Disk page attempt ${DISK_ATTEMPTS}: select Disk 0 (up ret), then Next (alt-n)"
+      qmp send-key-seq up ret || log_action "WARN: send-key-seq up ret failed"
+      sleep 1
+      qmp send-key alt n || log_action "WARN: send-key alt-n failed"
+      ;;
+    1)
+      log_action "Disk page attempt ${DISK_ATTEMPTS}: select Disk 0 (up), then Next (alt-n)"
+      qmp send-key up || log_action "WARN: send-key up failed"
+      sleep 1
+      qmp send-key alt n || log_action "WARN: send-key alt-n failed"
+      ;;
+    *)
+      log_action "Disk page attempt ${DISK_ATTEMPTS}: tab navigation, then ret"
+      qmp send-key-seq tab tab tab tab ret || log_action "WARN: send-key-seq tab ret failed"
+      ;;
+  esac
+  sleep 8
+  shot_name="disk-attempt-$(printf '%02d' "${DISK_ATTEMPTS}")"
+  snapshot "${shot_name}"
+  if [[ ! -s "${OUT_DIR}/screenshots/${shot_name}.png" ]]; then
+    log_action "After attempt ${DISK_ATTEMPTS}: verification screendump missing; treating disk page as still showing"
+    return 0
+  fi
+  after="$(screen_of "${OUT_DIR}/screenshots/${shot_name}.png")"
+  log_action "After attempt ${DISK_ATTEMPTS}: screen=${after%% *}"
+  if [[ "${after%% *}" != "disk-page" && "${after%% *}" != "setup-error" ]]; then
+    DISK_PAGE_ADVANCED=1
+    log_action "Disk page no longer showing after attempt ${DISK_ATTEMPTS}"
+  elif [[ "${after%% *}" == "setup-error" ]]; then
+    log_action "Setup error screen after disk-page attempt ${DISK_ATTEMPTS}; not treating this as an advance"
+  fi
+}
+
+BOOT_OK=0
+SHOT=0
+TIMED_OUT=0
+EVIDENCE_SEEN=0
+DEADLINE=$((T0 + TIMEOUT_SEC))
+NEXT_SHOT=$((T0 + 20))
+NEXT_EVIDENCE=$((T0 + 300))
+LAST_KEY=0
+
+while kill -0 "${QEMU_PID}" 2>/dev/null; do
+  NOW="$(date +%s)"
+  if (( NOW >= DEADLINE )); then
+    echo "[vm-install:${LABEL}] Timeout reached (${TIMEOUT_SEC}s); stopping VM"
+    TIMED_OUT=1
+    break
+  fi
+
+  # Baseline: the stock Microsoft ISO asks "Press any key to boot from CD or DVD".
+  # Press keys through QMP during the first BOOT_KEY_WINDOW_SEC seconds. The media is not modified.
+  if [[ "${LABEL}" == "baseline" || "${ENGINE}" == "stock" ]] && (( NOW - T0 <= BOOT_KEY_WINDOW_SEC )) && (( NOW - LAST_KEY >= 2 )); then
+    if (( (NOW / 2) % 2 == 0 )); then qmp send-key ret; else qmp send-key spc; fi || echo "[vm-install:${LABEL}] WARN: QMP send-key failed"
+    LAST_KEY=${NOW}
+  fi
+
+  if (( NOW >= NEXT_SHOT )); then
+    SHOT=$((SHOT + 1))
+    PPM="${WORK}/shot_$(printf '%03d' "${SHOT}").ppm"
+    if qmp screendump "${PPM}" && [[ -s "${PPM}" ]]; then
+      BOOT_OK=1
+      to_png "${PPM}" "${OUT_DIR}/screenshots/shot_$(printf '%03d' "${SHOT}").png" || echo "[vm-install:${LABEL}] WARN: PNG conversion failed for shot ${SHOT}"
+    fi
+    NEXT_SHOT=$((NOW + 20))
+    drive_disk_page "${OUT_DIR}/screenshots/shot_$(printf '%03d' "${SHOT}").png"
+  fi
+
+  if (( NOW >= NEXT_EVIDENCE )); then
+    if evidence_on_disk; then
+      echo "[vm-install:${LABEL}] Completion evidence found on disk; stopping VM"
+      EVIDENCE_SEEN=1
+      break
+    fi
+    NEXT_EVIDENCE=$((NOW + 60))
+  fi
+  sleep 1
 done
-wait "${QEMU_PID}" 2>/dev/null || true
+
+# Final screendump before stopping.
+if kill -0 "${QEMU_PID}" 2>/dev/null; then
+  FINAL_PPM="${WORK}/shot_final.ppm"
+  if qmp screendump "${FINAL_PPM}" && [[ -s "${FINAL_PPM}" ]]; then
+    to_png "${FINAL_PPM}" "${OUT_DIR}/screenshots/shot_final.png" || echo "[vm-install:${LABEL}] WARN: PNG conversion failed for final shot"
+  fi
+  qmp quit || kill "${QEMU_PID}" 2>/dev/null
+fi
+
+QEMU_EXIT=0
+wait "${QEMU_PID}" || QEMU_EXIT=$?
 QEMU_PID=""
+# 0 = clean exit/quit. 143 = SIGTERM. Anything else is a QEMU error.
+if [[ ${QEMU_EXIT} -eq 143 ]]; then QEMU_EXIT=0; fi
 
 T1="$(date +%s)"
 DURATION=$((T1 - T0))
@@ -165,16 +366,27 @@ SETUPERR_LINES=0
 SETUP_OK=0
 DRIVER_EVIDENCE=0
 
-sudo modprobe nbd max_part=8 || true
+sudo modprobe nbd max_part=8
 NBD_DEV="/dev/nbd0"
 sudo qemu-nbd --read-only --connect="${NBD_DEV}" "${DISK_QCOW2}"
 sleep 2
-MNT_DIR="${WORK}/mnt"
-mkdir -p -- "${MNT_DIR}"
+sudo partprobe "${NBD_DEV}" 2>/dev/null
+
+copy_if() {  # copy_if <src> <dest-name>
+  if sudo test -f "$1"; then
+    sudo cp -- "$1" "${OUT_DIR}/logs/$2"
+    sudo chmod a+r "${OUT_DIR}/logs/$2"
+    return 0
+  fi
+  return 1
+}
 
 for part in "${NBD_DEV}p"*; do
   [[ -b "${part}" ]] || continue
   if sudo mount -o ro -t ntfs-3g "${part}" "${MNT_DIR}" 2>/dev/null; then
+    # WinPE / Setup staging logs (present while Setup is running or if left behind).
+    copy_if "${MNT_DIR}/\$WINDOWS.~BT/Sources/Panther/setupact.log" "winpe-setupact.log" || true
+    copy_if "${MNT_DIR}/\$WINDOWS.~BT/Sources/Panther/setuperr.log" "winpe-setuperr.log" || true
     if [[ -d "${MNT_DIR}/Windows" ]]; then
       SETUP_OK=1
       for rel in \
@@ -183,45 +395,66 @@ for part in "${NBD_DEV}p"*; do
         "Win11MacOS/logs/trust-report.txt" \
         "Win11MacOS/logs/cursor-verification.json" \
         "Windows/Panther/setupact.log" \
-        "Windows/Panther/setuperr.log"; do
-        if [[ -f "${MNT_DIR}/${rel}" ]]; then
-          cp -- "${MNT_DIR}/${rel}" "${OUT_DIR}/logs/$(basename -- "${rel}")"
-        fi
+        "Windows/Panther/setuperr.log" \
+        "Windows/Panther/UnattendGC/setupact.log"; do
+        copy_if "${MNT_DIR}/${rel}" "$(basename -- "${rel}")" || true
       done
       [[ -f "${OUT_DIR}/logs/setupcomplete.log" ]] && SETUPCOMPLETE_OK=1
       [[ -f "${OUT_DIR}/logs/first-logon.log" ]] && FIRSTLOGON_OK=1
       if [[ -f "${OUT_DIR}/logs/setuperr.log" ]]; then
         SETUPERR_LINES="$(wc -l < "${OUT_DIR}/logs/setuperr.log" | tr -d ' ')"
       fi
-      if [[ -n "${EXPECT_DRIVER}" && -f "${OUT_DIR}/logs/setupact.log" ]]; then
-        if grep -qiF "${EXPECT_DRIVER}" "${OUT_DIR}/logs/setupact.log"; then
-          DRIVER_EVIDENCE=1
-        fi
+      if [[ -n "${EXPECT_DRIVER}" ]]; then
+        for f in "${OUT_DIR}/logs/setupact.log" "${OUT_DIR}/logs/winpe-setupact.log"; do
+          if [[ -f "${f}" ]] && grep -qiF "${EXPECT_DRIVER}" "${f}"; then
+            DRIVER_EVIDENCE=1
+          fi
+        done
       fi
-      sudo umount "${MNT_DIR}" || true
-      break
     fi
-    sudo umount "${MNT_DIR}" || true
+    sudo umount "${MNT_DIR}"
   fi
 done
 
-sudo qemu-nbd --disconnect "${NBD_DEV}" || true
+sudo qemu-nbd --disconnect "${NBD_DEV}"
 NBD_DEV=""
 
+VERDICT_JSON="${WORK}/verdict.json"
+VERDICT_RC=0
+python3 "${SCRIPT_DIR}/vm-verdict.py" \
+  --timed-out "${TIMED_OUT}" \
+  --qemu-exit "${QEMU_EXIT}" \
+  --setupcomplete "${SETUPCOMPLETE_OK}" \
+  --first-logon "${FIRSTLOGON_OK}" \
+  --expected-driver "${EXPECT_DRIVER}" \
+  --driver-evidence "${DRIVER_EVIDENCE}" \
+  --json-out "${VERDICT_JSON}" >/dev/null || VERDICT_RC=$?
+
 mkdir -p -- "$(dirname -- "${JSON_OUT}")"
-python3 - "${JSON_OUT}" "${LABEL}" "${ENGINE}" "${BOOT_OK}" "${SETUP_OK}" "${DURATION}" "${SHOT}" "${SETUPCOMPLETE_OK}" "${FIRSTLOGON_OK}" "${SETUPERR_LINES}" "${EXPECT_DRIVER}" "${DRIVER_EVIDENCE}" <<'PY'
+python3 - "${JSON_OUT}" "${VERDICT_JSON}" "${LABEL}" "${ENGINE}" "${BOOT_OK}" "${SETUP_OK}" "${DURATION}" "${SHOT}" "${SETUPCOMPLETE_OK}" "${FIRSTLOGON_OK}" "${SETUPERR_LINES}" "${EXPECT_DRIVER}" "${DRIVER_EVIDENCE}" "${TIMED_OUT}" "${QEMU_EXIT}" "${EVIDENCE_SEEN}" "${DISK_SIZE}" "${DISK_PAGE_SEEN}" "${DISK_PAGE_ADVANCED}" "${DISK_PAGE_STUCK}" "${DISK_ATTEMPTS}" <<'PY'
 import json, sys, time
-out, label, engine, boot_ok, setup_ok, dur, shots, sc_ok, fl_ok, err_lines, exp_drv, drv_ev = sys.argv[1:13]
-ok = bool(int(boot_ok)) and bool(int(setup_ok))
-if exp_drv and not int(drv_ev):
-    ok = False
+(out, verdict_path, label, engine, boot_ok, setup_ok, dur, shots, sc_ok, fl_ok,
+ err_lines, exp_drv, drv_ev, timed_out, qemu_exit, evidence_seen, disk,
+ disk_seen, disk_adv, disk_stuck, disk_attempts) = sys.argv[1:22]
+verdict = json.loads(open(verdict_path, encoding="utf-8").read())
+shots_dir = None
 data = {
     "suite": f"vm-install-{label}",
     "label": label,
     "engine": engine,
-    "status": "pass" if ok else "fail",
+    "status": verdict["status"],
+    "reasons": verdict["reasons"],
     "boot_ok": bool(int(boot_ok)),
     "setup_ok": bool(int(setup_ok)),
+    "timed_out": bool(int(timed_out)),
+    "qemu_exit": int(qemu_exit),
+    "evidence_seen_while_running": bool(int(evidence_seen)),
+    "disk_size": disk,
+    "disk_page_seen": bool(int(disk_seen)),
+    "disk_page_advanced": bool(int(disk_adv)),
+    "disk_page_stuck": bool(int(disk_stuck)),
+    "disk_page_attempts": int(disk_attempts),
+    "answer_file": "stock-kit-autounattend",
     "duration_sec": int(dur),
     "screenshots": int(shots),
     "setupcomplete_log_present": bool(int(sc_ok)),
@@ -233,6 +466,13 @@ data = {
 }
 with open(out, "w", encoding="utf-8") as f:
     json.dump(data, f, indent=2)
+    f.write("\n")
 PY
 
-echo "[vm-install:${LABEL}] Done in ${DURATION}s (boot_ok=${BOOT_OK}, setup_ok=${SETUP_OK}, shots=${SHOT}, driver_ev=${DRIVER_EVIDENCE})"
+STATUS="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["status"])' "${JSON_OUT}")"
+echo "[vm-install:${LABEL}] Done in ${DURATION}s status=${STATUS} (boot_ok=${BOOT_OK}, setup_ok=${SETUP_OK}, timed_out=${TIMED_OUT}, setupcomplete=${SETUPCOMPLETE_OK}, first_logon=${FIRSTLOGON_OK}, shots=${SHOT}, driver_ev=${DRIVER_EVIDENCE})"
+
+if [[ "${STATUS}" != "pass" || "${VERDICT_RC}" -ne 0 ]]; then
+  exit 1
+fi
+exit 0

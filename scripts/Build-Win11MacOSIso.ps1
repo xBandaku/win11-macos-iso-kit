@@ -726,6 +726,113 @@ function Add-NormalizedWimVersion {
     $Fields[$rootKey] = (ConvertTo-ImageVersion -Value $raw -Index $index -Name $name).ToString()
 }
 
+function Get-ImageProp {
+    # Safe access to DISM image objects under StrictMode.
+    param(
+        [AllowNull()][object]$InputObject,
+        [Parameter(Mandatory = $true)][string]$Name,
+        [switch]$Required,
+        [string]$Context = ''
+    )
+    $prop = $null
+    if ($null -ne $InputObject) { $prop = $InputObject.PSObject.Properties[$Name] }
+    if ($null -eq $prop) {
+        if ($Required) { throw "Missing required image property '$Name'$Context." }
+        return $null
+    }
+    if ($prop.Value -is [System.Array]) { return ,$prop.Value }
+    return $prop.Value
+}
+
+function Format-ImageRawValue {
+    param([AllowNull()][object]$Value)
+    if ($null -eq $Value) { return '<null>' }
+    if ($Value -is [System.Array]) {
+        $items = @(foreach ($item in $Value) {
+            if ($null -eq $item) { '<null>' } else { [string]$item }
+        })
+        return '[' + ($items -join ', ') + ']'
+    }
+    return [string]$Value
+}
+
+function ConvertTo-ImageUInt64 {
+    param([AllowNull()][object]$Value, [string]$Field, [string]$Context = '')
+    if ($null -eq $Value -or [string]$Value -eq '') { return $null }
+    $text = ''
+    if ($Value -is [System.Enum]) {
+        $text = [System.Convert]::ToString($Value, [System.Globalization.CultureInfo]::InvariantCulture)
+        try { $text = [System.Convert]::ToUInt64($Value).ToString([System.Globalization.CultureInfo]::InvariantCulture) }
+        catch { throw "Invalid $Field value '$(Format-ImageRawValue $Value)'$Context." }
+    }
+    elseif ($Value -is [string]) { $text = $Value.Trim() }
+    elseif ($Value -is [byte] -or $Value -is [uint16] -or $Value -is [uint32] -or $Value -is [uint64] -or
+            $Value -is [sbyte] -or $Value -is [int16] -or $Value -is [int32] -or $Value -is [int64]) {
+        $text = [System.Convert]::ToString($Value, [System.Globalization.CultureInfo]::InvariantCulture)
+    }
+    $number = [uint64]0
+    if ($text -notmatch '^[0-9]+$' -or -not [uint64]::TryParse($text, [System.Globalization.NumberStyles]::None, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$number)) {
+        throw "Invalid $Field value '$(Format-ImageRawValue $Value)'$Context; expected a non-negative integer."
+    }
+    return $number.ToString([System.Globalization.CultureInfo]::InvariantCulture)
+}
+
+function ConvertTo-ImageArchitecture {
+    # WIM WINDOWS/ARCH and DISM Architecture use the same numeric codes.
+    param([AllowNull()][object]$Value, [string]$Context = '')
+    if ($null -eq $Value -or [string]$Value -eq '') { return $null }
+    if ($Value -is [string]) {
+        switch ($Value.Trim().ToLowerInvariant()) {
+            'x86' { return '0' }
+            'arm' { return '5' }
+            'ia64' { return '6' }
+            { $_ -in @('amd64', 'x64', 'x86_64') } { return '9' }
+            'arm64' { return '12' }
+        }
+    }
+    return (ConvertTo-ImageUInt64 -Value $Value -Field 'Architecture' -Context $Context)
+}
+
+function Get-ImageDefaultLanguage {
+    # DefaultLanguageIndex is required even when there is only one language.
+    # No fallback is used, so an unexpected provider shape fails instead of guessing.
+    param([AllowNull()][object]$InputObject, [string]$Context = '')
+    $languages = Get-ImageProp $InputObject 'Languages'
+    $index = Get-ImageProp $InputObject 'DefaultLanguageIndex'
+    $indexText = Format-ImageRawValue $index
+    if ($null -ne $InputObject -and $null -eq $InputObject.PSObject.Properties['DefaultLanguageIndex']) {
+        $indexText = '<missing>'
+    }
+    $errorText = "Install image$Context reported invalid language metadata: Languages=$(Format-ImageRawValue $languages), DefaultLanguageIndex=$indexText."
+    if ($null -eq $languages -or $languages -is [string] -or -not ($languages -is [System.Collections.IEnumerable])) {
+        throw $errorText
+    }
+    $list = @($languages)
+    if ($list.Count -eq 0) { throw $errorText }
+    foreach ($language in $list) {
+        if ($language -isnot [string] -or [string]::IsNullOrWhiteSpace($language)) { throw $errorText }
+    }
+    $integral = $index -is [byte] -or $index -is [sbyte] -or $index -is [int16] -or $index -is [uint16] -or
+                $index -is [int32] -or $index -is [uint32] -or $index -is [int64] -or $index -is [uint64]
+    if (-not $integral) { throw $errorText }
+    if ($index -lt 0 -or [decimal]$index -ge $list.Count) { throw $errorText }
+    return [string]$list[[int]$index]
+}
+
+function Add-NormalizedWimNumbers {
+    # Normalize architecture and byte/file counts for both DISM-derived and wimlib XML.
+    param([hashtable]$Fields, [System.Xml.XmlElement]$Image)
+    $context = " for image index $($Image.GetAttribute('INDEX'))"
+    foreach ($key in @('DIRCOUNT', 'FILECOUNT', 'TOTALBYTES', 'HARDLINKBYTES', 'WINDOWS/VERSION/SPLEVEL')) {
+        if ($Fields.ContainsKey($key) -and $Fields[$key] -ne '') {
+            $Fields[$key] = ConvertTo-ImageUInt64 -Value $Fields[$key] -Field $key -Context $context
+        }
+    }
+    if ($Fields.ContainsKey('WINDOWS/ARCH') -and $Fields['WINDOWS/ARCH'] -ne '') {
+        $Fields['WINDOWS/ARCH'] = ConvertTo-ImageArchitecture -Value $Fields['WINDOWS/ARCH'] -Context $context
+    }
+}
+
 function Get-WimXmlDocument {
     # Returns the WIM XML metadata (all images, or one image when -Index is given).
     param([string]$Path, [int]$Index = 0)
@@ -758,10 +865,22 @@ function Get-WimXmlDocument {
         [void]$doc.AppendChild($root)
         $imgs = @(Get-WindowsImage -ImagePath $Path -ErrorAction Stop)
         foreach ($im in $imgs) {
-            if ($Index -gt 0 -and [int]$im.ImageIndex -ne $Index) { continue }
-            $detail = Get-WindowsImage -ImagePath $Path -Index ([int]$im.ImageIndex) -ErrorAction Stop
+            # The list form returns BasicImageInfoObject; read only its basic fields.
+            $basicIndex = ConvertTo-ImageUInt64 -Value (Get-ImageProp $im 'ImageIndex' -Required -Context ' on image list entry') -Field 'ImageIndex'
+            if ($null -eq $basicIndex -or $basicIndex -eq '0' -or [uint64]$basicIndex -gt [uint32]::MaxValue) {
+                throw "Invalid image list ImageIndex '$(Format-ImageRawValue (Get-ImageProp $im 'ImageIndex'))'."
+            }
+            $selectedIndex = [uint32]$basicIndex
+            if ($Index -gt 0 -and $selectedIndex -ne $Index) { continue }
+            $detail = Get-WindowsImage -ImagePath $Path -Index $selectedIndex -ErrorAction Stop
+            $imageName = Get-ImageProp $detail 'ImageName'
+            $context = " for image index $selectedIndex ('$(Format-ImageRawValue $imageName)')"
+            $detailIndex = ConvertTo-ImageUInt64 -Value (Get-ImageProp $detail 'ImageIndex' -Required -Context $context) -Field 'ImageIndex' -Context $context
+            if ($detailIndex -ne $basicIndex) {
+                throw "Install image$context returned mismatched ImageIndex '$(Format-ImageRawValue $detailIndex)'."
+            }
             $imgEl = $doc.CreateElement('IMAGE')
-            $imgEl.SetAttribute('INDEX', [string]$detail.ImageIndex)
+            $imgEl.SetAttribute('INDEX', $detailIndex)
             [void]$root.AppendChild($imgEl)
             $add = {
                 param($parent, $name, $value)
@@ -771,31 +890,33 @@ function Get-WimXmlDocument {
                     [void]$parent.AppendChild($el)
                 }
             }
-            & $add $imgEl 'NAME' $detail.ImageName
-            & $add $imgEl 'DESCRIPTION' $detail.ImageDescription
-            & $add $imgEl 'DIRCOUNT' $detail.DirectoryCount
-            & $add $imgEl 'FILECOUNT' $detail.FileCount
-            & $add $imgEl 'TOTALBYTES' $detail.ImageSize
+            & $add $imgEl 'NAME' (Get-ImageProp $detail 'ImageName' -Required -Context $context)
+            & $add $imgEl 'DESCRIPTION' (Get-ImageProp $detail 'ImageDescription' -Required -Context $context)
+            & $add $imgEl 'DIRCOUNT' (ConvertTo-ImageUInt64 -Value (Get-ImageProp $detail 'DirectoryCount' -Required -Context $context) -Field 'DirectoryCount' -Context $context)
+            & $add $imgEl 'FILECOUNT' (ConvertTo-ImageUInt64 -Value (Get-ImageProp $detail 'FileCount' -Required -Context $context) -Field 'FileCount' -Context $context)
+            & $add $imgEl 'TOTALBYTES' (ConvertTo-ImageUInt64 -Value (Get-ImageProp $detail 'ImageSize' -Required -Context $context) -Field 'ImageSize' -Context $context)
             $win = $doc.CreateElement('WINDOWS')
             [void]$imgEl.AppendChild($win)
-            & $add $win 'EDITIONID' $detail.EditionId
-            & $add $win 'INSTALLATIONTYPE' $detail.InstallationType
-            & $add $win 'PRODUCTTYPE' $detail.ProductType
-            & $add $win 'ARCH' $detail.Architecture
+            & $add $win 'EDITIONID' (Get-ImageProp $detail 'EditionId' -Required -Context $context)
+            & $add $win 'INSTALLATIONTYPE' (Get-ImageProp $detail 'InstallationType' -Required -Context $context)
+            & $add $win 'PRODUCTTYPE' (Get-ImageProp $detail 'ProductType' -Required -Context $context)
+            & $add $win 'ARCH' (ConvertTo-ImageArchitecture -Value (Get-ImageProp $detail 'Architecture' -Required -Context $context) -Context $context)
             $ver = $doc.CreateElement('VERSION')
             [void]$win.AppendChild($ver)
-            $versionProperty = $detail.PSObject.Properties['Version']
-            $rawVersion = $null
-            if ($null -ne $versionProperty) { $rawVersion = $versionProperty.Value }
-            $imageVersion = ConvertTo-ImageVersion -Value $rawVersion -Index $im.ImageIndex -Name ([string]$detail.ImageName)
+            $rawVersion = Get-ImageProp $detail 'Version'
+            $imageVersion = ConvertTo-ImageVersion -Value $rawVersion -Index $selectedIndex -Name ([string]$imageName)
             & $add $ver 'MAJOR' $imageVersion.Major
             & $add $ver 'MINOR' $imageVersion.Minor
             & $add $ver 'BUILD' $imageVersion.Build
             & $add $ver 'SPBUILD' $imageVersion.Revision
+            & $add $ver 'SPLEVEL' (ConvertTo-ImageUInt64 -Value (Get-ImageProp $detail 'SPLevel') -Field 'SPLevel' -Context $context)
+            $languageContext = " index $selectedIndex ('$(Format-ImageRawValue $imageName)')"
+            $defaultLanguage = Get-ImageDefaultLanguage -InputObject $detail -Context $languageContext
             $langs = $doc.CreateElement('LANGUAGES')
             [void]$win.AppendChild($langs)
-            foreach ($l in @($detail.Languages)) { & $add $langs 'LANGUAGE' $l }
-            & $add $langs 'DEFAULT' $detail.DefaultLanguage
+            $imageLanguages = Get-ImageProp $detail 'Languages' -Required -Context $context
+            foreach ($l in $imageLanguages) { & $add $langs 'LANGUAGE' $l }
+            & $add $langs 'DEFAULT' $defaultLanguage
         }
         return $doc
     }
@@ -934,6 +1055,11 @@ function Test-TrimmedImage {
     $b = Get-WimMetadataFields -Image $dstImgs[0].Node
     Add-NormalizedWimVersion -Fields $a -Image $srcImgs[0].Node
     Add-NormalizedWimVersion -Fields $b -Image $dstImgs[0].Node
+    # Both sides are read by the same provider (wimlib if present, otherwise DISM).
+    # Compare only fields that the active provider supplies identically on both sides;
+    # additional provider-specific fields are still checked if either side contains them.
+    Add-NormalizedWimNumbers -Fields $a -Image $srcImgs[0].Node
+    Add-NormalizedWimNumbers -Fields $b -Image $dstImgs[0].Node
     $keys = @(@($a.Keys) + @($b.Keys) | Sort-Object -Unique)
     foreach ($k in $keys) {
         $va = if ($a.ContainsKey($k)) { $a[$k] } else { '(absent)' }
