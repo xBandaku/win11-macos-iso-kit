@@ -28,14 +28,17 @@ jobs:
 
     steps:
       - name: Checkout repository
+        id: checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Python
+        id: setup_python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
       - name: Install pytest
+        id: pytest
         shell: powershell
         run: |
           python -m pip install --upgrade pip
@@ -202,7 +205,7 @@ jobs:
 
       - name: Build with oscdimg against the real eval ISO (standard, -Edition, -TrimEditions, -DriversPath)
         id: oscdimg_build
-        if: ${{ env.REAL_IMAGE_COVERAGE == 'available' }}
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.guard.outcome == 'success' && steps.adk.outcome == 'success' && steps.eval_iso.outcome == 'success' && env.REAL_IMAGE_COVERAGE == 'available' }}
         shell: powershell
         run: |
           if (-not $env:INPUT_ISO -or -not (Test-Path -LiteralPath $env:INPUT_ISO)) {
@@ -215,6 +218,7 @@ jobs:
 
       - name: Real install and uninstall round-trip (Windows PowerShell 5.1)
         id: roundtrip
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.guard.outcome == 'success' }}
         shell: powershell
         run: |
           & .\tests\ci\Test-WindowsInstallUninstallRoundtrip.ps1 `
@@ -223,12 +227,14 @@ jobs:
 
       - name: Run tests/windows_vm elevated (Admin / High integrity)
         id: pytest_elevated
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.guard.outcome == 'success' && steps.setup_python.outcome == 'success' && steps.pytest.outcome == 'success' }}
         shell: powershell
         run: |
           python -m pytest -q -rs tests/windows_vm
 
       - name: Run tests/windows_vm unelevated (Standard user / Medium integrity)
         id: pytest_unelevated
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.guard.outcome == 'success' && steps.setup_python.outcome == 'success' && steps.pytest.outcome == 'success' }}
         shell: powershell
         run: |
           $py = (Get-Command python).Source

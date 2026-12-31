@@ -295,6 +295,23 @@ if [[ -n "${PWSH_BIN}" ]]; then
   fi
 fi
 
+# ---- trim export splat binding and dism.exe fallback
+if [[ -n "${PWSH_BIN}" ]]; then
+  export_rc=0
+  "${PWSH_BIN}" -NoLogo -NoProfile -NonInteractive -File "${SCRIPT_DIR}/ps/test-export-trimmed-image.ps1" -Builder "${BUILD_PS1}" -TempDir "${TMP}/export-trim" > "${TMP}/export-trim.log" 2>&1 || export_rc=$?
+  export_checks=0
+  while IFS= read -r line; do
+    case "${line}" in
+      '[v12] PASS: '*) ok "${line#\[v12\] PASS: }"; export_checks=$((export_checks + 1)) ;;
+      '[v12] FAIL: '*) bad "${line#\[v12\] FAIL: }"; export_checks=$((export_checks + 1)) ;;
+      *) printf '%s\n' "${line}" ;;
+    esac
+  done < "${TMP}/export-trim.log"
+  if [[ "${export_checks}" -eq 0 ]] || { [[ "${export_rc}" -ne 0 ]] && ! grep -q '^\[v12\] FAIL:' "${TMP}/export-trim.log"; }; then
+    bad "export trim tests did not complete (exit ${export_rc})"
+  fi
+fi
+
 # ---- path traversal in the drivers path argument (bash and ps treat it as a literal path)
 # A '..' component inside the folder cannot be produced by the filesystem; the scanners still
 # reject any relative component equal to '..'. Check the source contains that guard.

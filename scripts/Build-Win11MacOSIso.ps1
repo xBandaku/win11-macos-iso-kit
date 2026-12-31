@@ -1236,7 +1236,7 @@ function Get-MountedImageEntries {
                 else { $entries[$rel] = ('file {0} {1}' -f $item.Length, (Get-Sha256 $item.FullName)) }
             }
         }
-        finally { Dismount-WindowsImage -Path $dir -ErrorAction SilentlyContinue | Out-Null }
+        finally { Dismount-WindowsImage -Path $dir -Discard -ErrorAction SilentlyContinue | Out-Null }
     }
     finally { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue }
     return $entries
@@ -1303,6 +1303,148 @@ function Test-WimSolid {
     return ([System.IO.Path]::GetExtension($Path) -ieq '.esd')
 }
 
+function Get-ExportWindowsImageSplat {
+    # Build the Export-WindowsImage argument splat from non-empty values only.
+    # Exactly one source selector is kept: SourceIndex when it is a positive index,
+    # otherwise SourceName. CompressionType is included only when it is one of the
+    # values the cmdlet accepts: max, maximum, fast, none. The cmdlet does not
+    # support recovery compression; ESD/solid exports use dism.exe /Compress:recovery.
+    param(
+        [AllowNull()][AllowEmptyString()][string]$SourceImagePath,
+        [AllowNull()][object]$SourceIndex,
+        [AllowNull()][AllowEmptyString()][string]$SourceName,
+        [AllowNull()][AllowEmptyString()][string]$DestinationImagePath,
+        [AllowNull()][AllowEmptyString()][string]$CompressionType
+    )
+    $params = @{}
+    if (-not [string]::IsNullOrWhiteSpace($SourceImagePath)) {
+        $params['SourceImagePath'] = $SourceImagePath
+    }
+    $hasIndex = $false
+    if ($null -ne $SourceIndex -and "$SourceIndex".Trim() -ne '') {
+        $parsed = [uint32]0
+        if ([uint32]::TryParse("$SourceIndex".Trim(), [ref]$parsed) -and $parsed -ge 1) {
+            $params['SourceIndex'] = $parsed
+            $hasIndex = $true
+        }
+    }
+    if (-not $hasIndex -and -not [string]::IsNullOrWhiteSpace($SourceName)) {
+        $params['SourceName'] = $SourceName
+    }
+    if (-not [string]::IsNullOrWhiteSpace($DestinationImagePath)) {
+        $params['DestinationImagePath'] = $DestinationImagePath
+    }
+    if (-not [string]::IsNullOrWhiteSpace($CompressionType)) {
+        $compression = $CompressionType.Trim().ToLowerInvariant()
+        if (@('max', 'maximum', 'fast', 'none') -contains $compression) {
+            $params['CompressionType'] = $compression
+        }
+    }
+    $params['ErrorAction'] = 'Stop'
+    return $params
+}
+
+function Format-ExportWindowsImageSplat {
+    param([hashtable]$Parameters)
+    $parts = foreach ($key in @($Parameters.Keys | Sort-Object)) {
+        '{0}={1}' -f $key, $Parameters[$key]
+    }
+    return ($parts -join '; ')
+}
+
+function Invoke-DismExportImage {
+    # dism.exe /Export-Image. Recovery compression is supported here, unlike Export-WindowsImage.
+    param(
+        [string]$Source,
+        [int]$Index,
+        [string]$Destination,
+        [ValidateSet('none', 'fast', 'max', 'recovery')][string]$Compress
+    )
+    $dism = Find-OnPath 'dism'
+    if (-not $dism) { return $false }
+    if (Test-Path -LiteralPath $Destination) { Remove-Item -LiteralPath $Destination -Force }
+    $arguments = @(
+        '/Export-Image',
+        "/SourceImageFile:$Source",
+        "/SourceIndex:$Index",
+        "/DestinationImageFile:$Destination",
+        "/Compress:$Compress"
+    )
+    Write-Verbose ("dism.exe arguments: {0}" -f ($arguments -join ' '))
+    $result = Invoke-Native -Exe $dism -Arguments $arguments
+    if ($result.Code -ne 0) {
+        if (Test-Path -LiteralPath $Destination) { Remove-Item -LiteralPath $Destination -Force -ErrorAction SilentlyContinue }
+        throw ("dism.exe /Export-Image failed with exit code {0}: {1}" -f $result.Code, $result.Text)
+    }
+    return $true
+}
+
+function Get-WimCompression {
+    # Same provider order as trim verification and the wim-dump: wimlib first.
+    # Get-WindowsImage does not report the compression type, so without wimlib
+    # read the compression flags from the WIM header (offset 16, little-endian).
+    param([string]$Path)
+    $wimlib = Find-Wimlib
+    if ($wimlib) {
+        try {
+            $r = Invoke-Native -Exe $wimlib -Arguments @('info', $Path)
+            if ($r.Code -eq 0) {
+                foreach ($line in ($r.Text -split "`n")) {
+                    if ($line -match '^Compression:\s*(.+?)\s*$') { return $Matches[1].Trim() }
+                }
+            }
+        }
+        catch { Write-Verbose ("wimlib could not read the compression of {0}: {1}" -f $Path, $_.Exception.Message) }
+    }
+    try {
+        $header = New-Object byte[] 20
+        $count = 0
+        $stream = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+        try {
+            while ($count -lt $header.Length) {
+                $n = $stream.Read($header, $count, $header.Length - $count)
+                if ($n -le 0) { break }
+                $count += $n
+            }
+        }
+        finally { $stream.Dispose() }
+        if ($count -lt 20) { return '' }
+        if ([System.Text.Encoding]::ASCII.GetString($header, 0, 5) -cne 'MSWIM') { return '' }
+        if ($header[5] -ne 0 -or $header[6] -ne 0 -or $header[7] -ne 0) { return '' }
+        $flags = [long]$header[16] + ([long]$header[17] * 256) + ([long]$header[18] * 65536) + ([long]$header[19] * 16777216)
+        if (($flags -band 0x2) -eq 0) { return 'None' }
+        switch ($flags -band 0xF0000) {
+            0x20000 { return 'XPRESS' }
+            0x40000 { return 'LZX' }
+            0x80000 { return 'LZMS' }
+            default { return 'unknown header flags' }
+        }
+    }
+    catch {
+        Write-Verbose ("Could not read the WIM header of {0}: {1}" -f $Path, $_.Exception.Message)
+        return ''
+    }
+}
+
+function ConvertTo-ExportCompression {
+    param(
+        [AllowNull()][AllowEmptyString()][string]$Compression,
+        [switch]$Recovery,
+        [string]$FileName = ''
+    )
+    if ($Recovery) { return 'recovery' }
+    switch (([string]$Compression).Trim().ToUpperInvariant()) {
+        'LZX' { return 'max' }
+        'XPRESS' { return 'fast' }
+        'NONE' { return 'none' }
+        'LZMS' { return 'recovery' }
+        default {
+            Write-Warn2 ("Unknown source compression '{0}' for {1}; using max compression." -f $Compression, $FileName)
+            return 'max'
+        }
+    }
+}
+
 function Export-TrimmedImage {
     param([string]$Work, [string]$InstallPath, [int]$Index, [string]$Name)
     $dir = Split-Path -Parent $InstallPath
@@ -1314,22 +1456,44 @@ function Export-TrimmedImage {
     $solid = Test-WimSolid -Path $InstallPath
     $exported = $false
 
-    if (Get-Command 'Export-WindowsImage' -ErrorAction SilentlyContinue) {
+    $wantRecovery = ($isEsd -or $solid)
+    $exportCompression = 'recovery'
+    if (-not $wantRecovery -and (Get-Command 'Export-WindowsImage' -ErrorAction SilentlyContinue)) {
+        $sourceCompression = [string](Get-WimCompression -Path $InstallPath)
+        $exportCompression = ConvertTo-ExportCompression -Compression $sourceCompression -FileName $leaf
+        if ($exportCompression -eq 'recovery') { $wantRecovery = $true }
+    }
+
+    if ($wantRecovery) {
+        # Export-WindowsImage rejects CompressionType Recovery. Keep ESD/solid recovery
+        # compression by exporting with dism.exe, which accepts /Compress:recovery.
+        Write-Log ("Trim: exporting only index {0} ('{1}') from {2} with dism.exe (recovery compression, ESD)" -f $Index, $Name, $leaf)
+        if (Invoke-DismExportImage -Source $InstallPath -Index $Index -Destination $tmp -Compress 'recovery') {
+            $exported = $true
+        }
+    }
+    elseif (Get-Command 'Export-WindowsImage' -ErrorAction SilentlyContinue) {
         try {
-            $params = @{ SourceImagePath = $InstallPath; SourceIndex = $Index; DestinationImagePath = $tmp; ErrorAction = 'Stop' }
-            if ($isEsd -or $solid) { $params['CompressionType'] = 'Recovery' }
-            Write-Log ("Trim: exporting only index {0} ('{1}') from {2} with Export-WindowsImage{3}" -f $Index, $Name, $leaf, $(if ($isEsd -or $solid) { ' (recovery compression, ESD)' } else { '' }))
+            # Export-WindowsImage accepts max, fast and none. Its documented default is none.
+            $cmdletCompression = ''
+            if (@('max', 'fast', 'none') -contains $exportCompression) { $cmdletCompression = $exportCompression }
+            $params = Get-ExportWindowsImageSplat -SourceImagePath $InstallPath -SourceIndex $Index -DestinationImagePath $tmp -CompressionType $cmdletCompression
+            Write-Log ("Trim: exporting only index {0} ('{1}') from {2} with Export-WindowsImage" -f $Index, $Name, $leaf)
+            Write-Verbose ("Export-WindowsImage parameters: {0}" -f (Format-ExportWindowsImageSplat -Parameters $params))
             Export-WindowsImage @params | Out-Null
             $exported = $true
         }
         catch {
             Write-Warn2 ("Export-WindowsImage failed: {0}" -f $_.Exception.Message)
             if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force }
+            if (Invoke-DismExportImage -Source $InstallPath -Index $Index -Destination $tmp -Compress $exportCompression) {
+                $exported = $true
+            }
         }
     }
     if (-not $exported) {
         $wimlib = Find-Wimlib
-        if (-not $wimlib) { throw '-TrimEditions needs Export-WindowsImage (Windows DISM module) or wimlib-imagex on PATH.' }
+        if (-not $wimlib) { throw '-TrimEditions needs Export-WindowsImage (Windows DISM module), dism.exe, or wimlib-imagex on PATH.' }
         $info = (Invoke-Native -Exe $wimlib -Arguments @('info', $InstallPath)).Text
         $comp = ''
         $chunk = ''

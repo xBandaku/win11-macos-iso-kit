@@ -30,6 +30,7 @@ BOOT_KEY_WINDOW_SEC=20
 ANSWER_ISO=""
 WORK=""
 SWTPM_PID=""
+QMP_EVENT_PID=""
 QEMU_PID=""
 NBD_DEV=""
 MNT_DIR=""
@@ -63,6 +64,10 @@ cleanup() {
   if [[ -n "${QEMU_PID}" ]] && kill -0 "${QEMU_PID}" 2>/dev/null; then
     kill "${QEMU_PID}" 2>/dev/null
     wait "${QEMU_PID}" 2>/dev/null
+  fi
+  if [[ -n "${QMP_EVENT_PID}" ]]; then
+    kill "${QMP_EVENT_PID}" 2>/dev/null
+    wait "${QMP_EVENT_PID}" 2>/dev/null
   fi
   if [[ -n "${SWTPM_PID}" ]]; then
     kill "${SWTPM_PID}" 2>/dev/null
@@ -118,11 +123,13 @@ T0="$(date +%s)"
 
 # locking=off lets the harness attach the qcow2 read-only with qemu-nbd while the VM runs,
 # so it can look for completion evidence and stop before the timeout.
-ANSWER_DRIVE_ARGS=()
+# Disk bootindex 0, install CD bootindex 1, answer-file CD bootindex 2.
+# Do not also pass -boot order=dc: that puts the CD ahead of the disk, so the
+# reboot after Setup's first pass returns to the installation media.
+STORAGE_ARGS=()
+mapfile -d '' STORAGE_ARGS < <(python3 "${SCRIPT_DIR}/boot-order.py" args --disk "${DISK_QCOW2}" --install-iso "${ISO_PATH}" ${ANSWER_ISO:+--answer-iso "${ANSWER_ISO}"})
 if [[ -n "${ANSWER_ISO}" ]]; then
-  # Second CD-ROM on IDE index 3. The install ISO stays on index 2, the boot CD.
-  ANSWER_DRIVE_ARGS=(-drive "file=${ANSWER_ISO},format=raw,if=ide,index=3,media=cdrom,readonly=on")
-  echo "[vm-install:${LABEL}] Attaching test-only answer ISO as second CD-ROM: ${ANSWER_ISO}"
+  echo "[vm-install:${LABEL}] Attaching test-only answer ISO as second CD-ROM (bootindex 2, never ejected): ${ANSWER_ISO}"
 fi
 
 qemu-system-x86_64 \
@@ -139,15 +146,62 @@ qemu-system-x86_64 \
   -chardev "socket,id=chrtpm,path=${WORK}/swtpm.sock" \
   -tpmdev "emulator,id=tpm0,chardev=chrtpm" \
   -device "tpm-tis,tpmdev=tpm0" \
-  -drive "file=${DISK_QCOW2},format=qcow2,if=ide,index=0,media=disk,file.locking=off" \
-  -drive "file=${ISO_PATH},format=raw,if=ide,index=2,media=cdrom,readonly=on" \
+  "${STORAGE_ARGS[@]}" \
   -netdev "user,id=net0" \
   -device "e1000e,netdev=net0" \
-  -boot order=dc \
-  "${ANSWER_DRIVE_ARGS[@]}" \
   -qmp "unix:${QMP_SOCK},server,nowait" \
   2>"${OUT_DIR}/logs/qemu.stderr.log" &
 QEMU_PID=$!
+
+# Record QMP RESET events on a dedicated connection so a reboot is not missed
+# between the short per-command QMP connections.
+QMP_EVENTS="${WORK}/qmp-events.log"
+: > "${QMP_EVENTS}"
+python3 - "${QMP_SOCK}" "${QMP_EVENTS}" <<'PY' &
+import json, socket, sys, time
+sock_path, log_path = sys.argv[1], sys.argv[2]
+deadline = time.time() + 30
+s = None
+while time.time() < deadline:
+    try:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(5)
+        s.connect(sock_path)
+        break
+    except OSError:
+        time.sleep(0.2)
+        s = None
+if s is None:
+    sys.exit(0)
+try:
+    s.recv(4096)
+    s.sendall(b'{"execute":"qmp_capabilities"}\n')
+except OSError:
+    sys.exit(0)
+buf = b""
+s.settimeout(1.0)
+while True:
+    try:
+        chunk = s.recv(4096)
+    except socket.timeout:
+        continue
+    except OSError:
+        break
+    if not chunk:
+        break
+    buf += chunk
+    while b"\n" in buf:
+        line, buf = buf.split(b"\n", 1)
+        try:
+            msg = json.loads(line.decode())
+        except Exception:
+            continue
+        ev = msg.get("event")
+        if ev:
+            with open(log_path, "a", encoding="utf-8") as f:
+                f.write(ev + "\n")
+PY
+QMP_EVENT_PID=$!
 
 # QMP helper: screendump <ppm> | send-key <qcode> | quit
 qmp() {
@@ -175,11 +229,17 @@ elif cmd == "send-key-seq":
     sys.exit(0)
 elif cmd == "quit":
     msg = {"execute": "quit"}
+elif cmd == "eject":
+    # eject <id>: force-eject a CD identified by its -drive id.
+    msg = {"execute": "eject", "arguments": {"device": sys.argv[3], "force": True}}
 else:
     sys.exit(2)
 s.sendall((json.dumps(msg) + "\n").encode())
-s.recv(4096)
+reply = s.recv(4096).decode(errors="replace")
 s.close()
+if cmd == "eject" and '"error"' in reply:
+    sys.stderr.write(reply)
+    sys.exit(1)
 PY
 }
 
@@ -316,10 +376,95 @@ drive_disk_page() {
   fi
 }
 
+
+reset_count() {
+  if [[ -f "${QMP_EVENTS}" ]]; then
+    grep -c '^RESET$' "${QMP_EVENTS}" || true
+  else
+    echo 0
+  fi
+}
+
+maybe_eject_install_cd() {
+  local resets
+  [[ "${INSTALL_CD_EJECTED}" -eq 0 ]] || return 0
+  [[ "${SETUP_STARTED}" -eq 1 ]] || return 0
+  resets="$(reset_count)"
+  resets="${resets:-0}"
+  if (( resets < 1 )); then
+    return 0
+  fi
+  # First guest reset after Setup started is the end of the WinPE pass.
+  # Eject only the install CD. The baseline answer-file CD stays attached so
+  # OOBE can still read autounattend.xml if it has not cached it yet.
+  if qmp eject installcd; then
+    INSTALL_CD_EJECTED=1
+    log_action "Ejected install CD after first reset (RESET count ${resets}); answer-file CD left attached"
+  else
+    log_action "WARN: QMP eject of install CD failed after first reset"
+  fi
+}
+
+check_reboot_into_media() {
+  local png="$1" info screen ocr first_pass=0 resets
+  [[ -s "${png}" ]] || return 0
+  info="$(python3 "${SCRIPT_DIR}/detect-setup-screen.py" "${png}")"
+  screen="$(python3 -c 'import json,sys; print(json.load(sys.stdin).get("screen","other"))' <<<"${info}")"
+  ocr="$(python3 -c 'import json,sys; print(json.load(sys.stdin).get("ocr",""))' <<<"${info}")"
+  if python3 - "${ocr}" "${SCRIPT_DIR}" <<'PY'
+import sys
+from importlib.machinery import SourceFileLoader
+from pathlib import Path
+boot = SourceFileLoader("boot_order", str(Path(sys.argv[-1]) / "boot-order.py")).load_module()
+text = sys.argv[1]
+sys.exit(0 if (boot.setup_start_page(text) or boot.installing_phase(text) or boot.upgrade_media_dialog(text)) else 1)
+PY
+  then
+    SETUP_STARTED=1
+  fi
+  resets="$(reset_count)"
+  resets="${resets:-0}"
+  if [[ "${SETUP_STARTED}" -eq 1 ]] && (( resets >= 1 )); then
+    first_pass=1
+  fi
+  # If the RESET event was missed, a firmware CD boot after Setup started still
+  # means the first pass ended and the VM returned to the installation media.
+  if [[ "${SETUP_STARTED}" -eq 1 ]] && python3 - "${ocr}" "${SCRIPT_DIR}" <<'PY'
+import sys
+from importlib.machinery import SourceFileLoader
+from pathlib import Path
+boot = SourceFileLoader("boot_order", str(Path(sys.argv[2]) / "boot-order.py")).load_module()
+sys.exit(0 if boot.firmware_cd_boot(sys.argv[1]) else 1)
+PY
+  then
+    first_pass=1
+  fi
+  # Screen fallback when the reset event was missed: firmware loading the CD
+  # again after Setup has started, or the upgrade-media dialog.
+  if python3 - "${ocr}" "${first_pass}" "${screen}" "${SCRIPT_DIR}" <<'PY'
+import sys
+from importlib.machinery import SourceFileLoader
+from pathlib import Path
+boot = SourceFileLoader("boot_order", str(Path(sys.argv[-1]) / "boot-order.py")).load_module()
+text, first_pass, screen = sys.argv[1], sys.argv[2] == "1", sys.argv[3]
+if screen == "reboot-into-media" or boot.reboot_into_media(text, first_pass_done=first_pass):
+    sys.exit(0)
+sys.exit(1)
+PY
+  then
+    REBOOT_INTO_MEDIA=1
+    cp -f -- "${png}" "${OUT_DIR}/screenshots/reboot-into-media.png" || true
+    log_action "reboot-into-media: Setup returned to installation media (screen=${screen}, shot=$(basename -- "${png}"))"
+  fi
+}
+
 BOOT_OK=0
 SHOT=0
 TIMED_OUT=0
 EVIDENCE_SEEN=0
+REBOOT_INTO_MEDIA=0
+SETUP_STARTED=0
+INSTALL_CD_EJECTED=0
 DEADLINE=$((T0 + TIMEOUT_SEC))
 NEXT_SHOT=$((T0 + 20))
 NEXT_EVIDENCE=$((T0 + 300))
@@ -348,8 +493,16 @@ while kill -0 "${QEMU_PID}" 2>/dev/null; do
       to_png "${PPM}" "${OUT_DIR}/screenshots/shot_$(printf '%03d' "${SHOT}").png" || echo "[vm-install:${LABEL}] WARN: PNG conversion failed for shot ${SHOT}"
     fi
     NEXT_SHOT=$((NOW + 20))
-    drive_disk_page "${OUT_DIR}/screenshots/shot_$(printf '%03d' "${SHOT}").png"
+    check_reboot_into_media "${OUT_DIR}/screenshots/shot_$(printf '%03d' "${SHOT}").png"
+    if [[ "${REBOOT_INTO_MEDIA}" -eq 0 ]]; then
+      drive_disk_page "${OUT_DIR}/screenshots/shot_$(printf '%03d' "${SHOT}").png"
+    fi
+    if [[ "${REBOOT_INTO_MEDIA}" -eq 1 ]]; then
+      break
+    fi
   fi
+
+  maybe_eject_install_cd
 
   if (( NOW >= NEXT_EVIDENCE )); then
     if evidence_on_disk; then
@@ -470,14 +623,15 @@ python3 "${SCRIPT_DIR}/vm-verdict.py" \
   --first-logon "${FIRSTLOGON_OK}" \
   --expected-driver "${EXPECT_DRIVER}" \
   --driver-evidence "${DRIVER_EVIDENCE}" \
+  --reboot-into-media "${REBOOT_INTO_MEDIA}" \
   --json-out "${VERDICT_JSON}" >/dev/null || VERDICT_RC=$?
 
 mkdir -p -- "$(dirname -- "${JSON_OUT}")"
-python3 - "${JSON_OUT}" "${VERDICT_JSON}" "${LABEL}" "${ENGINE}" "${BOOT_OK}" "${SETUP_OK}" "${DURATION}" "${SHOT}" "${SETUPCOMPLETE_OK}" "${FIRSTLOGON_OK}" "${SETUPERR_LINES}" "${EXPECT_DRIVER}" "${DRIVER_EVIDENCE}" "${TIMED_OUT}" "${QEMU_EXIT}" "${EVIDENCE_SEEN}" "${DISK_SIZE}" "${DISK_PAGE_SEEN}" "${DISK_PAGE_ADVANCED}" "${DISK_PAGE_STUCK}" "${DISK_ATTEMPTS}" "${ANSWER_ISO}" <<'PY'
+python3 - "${JSON_OUT}" "${VERDICT_JSON}" "${LABEL}" "${ENGINE}" "${BOOT_OK}" "${SETUP_OK}" "${DURATION}" "${SHOT}" "${SETUPCOMPLETE_OK}" "${FIRSTLOGON_OK}" "${SETUPERR_LINES}" "${EXPECT_DRIVER}" "${DRIVER_EVIDENCE}" "${TIMED_OUT}" "${QEMU_EXIT}" "${EVIDENCE_SEEN}" "${DISK_SIZE}" "${DISK_PAGE_SEEN}" "${DISK_PAGE_ADVANCED}" "${DISK_PAGE_STUCK}" "${DISK_ATTEMPTS}" "${ANSWER_ISO}" "${INSTALL_CD_EJECTED}" <<'PY'
 import json, sys, time
 (out, verdict_path, label, engine, boot_ok, setup_ok, dur, shots, sc_ok, fl_ok,
  err_lines, exp_drv, drv_ev, timed_out, qemu_exit, evidence_seen, disk,
- disk_seen, disk_adv, disk_stuck, disk_attempts, answer_iso) = sys.argv[1:23]
+ disk_seen, disk_adv, disk_stuck, disk_attempts, answer_iso, install_cd_ejected) = sys.argv[1:24]
 verdict = json.loads(open(verdict_path, encoding="utf-8").read())
 shots_dir = None
 data = {
@@ -496,6 +650,8 @@ data = {
     "disk_page_advanced": bool(int(disk_adv)),
     "disk_page_stuck": bool(int(disk_stuck)),
     "disk_page_attempts": int(disk_attempts),
+    "reboot_into_media": verdict.get("reasons") is not None and any(str(x).startswith("reboot-into-media") for x in verdict.get("reasons", [])),
+    "install_cd_ejected": bool(int(install_cd_ejected)),
     "answer_file": ("stock media + test-only answer file" if label == "baseline" and answer_iso else "stock-kit-autounattend"),
     "duration_sec": int(dur),
     "screenshots": int(shots),
