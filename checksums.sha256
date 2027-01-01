@@ -114,7 +114,7 @@ a6faf9fa8b39984e110b958971d988a1517f9dfef23de016f54072bf8509f629  iso-overlay/so
 1d69174ce341c5681f683e14ab98667e6e33b5e80593fecee863c9da68f01706  iso-overlay/sources/$OEM$/$1/Win11MacOS/kit.json
 a93e3776cb90cd6952db644d063294d63b9fa0ec9c384d67857f7c2b1cd9a2b7  iso-overlay/sources/$OEM$/$1/Win11MacOS/scripts/Apply-MacOSTheme.ps1
 817293695c3eb03030ffe6cb6d5b8250d86998e8912877c10cdf23438f56dfe0  iso-overlay/sources/$OEM$/$1/Win11MacOS/scripts/Enable-OpenSSH.ps1
-c5acc6f3a646eea6ea797942ff76a14273789874d2c906526cede004de1a130b  iso-overlay/sources/$OEM$/$1/Win11MacOS/scripts/FirstLogon-Setup.ps1
+d29fe780446c2536ea417002814933555bf0a169a326f7a1eccc9c665468c391  iso-overlay/sources/$OEM$/$1/Win11MacOS/scripts/FirstLogon-Setup.ps1
 c9973bf0bf27d5b6897ed67b9b3ad52a934e65392a85ec6135726345e9716fe1  iso-overlay/sources/$OEM$/$1/Win11MacOS/scripts/Install-AgentControl.ps1
 28df37bf27a8fefa826ec2f7e55c86c3eb70f570d661f2c7307dad9bf81c6fcd  iso-overlay/sources/$OEM$/$1/Win11MacOS/scripts/Invoke-LightDebloat.ps1
 868256c8b821fa88b227e888f688da1444a96e3e36b3ca9a18f432230599f9af  iso-overlay/sources/$OEM$/$1/Win11MacOS/scripts/Reset-AgentBrowserProfile.ps1
@@ -126,7 +126,7 @@ d0033507f251d54f4928c3076fe9ad4e3c62ca18aa28e1bf7763502ed30f1353  iso-overlay/so
 579e64b7364638620290751b1d9fa0501773f72c11e586ca674e007ca75d6ee3  iso-overlay/sources/$OEM$/$1/Win11MacOS/scripts/Uninstall-AgentControl.ps1
 ec4f626d83431d85f31194b53f6c23e4f366e63e629161e770072a00c58b79cd  iso-overlay/sources/$OEM$/$1/Win11MacOS/scripts/Uninstall-MacOSTheme.ps1
 064be759787af13b683833259d1e6a1029e2a5a8b302fc239874c8b90a9d24e2  iso-overlay/sources/$OEM$/$1/Win11MacOS/scripts/download-pins.json
-28a566ad102edcf70bc58df7d47cd7cfe721faae173fd437adca925c5b796b8d  iso-overlay/sources/$OEM$/$1/Win11MacOS/scripts/lib/Common.psm1
+b2b5f02f1321059bdf19271e116d932f62ea9c4357506fa8e0d2c6a98545161a  iso-overlay/sources/$OEM$/$1/Win11MacOS/scripts/lib/Common.psm1
 2ae0ef90036ec7f0398ea437497a542f969e3458044bf0132d039d63b9d1b588  iso-overlay/sources/$OEM$/$1/Win11MacOS/scripts/lib/Extras.psm1
 03ee4690ec1b1ebb1f2399da133ca27277c821acff9300d59c057c1b9e9531b5  scripts/Build-Win11MacOSIso.ps1
 acc5bbf98e505686a1f888faa3907b1dc302f0a86b7683661d3d5daae678d84c  scripts/build-iso.sh
@@ -155,7 +155,7 @@ a47654edbea8dd9ef35c6b4ef307223ab8798c907c484a3df1fd41427986dc95  tests/ci/check
 e6d3f55bfb26554bd6e4d80e5d6f3b0c42cff3634f67e2c906fbeaac0612bb2e  tests/ci/fixtures/baseline-autounattend.xml
 d8660dba3748808b438f81b673b1da63a994595450d3f59ca6369137ef3ab7fe  tests/ci/make-baseline-answer-iso.sh
 ab7e6464c3c24ef9ff225b32921588d12b629db0864dd8a816f7556958256171  tests/ci/make-report.py
-e71652442a4692b9440038c2c1c5956aa892cde05a47449eea22c69699bfd9ab  tests/ci/run-vm-install.sh
+a0bb7b1a4bcc25b1cbf3ba82c41ef05530f38cee4ffb21a8eb1b47a6a109a5e4  tests/ci/run-vm-install.sh
 33944dab05c2e8b05cbaa0ec5942d032d70d8310580f6a2a48e1664a7b23c623  tests/ci/test-qemu-boot.sh
 f51509fa1904a98d1c049865a1269e7e3edad36fb70e8b1dc80d43af9af97b4c  tests/ci/test_baseline_answer_file_guard.py
 39c9840699417a415ac510998b786a0ceae69ff70316f7d5570b4387c29eac9b  tests/ci/test_boot_order.py
@@ -181,6 +181,7 @@ ca130e8b5ce8cdbc9ff08a94813e79ca2b07be46e641fe54e9aa601fc2caf9f9  tests/desktop_
 e6a8413b1fe1def989334c378809413a03864b6686afbb39e42b1b1d694e3a40  tests/desktop_extras/test_round10_cursor_hashcheck.py
 e1506b324872d65cb75992a96ddc1d5f23874dea61f6c98461b4b28e891036be  tests/desktop_extras/test_round10_first_logon.py
 717c710b73e47123e58fd82cd8db40126434816769cf9692c22a78a201fba5e6  tests/desktop_extras/test_round11.py
+083ff260fd95e23f5439d1830d94f7715d7c54a7565de36e75c9db2eede42e75  tests/desktop_extras/test_round12.py
 487810cc3e72b79fd9f43b5b2d454012e84c58ab7d6ea63e27a791a248bc61a8  tests/desktop_extras/test_round5_acl_python.py
 b73dda911613dfa3055ab304683098ae3c5a1ceb266f4f5dbc27ed3ad35a575b  tests/desktop_extras/test_round5_python_selection.py
 8828e0b59c8c4485e89955ef95214bb1af267cf6815bd33a5fbb52f0a6d4dead  tests/desktop_extras/test_round6_conditions.py

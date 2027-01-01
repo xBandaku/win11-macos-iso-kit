@@ -190,8 +190,31 @@ try {
                         $depFailures = New-Object System.Collections.Generic.List[string]
                         $depErrors = New-Object System.Collections.Generic.List[object]
                         foreach ($depPkg in $x64Deps) {
+                            $depSatisfied = $false
+                            if ($depPkg.Name -match '^(.+)_(\d+\.\d+\.\d+\.\d+)_([A-Za-z0-9]+)\.appx$' -and (Get-Command Get-AppxPackage -ErrorAction SilentlyContinue)) {
+                                $depName = $Matches[1]
+                                $depVer = [version]$Matches[2]
+                                $depArch = $Matches[3]
+                                $allowedArchs = if ($depArch -ieq 'x64') { @('X64', 'Neutral', '') } elseif ($depArch -ieq 'neutral') { @('X64', 'X86', 'Arm64', 'Neutral', '') } else { @($depArch, 'Neutral', '') }
+                                $installedDeps = @(Get-AppxPackage -Name $depName -ErrorAction SilentlyContinue)
+                                foreach ($inst in $installedDeps) {
+                                    $instArch = if ($null -ne $inst.Architecture) { [string]$inst.Architecture } else { '' }
+                                    if ($allowedArchs -notcontains $instArch) { continue }
+                                    try {
+                                        $instVer = [version]([string]$inst.Version)
+                                        if ($instVer -ge $depVer) {
+                                            $depSatisfied = $true
+                                            Write-WinMacOSLog -Message "App Installer dependency $($depPkg.Name): SKIP (already satisfied by $depName $instVer [$instArch] >= $depVer)" -LogName 'first-logon.log'
+                                            break
+                                        }
+                                    } catch {}
+                                }
+                            }
+                            if ($depSatisfied) { continue }
                             try {
-                                Add-AppxPackage -Path $depPkg.FullName -ErrorAction Stop
+                                # -ForceApplicationShutdown is Microsoft's documented parameter to avoid
+                                # 0x80073D02 when an inbox app (e.g. WebExperience) holds the framework open.
+                                Add-AppxPackage -Path $depPkg.FullName -ForceApplicationShutdown -ErrorAction Stop
                             } catch {
                                 $depFailures.Add("$($depPkg.Name): $($_.Exception.Message)")
                                 $depErrors.Add($_)
@@ -490,8 +513,36 @@ try {
         $agentEnabled = [bool]$kitConfig.agentControl.enabled
     }
     $agentInstallFailed = $false
+    $openSshProc = $null
+    $openSshTimeoutSec = 180
     if ($agentEnabled) {
-        & (Join-Path $scriptsDir 'Enable-OpenSSH.ps1')
+        # Start Enable-OpenSSH.ps1 in a separate process so Add-WindowsCapability (Windows Update)
+        # cannot hang first logon or block Install-AgentControl / Trust Report / completion markers.
+        try {
+            $openSshScript = Join-Path $scriptsDir 'Enable-OpenSSH.ps1'
+            if (Test-Path -LiteralPath $openSshScript) {
+                $psExe = Join-Path $PSHOME 'powershell.exe'
+                if (-not (Test-Path -LiteralPath $psExe)) {
+                    $psExe = (Get-Process -Id $PID).Path
+                }
+                $openSshProc = Start-Process -FilePath $psExe -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $openSshScript) -PassThru -WindowStyle Hidden -ErrorAction Stop
+                Write-WinMacOSLog -Message ("Started Enable-OpenSSH.ps1 in background process (PID=$($openSshProc.Id), timeout=" + $openSshTimeoutSec + 's).') -LogName 'first-logon.log'
+            }
+        } catch {
+            Write-WinMacOSLog -Message "Could not start Enable-OpenSSH.ps1 (non-critical): $($_.Exception.Message)" -Level 'WARN' -LogName 'first-logon.log'
+            if (Test-Path variable:trustEntries) {
+                $trustEntries.Add([PSCustomObject]@{
+                    Name      = 'OpenSSH.Server (Windows Capability)'
+                    Source    = 'WindowsCapability:OpenSSH.Server~~~~0.0.1.0'
+                    Version   = '0.0.1.0'
+                    Sha256    = 'not applicable (Windows capability)'
+                    HashCheck = 'not applicable'
+                    Policy    = 'windows-capability'
+                    Signer    = 'Microsoft Windows'
+                    Result    = "FAIL (could not start: $($_.Exception.Message))"
+                })
+            }
+        }
         try {
             & (Join-Path $scriptsDir 'Install-AgentControl.ps1')
         } catch {
@@ -593,6 +644,42 @@ try {
         })
         [void](Register-WinMacOSDownloadFailure -Step 'Python Authenticode' -ErrorRecord $_)
         Add-WinMacOSCriticalFailure -Reason ('Python verification failure: ' + $_.Exception.Message)
+    }
+
+    # Wait up to the bounded timeout for the background Enable-OpenSSH.ps1 process (non-critical).
+    if ((Test-Path variable:openSshProc) -and $null -ne $openSshProc) {
+        $sshResult = 'FAIL (unknown)'
+        try {
+            $finished = $openSshProc.WaitForExit($openSshTimeoutSec * 1000)
+            if (-not $finished) {
+                try { $openSshProc.Kill() } catch {}
+                $sshResult = 'FAIL (timed out after ' + $openSshTimeoutSec + 's)'
+                Write-WinMacOSLog -Message ('Enable-OpenSSH.ps1 did not finish within ' + $openSshTimeoutSec + 's; terminated background process (non-critical).') -Level 'WARN' -LogName 'first-logon.log'
+            } elseif ($openSshProc.ExitCode -eq 0) {
+                $sshResult = 'PASS (installed and hardened)'
+                Write-WinMacOSLog -Message 'Enable-OpenSSH.ps1 finished cleanly.' -LogName 'first-logon.log'
+            } else {
+                $sshResult = "FAIL (exit code $($openSshProc.ExitCode))"
+                Write-WinMacOSLog -Message "Enable-OpenSSH.ps1 exited with code $($openSshProc.ExitCode) (non-critical)." -Level 'WARN' -LogName 'first-logon.log'
+            }
+        } catch {
+            $sshResult = "FAIL ($($_.Exception.Message))"
+            Write-WinMacOSLog -Message "Enable-OpenSSH.ps1 wait failed (non-critical): $($_.Exception.Message)" -Level 'WARN' -LogName 'first-logon.log'
+        } finally {
+            try { $openSshProc.Dispose() } catch {}
+        }
+        if (Test-Path variable:trustEntries) {
+            $trustEntries.Add([PSCustomObject]@{
+                Name      = 'OpenSSH.Server (Windows Capability)'
+                Source    = 'WindowsCapability:OpenSSH.Server~~~~0.0.1.0'
+                Version   = '0.0.1.0'
+                Sha256    = 'not applicable (Windows capability)'
+                HashCheck = 'not applicable'
+                Policy    = 'windows-capability'
+                Signer    = 'Microsoft Windows'
+                Result    = $sshResult
+            })
+        }
     }
 
     # Record actual cursor verification results and write the Trust Report.

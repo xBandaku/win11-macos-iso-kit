@@ -462,6 +462,7 @@ ensure_live_nbd_export() {
 # read-only with losetup offsets directly on the whole-device export. A later bounded
 # read is capped at 512 MiB and is skipped when free space is too small.
 LIVE_NBD_BOUNDED_CAP_BYTES=$((512 * 1024 * 1024))
+LIVE_NBD_HDR_LOGGED=0
 
 live_nbd_free_kb() {
   df -Pk "${WORK:-/tmp}" | awk 'NR==2 {print $4}'
@@ -485,34 +486,82 @@ live_nbd_partition_reads_fail() {
 
 live_nbd_gpt_offsets() {
   local dev="$1"
-  sudo dd if="${dev}" bs=512 skip=1 count=33 status=none 2>/dev/null | python3 -c '
-import struct, sys
-data = sys.stdin.buffer.read()
-if len(data) < 92 or data[:8] != b"EFI PART":
+  local hdr_bin="${WORK:-/tmp}/live-gpt-hdr.bin"
+  local dd_err="" src="dev"
+  rm -f -- "${hdr_bin}"
+  # Read 64 KiB from offset 0 using 4096-byte blocks so both 512B and 4096B sector
+  # block devices work, and we capture MBR + LBA 1 (512B or 4096B) + GPT entries.
+  if ! dd_err="$(sudo dd if="${dev}" of="${hdr_bin}" bs=4096 count=16 status=none 2>&1)" || [[ ! -s "${hdr_bin}" ]]; then
+    rm -f -- "${hdr_bin}"
+    src="qemu-img-dd"
+    if [[ -n "${LIVE_NBD_PORT:-}" ]]; then
+      qemu-img dd -f raw -O raw bs=4096 count=16 if="nbd://127.0.0.1:${LIVE_NBD_PORT}/disk0" of="${hdr_bin}" >/dev/null 2>&1 || true
+    fi
+  fi
+  if [[ "${LIVE_NBD_HDR_LOGGED:-0}" -eq 0 ]]; then
+    LIVE_NBD_HDR_LOGGED=1
+    local raw_diag=""
+    raw_diag="$(python3 - "${hdr_bin}" <<'PY'
+import sys
+from pathlib import Path
+p = Path(sys.argv[1])
+if not p.exists():
+    print("missing (0 bytes)")
     sys.exit(0)
-part_lba = struct.unpack_from("<Q", data, 72)[0]
-num = struct.unpack_from("<I", data, 80)[0]
-entsz = struct.unpack_from("<I", data, 84)[0]
-base = (part_lba - 1) * 512
-table = data[base:]
-for i in range(num):
+b = p.read_bytes()
+def hx(off, n):
+    s = b[off:off+n]
+    return s.hex() if s else "none"
+print(f"len={len(b)} mbr510={hx(510,2)} lba1_512={hx(512,16)}({b[512:520]!r}) lba1_4096={hx(4096,16)}({b[4096:4104]!r})")
+PY
+    )"
+    log_action "Live NBD raw GPT header probe (src=${src}, dev=${dev}, dd_err=${dd_err:-none}): ${raw_diag}" >&2
+  fi
+  if [[ ! -s "${hdr_bin}" ]]; then
+    return 0
+  fi
+  python3 - "${hdr_bin}" <<'PY'
+import struct, sys
+from pathlib import Path
+data = Path(sys.argv[1]).read_bytes()
+# Support both 512-byte (LBA 1 @ 512) and 4096-byte (LBA 1 @ 4096) sectors.
+sector_size = None
+for ss in (512, 4096):
+    if len(data) >= ss + 92 and data[ss:ss + 8] == b"EFI PART":
+        sector_size = ss
+        break
+if sector_size is None:
+    sys.exit(0)
+hdr = data[sector_size:sector_size + 92]
+part_lba = struct.unpack_from("<Q", hdr, 72)[0]
+num = struct.unpack_from("<I", hdr, 80)[0]
+entsz = struct.unpack_from("<I", hdr, 84)[0]
+if entsz < 56 or num == 0:
+    sys.exit(0)
+table_off = part_lba * sector_size
+if table_off >= len(data):
+    sys.exit(0)
+table = data[table_off:]
+max_entries = min(num, len(table) // entsz)
+for i in range(max_entries):
     e = table[i * entsz:(i + 1) * entsz]
     if len(e) < 48 or e[:16] == bytes([0]) * 16:
         continue
-    start = struct.unpack_from("<Q", e, 32)[0]
-    end = struct.unpack_from("<Q", e, 40)[0]
-    if end >= start:
-        print(start, end - start + 1)
-'
+    start_lba = struct.unpack_from("<Q", e, 32)[0]
+    end_lba = struct.unpack_from("<Q", e, 40)[0]
+    if end_lba >= start_lba:
+        print(start_lba * sector_size, (end_lba - start_lba + 1) * sector_size)
+PY
+  rm -f -- "${hdr_bin}"
 }
 
 live_nbd_offset_parts() {
   local dev="$1"
-  local start count loopdev idx=0
+  local off_bytes size_bytes loopdev idx=0
   LIVE_LOOP_DEVS=()
-  while IFS=" " read -r start count; do
-    [[ -n "${start}" && -n "${count}" ]] || continue
-    loopdev="$(sudo losetup -r -o $((start * 512)) --sizelimit $((count * 512)) -f --show "${dev}")" || continue
+  while IFS=" " read -r off_bytes size_bytes; do
+    [[ -n "${off_bytes}" && -n "${size_bytes}" ]] || continue
+    loopdev="$(sudo losetup -r -o "${off_bytes}" --sizelimit "${size_bytes}" -f --show "${dev}")" || continue
     LIVE_LOOP_DEVS+=("${loopdev}")
     idx=$((idx + 1))
     printf "%s\n" "${loopdev}"
@@ -522,20 +571,27 @@ live_nbd_offset_parts() {
 
 live_nbd_bounded_efi_probe() {
   local dev="$1"
-  local start count size free written fstype
+  local off_bytes size_bytes free written fstype
   local out="${WORK}/live-efi-bounded.img"
-  while IFS=" " read -r start count; do
-    size=$((count * 512))
-    if (( size <= 0 || size > LIVE_NBD_BOUNDED_CAP_BYTES )); then
+  while IFS=" " read -r off_bytes size_bytes; do
+    if (( size_bytes <= 0 || size_bytes > LIVE_NBD_BOUNDED_CAP_BYTES )); then
       continue
     fi
     free="$(live_nbd_free_kb)"
-    if [[ -z "${free}" ]] || (( free * 1024 < size + 64 * 1024 * 1024 )); then
-      log_action "Live-poll failure: bounded read skipped; free space ${free:-unknown} KiB is below the ${size}-byte partition plus reserve"
+    if [[ -z "${free}" ]] || (( free * 1024 < size_bytes + 64 * 1024 * 1024 )); then
+      log_action "Live-poll failure: bounded read skipped; free space ${free:-unknown} KiB is below the ${size_bytes}-byte partition plus reserve"
       return 1
     fi
     rm -f -- "${out}"
-    if sudo dd if="${dev}" of="${out}" bs=512 skip="${start}" count="${count}" status=none 2>/dev/null; then
+    local skip_sec=$((off_bytes / 512))
+    local count_sec=$((size_bytes / 512))
+    if ! sudo dd if="${dev}" of="${out}" bs=512 skip="${skip_sec}" count="${count_sec}" status=none 2>/dev/null; then
+      rm -f -- "${out}"
+      if [[ -n "${LIVE_NBD_PORT:-}" ]]; then
+        qemu-img dd -f raw -O raw bs=512 skip="${skip_sec}" count="${count_sec}" if="nbd://127.0.0.1:${LIVE_NBD_PORT}/disk0" of="${out}" >/dev/null 2>&1 || true
+      fi
+    fi
+    if [[ -s "${out}" ]]; then
       written="$(stat -c %s "${out}" 2>/dev/null || echo 0)"
       if (( written > LIVE_NBD_BOUNDED_CAP_BYTES )); then
         rm -f -- "${out}"
@@ -544,7 +600,7 @@ live_nbd_bounded_efi_probe() {
       fi
       fstype="$(blkid -o value -s TYPE "${out}" 2>/dev/null || true)"
       if [[ "${fstype}" == "vfat" ]]; then
-        log_action "Bounded live read copied ${written} bytes (cap ${LIVE_NBD_BOUNDED_CAP_BYTES}) from offset ${start}"
+        log_action "Bounded live read copied ${written} bytes (cap ${LIVE_NBD_BOUNDED_CAP_BYTES}) from byte offset ${off_bytes}"
         rm -f -- "${out}"
         return 0
       fi
@@ -561,7 +617,7 @@ live_nbd_userspace_cleanup() {
     if [[ -n "${dev}" ]]; then sudo losetup -d "${dev}" 2>/dev/null || true; fi
   done
   LIVE_LOOP_DEVS=()
-  rm -f -- "${WORK}/live-nbd.raw" "${WORK}/live-efi-bounded.img"
+  rm -f -- "${WORK}/live-nbd.raw" "${WORK}/live-efi-bounded.img" "${WORK}/live-gpt-hdr.bin"
 }
 
 evidence_on_disk() {
@@ -899,7 +955,8 @@ LAST_KEY=0
 while kill -0 "${QEMU_PID}" 2>/dev/null; do
   NOW="$(date +%s)"
   if (( NOW >= DEADLINE )); then
-    echo "[vm-install:${LABEL}] Timeout reached (${TIMEOUT_SEC}s); stopping VM"
+    echo "[vm-install:${LABEL}] Timeout reached (${TIMEOUT_SEC}s, resets=$(reset_count)); stopping VM"
+    log_action "Timeout reached (${TIMEOUT_SEC}s, resets=$(reset_count), desktop_seen=${DESKTOP_SEEN}, black_screens=${BLACK_SCREEN_COUNT})"
     TIMED_OUT=1
     break
   fi

@@ -310,7 +310,7 @@ function Invoke-SafeHttpsDownload {
     $records['url:' + $Url] = $record
     $records['current'] = $record
     try {
-        Invoke-WebRequest -Uri $Url -OutFile $stageFile -UseBasicParsing -ErrorAction Stop
+        Invoke-WebRequest -Uri $Url -OutFile $stageFile -UseBasicParsing -UserAgent 'Win11MacOS-ISO-Kit/1.2 (+https://github.com/xBandaku/win11-macos-iso-kit)' -ErrorAction Stop
         if (-not (Test-FileSha256 -Path $stageFile -ExpectedSha256 $cleanSha)) {
             throw (New-WinMacOSVerificationException -Kind hash -Message ("SHA-256 verification failed for $Url (expected $cleanSha)"))
         }
@@ -770,18 +770,20 @@ function Get-RegistryValueOrAbsent {
         [Parameter(Mandatory = $true)]
         [string]$Path,
         [Parameter(Mandatory = $true)]
+        [AllowEmptyString()]
         [string]$Name
     )
+    $lookupName = if ($Name -eq '(Default)') { '' } else { $Name }
     if (-not (Test-Path -LiteralPath $Path)) {
         return [PSCustomObject]@{ Exists = $false; Value = $null; Kind = $null }
     }
     try {
         $key = Get-Item -LiteralPath $Path -ErrorAction Stop
-        $val = $key.GetValue($Name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        $val = $key.GetValue($lookupName, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
         if ($null -eq $val) {
             return [PSCustomObject]@{ Exists = $false; Value = $null; Kind = $null }
         }
-        $kind = $key.GetValueKind($Name).ToString()
+        $kind = $key.GetValueKind($lookupName).ToString()
         if ($val -is [byte[]]) {
             $val = [Convert]::ToBase64String($val)
         }
@@ -797,6 +799,7 @@ function Remove-WinMacOSRegistryValue {
         [Parameter(Mandatory = $true)][string]$Path,
         [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Name
     )
+    if ($Name -eq '(Default)') { $Name = '' }
     if (-not (Test-Path -LiteralPath $Path -ErrorAction Stop)) { return }
     $readKey = Get-Item -LiteralPath $Path -ErrorAction Stop
     if (@($readKey.GetValueNames()) -notcontains $Name) { return }
@@ -838,6 +841,7 @@ function Restore-RegistryValueFromSnapshot {
         $Entry,
         [switch]$ThrowOnError
     )
+    if ($Name -eq '(Default)') { $Name = '' }
     if (-not $Entry -or -not $Entry.Exists) {
         if (Test-Path -LiteralPath $Path) {
             if ($ThrowOnError) {
