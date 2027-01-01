@@ -73,7 +73,8 @@ if ($Reconcile) {
     $capNow = Get-WindowsCapability -Online -Name $capName -ErrorAction SilentlyContinue
     $svcNow = Get-Service -Name sshd -ErrorAction SilentlyContinue
     $fwNow = Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue
-    $presentUnhardened = (($null -ne $capNow) -and ($capNow.State -eq 'Installed')) -or ($null -ne $svcNow) -or ($null -ne $fwNow)
+    $additionalNow = @(Get-WinMacOSOpenSshAdditionalFirewallRules -ErrorAction Stop)
+    $presentUnhardened = (($null -ne $capNow) -and ($capNow.State -eq 'Installed')) -or ($null -ne $svcNow) -or ($null -ne $fwNow) -or ($additionalNow.Count -gt 0)
     if ($presentUnhardened) {
         Write-WinMacOSLog -Message 'OpenSSH capability/service/rule present without hardening marker; enforcing containment before re-running hardening.' -Level 'WARN' -LogName $logName
         Invoke-WinMacOSOpenSshContainment -KitRoot $kitRoot -LogName $logName -ErrorAction Stop
@@ -293,6 +294,10 @@ Start-Service -Name sshd -ErrorAction Stop
 # Step 7: Write hardening-confirmed marker through safe handle-based write and remove any reconcile task.
 $markerContent = "status=hardened`nconfirmed-at=" + (Get-Date).ToUniversalTime().ToString('o') + "`nuser=" + $currentUser + "`n"
 Write-WinMacOSHandleRelativeText -Directory $kitRoot -CreateChildDirectory 'state' -FileName 'openssh-hardened.marker' -Content $markerContent -ErrorAction Stop
+if (-not (Test-WinMacOSOpenSshHardened -KitRoot $kitRoot)) {
+    Invoke-WinMacOSOpenSshContainment -KitRoot $kitRoot -LogName $logName -ErrorAction Stop
+    throw 'OpenSSH hardening could not be confirmed; contained and kept the reconcile task.'
+}
 Unregister-WinMacOSOpenSshReconcileTask -LogName $logName
 
 Write-WinMacOSLog -Message '=== Enable-OpenSSH completed ===' -LogName $logName

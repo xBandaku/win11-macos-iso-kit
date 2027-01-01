@@ -185,6 +185,7 @@ try {
                         $depsZip = Join-Path $wgStage ('winget-deps-' + [guid]::NewGuid().ToString('N') + '.zip')
                         $depsExtract = Join-Path $wgStage ('winget-deps-' + [guid]::NewGuid().ToString('N'))
                         Invoke-SafeHttpsDownload -Url ([string]$wgDepsPin.url) -Destination $depsZip -ExpectedSha256 ([string]$wgDepsPin.sha256)
+                        Clear-WinMacOSCurrentTrustRecord
                         Expand-Archive -LiteralPath $depsZip -DestinationPath $depsExtract -Force
                         $x64Deps = @(Get-ChildItem -LiteralPath (Join-Path $depsExtract 'x64') -Filter '*.appx' -File -ErrorAction SilentlyContinue)
                         $depFailures = New-Object System.Collections.Generic.List[string]
@@ -206,7 +207,7 @@ try {
                                     $instPub = if ($inst.PSObject.Properties['Publisher'] -and $null -ne $inst.Publisher) { [string]$inst.Publisher } else { '' }
                                     $instPubId = if ($inst.PSObject.Properties['PublisherId'] -and $null -ne $inst.PublisherId) { [string]$inst.PublisherId } else { '' }
                                     $trustedDep = ($instSigKind -ieq 'System') -or (
-                                        ($instPub -like '*CN=Microsoft Corporation*') -and ($instPubId -ieq '8wekyb3d8bbwe')
+                                        [string]::Equals($instPub, 'CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US', [System.StringComparison]::Ordinal) -and ($instPubId -ieq '8wekyb3d8bbwe')
                                     )
                                     if (-not $trustedDep) { continue }
                                     $instArch = if ($null -ne $inst.Architecture) { [string]$inst.Architecture } else { '' }
@@ -456,6 +457,7 @@ try {
             $aasResult = "FAIL ($($_.Exception.Message))"
             [void](Register-WinMacOSDownloadFailure -Step 'AltAppSwitcher pinned install' -ErrorRecord $_)
         } finally {
+            Clear-WinMacOSCurrentTrustRecord
             try { Clear-WinMacOSStagingDirectory } catch {}
         }
     }
@@ -547,44 +549,30 @@ try {
                 })
             }
         } else {
-            # Start Enable-OpenSSH.ps1 in a separate process so Add-WindowsCapability (Windows Update)
-            # cannot hang first logon or block Install-AgentControl / Trust Report / completion markers.
+            $reconcileRegistered = $false
+            $reconcileRegError = ''
             try {
                 Register-WinMacOSOpenSshReconcileTask -KitRoot $kitRoot -TargetUser ([string]$env:USERNAME) -LogName 'first-logon.log' -ErrorAction Stop
+                $reconcileRegistered = $true
             } catch {
-                Write-WinMacOSLog -Message "Could not pre-register the OpenSSH reconcile task: $($_.Exception.Message)" -Level 'WARN' -LogName 'first-logon.log'
+                $reconcileRegError = $_.Exception.Message
             }
-            try {
-                $openSshScript = Join-Path $scriptsDir 'Enable-OpenSSH.ps1'
-                if (Test-Path -LiteralPath $openSshScript) {
-                    $psExe = Join-Path $PSHOME 'powershell.exe'
-                    if (-not (Test-Path -LiteralPath $psExe)) {
-                        $psExe = (Get-Process -Id $PID).Path
-                    }
-                    $sshArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $openSshScript)
-                    if ($env:USERNAME) {
-                        $sshArgs += @('-TargetUser', $env:USERNAME)
-                    }
-                    $openSshProc = Start-Process -FilePath $psExe -ArgumentList $sshArgs -PassThru -WindowStyle Hidden -ErrorAction Stop
-                    Write-WinMacOSLog -Message ("Started Enable-OpenSSH.ps1 in background process (PID=$($openSshProc.Id), timeout=" + $openSshTimeoutSec + 's).') -LogName 'first-logon.log'
+            if (-not $reconcileRegistered) {
+                # Never start an install that could finish in the background without a reconcile task.
+                $exposed = $true
+                try {
+                    $exposed = [bool](Test-WinMacOSOpenSshExistingExposure -ErrorAction Stop)
+                } catch {
+                    $exposed = $true
+                    $reconcileRegError += "; could not check existing OpenSSH state: $($_.Exception.Message)"
                 }
-            } catch {
-                Write-WinMacOSLog -Message "Could not start Enable-OpenSSH.ps1 (non-critical): $($_.Exception.Message)" -Level 'WARN' -LogName 'first-logon.log'
-                $startResult = 'pending (contained)'
-                if (Get-Command Invoke-WinMacOSOpenSshContainment -ErrorAction SilentlyContinue) {
-                    try {
-                        Invoke-WinMacOSOpenSshContainment -KitRoot $kitRoot -LogName 'first-logon.log' -ErrorAction Stop
-                        Register-WinMacOSOpenSshReconcileTask -KitRoot $kitRoot -TargetUser ([string]$env:USERNAME) -LogName 'first-logon.log' -ErrorAction Stop
-                    } catch {
-                        $containErr = "OpenSSH containment failed after launch error: $($_.Exception.Message)"
-                        Write-WinMacOSLog -Message $containErr -Level 'ERROR' -LogName 'first-logon.log'
-                        if (Get-Command Add-WinMacOSCriticalFailure -ErrorAction SilentlyContinue) {
-                            Add-WinMacOSCriticalFailure -Reason $containErr
-                        } elseif (Test-Path variable:criticalFailures) {
-                            $criticalFailures.Add($containErr)
-                        }
-                        $startResult = "FAIL (containment failed: $($_.Exception.Message))"
-                    }
+                $regMessage = "OpenSSH reconcile task not registered; Enable-OpenSSH.ps1 was not started. $reconcileRegError"
+                if ($exposed) {
+                    $regMessage += ' An existing OpenSSH capability, service, or firewall rule may still be exposed.'
+                    Write-WinMacOSLog -Message $regMessage -Level 'ERROR' -LogName 'first-logon.log'
+                    Add-WinMacOSCriticalFailure -Reason $regMessage
+                } else {
+                    Write-WinMacOSLog -Message ($regMessage + ' No OpenSSH capability or firewall rule is present (non-critical).') -Level 'WARN' -LogName 'first-logon.log'
                 }
                 if (Test-Path variable:trustEntries) {
                     $trustEntries.Add([PSCustomObject]@{
@@ -595,8 +583,54 @@ try {
                         HashCheck = 'not applicable'
                         Policy    = 'windows-capability'
                         Signer    = 'Microsoft Windows'
-                        Result    = $startResult
+                        Result    = 'FAIL (reconcile task not registered)'
                     })
+                }
+            } else {
+                try {
+                    $openSshScript = Join-Path $scriptsDir 'Enable-OpenSSH.ps1'
+                    if (Test-Path -LiteralPath $openSshScript) {
+                        $psExe = Join-Path $PSHOME 'powershell.exe'
+                        if (-not (Test-Path -LiteralPath $psExe)) {
+                            $psExe = (Get-Process -Id $PID).Path
+                        }
+                        $sshArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $openSshScript)
+                        if ($env:USERNAME) {
+                            $sshArgs += @('-TargetUser', $env:USERNAME)
+                        }
+                        $openSshProc = Start-Process -FilePath $psExe -ArgumentList $sshArgs -PassThru -WindowStyle Hidden -ErrorAction Stop
+                        Write-WinMacOSLog -Message ("Started Enable-OpenSSH.ps1 in background process (PID=$($openSshProc.Id), timeout=" + $openSshTimeoutSec + 's).') -LogName 'first-logon.log'
+                    }
+                } catch {
+                    Write-WinMacOSLog -Message "Could not start Enable-OpenSSH.ps1 (non-critical): $($_.Exception.Message)" -Level 'WARN' -LogName 'first-logon.log'
+                    $startResult = 'pending (contained)'
+                    if (Get-Command Invoke-WinMacOSOpenSshContainment -ErrorAction SilentlyContinue) {
+                        try {
+                            Invoke-WinMacOSOpenSshContainment -KitRoot $kitRoot -LogName 'first-logon.log' -ErrorAction Stop
+                            Register-WinMacOSOpenSshReconcileTask -KitRoot $kitRoot -TargetUser ([string]$env:USERNAME) -LogName 'first-logon.log' -ErrorAction Stop
+                        } catch {
+                            $containErr = "OpenSSH containment failed after launch error: $($_.Exception.Message)"
+                            Write-WinMacOSLog -Message $containErr -Level 'ERROR' -LogName 'first-logon.log'
+                            if (Get-Command Add-WinMacOSCriticalFailure -ErrorAction SilentlyContinue) {
+                                Add-WinMacOSCriticalFailure -Reason $containErr
+                            } elseif (Test-Path variable:criticalFailures) {
+                                $criticalFailures.Add($containErr)
+                            }
+                            $startResult = "FAIL (containment failed: $($_.Exception.Message))"
+                        }
+                    }
+                    if (Test-Path variable:trustEntries) {
+                        $trustEntries.Add([PSCustomObject]@{
+                            Name      = 'OpenSSH.Server (Windows Capability)'
+                            Source    = 'WindowsCapability:OpenSSH.Server~~~~0.0.1.0'
+                            Version   = '0.0.1.0'
+                            Sha256    = 'not applicable (Windows capability)'
+                            HashCheck = 'not applicable'
+                            Policy    = 'windows-capability'
+                            Signer    = 'Microsoft Windows'
+                            Result    = $startResult
+                        })
+                    }
                 }
             }
         }

@@ -1,5 +1,7 @@
 # Windows 11 macOS-Edition ISO + AI Agent OS Control Kit
 
+> **Preview:** main currently carries a preview of v1.2. v1.2 is still being tested (the VM install CI is not yet passing), so expect rough edges.
+
 This kit turns an **official Microsoft Windows 11 x64 ISO** into a bootable
 `Win11-macOS-Edition.iso`. After setup, Windows gets a macOS-style desktop built only
 from free, open-source, or official tools, plus an optional **AI Agent OS Control**
@@ -611,7 +613,18 @@ hardens `%ProgramData%\ssh\sshd_config`: `PubkeyAuthentication yes`,
 installing user. It uses the inbound firewall rule `OpenSSH-Server-In-TCP` (TCP 22),
 limited to the **Private** profile. If Windows creates this rule while the kit installs
 the OpenSSH capability, the kit also narrows that rule to Private. If the rule already
-existed before the kit ran, the kit records that beforehand and leaves the rule unchanged.
+existed before the kit ran, the kit records its original enabled state and profile beforehand,
+then narrows that rule to **Private** and enables it only after hardening. Uninstall with
+-DisableOpenSSH restores the recorded enabled state. It does not automatically restore a wider
+profile; the original saved firewallRuleProfile is printed in the Trust Report and in the
+Uninstall-AgentControl output so you can restore it by hand.
+
+If the reconcile task cannot be registered, first logon does not start Enable-OpenSSH.ps1 and
+records FAIL (reconcile task not registered). This is critical when an OpenSSH capability or
+firewall rule is already present. During containment, other inbound allow rules for the
+Windows sshd.exe program, and OpenSSH-named rules for local port 22, are also disabled and
+verified. Those additional rules stay disabled; their original state is saved and printed so
+you can restore them by hand.
 
 The firewall rules the kit creates for OpenSSH, LocalSend, and the optional agent LAN
 mode are all limited to the **Private** profile only. Windows Firewall stays on.

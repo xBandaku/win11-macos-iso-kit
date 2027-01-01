@@ -86,6 +86,10 @@ function Initialize-WinMacOSStagingDirectory {
 }
 function Get-WinMacOSStagingDirectory { return [IO.Path]::Combine($kitRoot, 'staging') }
 function Clear-WinMacOSStagingDirectory { }
+function Clear-WinMacOSCurrentTrustRecord {
+    $records = [AppDomain]::CurrentDomain.GetData('Win11MacOS.TrustVerificationRecords')
+    if ($null -ne $records) { $records.Remove('current') }
+}
 function Update-SessionPath { }
 function Invoke-SafeHttpsDownload {
     [CmdletBinding()] param($Url, $Destination, $ExpectedSha256)

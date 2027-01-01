@@ -249,20 +249,21 @@ $rawPass = 'Qa!' + [Convert]::ToBase64String($bytes).Replace('=', '').Substring(
 # Use C:\ProgramData (traversable by standard users), NOT runneradmin's private %TEMP%.
 $workBase = if ($env:ProgramData) { $env:ProgramData } else { [IO.Path]::GetTempPath() }
 $workDir = Join-Path $workBase ("qa-unelev-" + [Guid]::NewGuid().ToString('N').Substring(0, 8))
-[void][IO.Directory]::CreateDirectory($workDir)
-$startMarker = Join-Path $workDir 'task.started'
-$outLog = Join-Path $workDir 'pytest.stdout.log'
-$errLog = Join-Path $workDir 'pytest.stderr.log'
-$rcFile = Join-Path $workDir 'pytest.exitcode'
-$runnerPs1 = Join-Path $workDir 'run.ps1'
-$userTmp = Join-Path $workDir 'tmp'
-[void][IO.Directory]::CreateDirectory($userTmp)
-
 $userCreated = $false
 $batchRightGranted = $false
 $userSid = $null
 
 try {
+    [void][IO.Directory]::CreateDirectory($workDir)
+    $startMarker = Join-Path $workDir 'task.started'
+    $outLog = Join-Path $workDir 'pytest.stdout.log'
+    $errLog = Join-Path $workDir 'pytest.stderr.log'
+    $rcFile = Join-Path $workDir 'pytest.exitcode'
+    $runnerPs1 = Join-Path $workDir 'run.ps1'
+    $userTmp = Join-Path $workDir 'tmp'
+    [void][IO.Directory]::CreateDirectory($userTmp)
+
+
     & net.exe user $userName $rawPass /add /y | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "Failed to create temporary standard user $userName (exit=$LASTEXITCODE)" }
     $userCreated = $true

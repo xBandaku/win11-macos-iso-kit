@@ -52,8 +52,16 @@ Options:
 EOF
 }
 
-# shellcheck disable=SC2317  # invoked by the EXIT trap
+OWNED_WORK=""
+# Remove only temporary directories created by this script.
+# shellcheck disable=SC2317 # Invoked by traps.
 cleanup() {
+  local rc=$? cleanup_dir cleanup_base cleanup_allowed
+  if [[ $# -gt 0 ]]; then
+    rc="$1"
+  fi
+  trap - EXIT
+  trap '' INT TERM
   set +e
   if [[ -n "${OUT_DIR:-}" && -d "${OUT_DIR}/logs" ]]; then
     printf '%s [vm-install:%s] Free disk at end of VM job: %s KiB available on /\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${LABEL}" "$(df -Pk / | awk 'NR==2 {print $4}')" >> "${OUT_DIR}/logs/driver-actions.log" 2>/dev/null || true
@@ -79,11 +87,31 @@ cleanup() {
     kill "${SWTPM_PID}" 2>/dev/null
     wait "${SWTPM_PID}" 2>/dev/null
   fi
-  if [[ -n "${WORK}" && -d "${WORK}" ]]; then
-    rm -rf -- "${WORK}"
-  fi
+  for cleanup_dir in "${OWNED_WORK:-}" ''; do
+    [[ -n "$cleanup_dir" ]] || continue
+    cleanup_allowed=0
+    if [[ "$cleanup_dir" == /tmp/?* ]]; then
+      cleanup_allowed=1
+    else
+      # Respect an explicitly configured temporary base, only for this script's own directory.
+      cleanup_base="${RUNNER_TEMP:-}"
+      if [[ "$cleanup_base" == /* && "$cleanup_base" != / && "$cleanup_dir" == "${cleanup_base%/}"/?* ]]; then
+        cleanup_allowed=1
+      fi
+    fi
+    case "$cleanup_dir/" in
+      */../*|*/./*) cleanup_allowed=0 ;;
+    esac
+    if [[ "$cleanup_allowed" -eq 1 && -d "$cleanup_dir" && ! -L "$cleanup_dir" ]]; then
+      rm -rf -- "$cleanup_dir" || true
+    fi
+  done
+  exit "$rc"
 }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
+# Pass the conventional signal status to the same cleanup handler.
+trap 'cleanup 130' INT
+trap 'cleanup 143' TERM
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -107,6 +135,7 @@ done
 
 mkdir -p -- "${OUT_DIR}/screenshots" "${OUT_DIR}/logs"
 WORK="$(mktemp -d "${RUNNER_TEMP:-/tmp}/win11-vm-${LABEL}.XXXXXX")"
+OWNED_WORK="$WORK"
 
 OVMF_SB_CODE="/usr/share/OVMF/OVMF_CODE_4M.secboot.fd"
 OVMF_SB_VARS="/usr/share/OVMF/OVMF_VARS_4M.ms.fd"

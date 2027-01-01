@@ -63,15 +63,43 @@ Options:
 EOF
 }
 
+OWNED_PYCACHE_TMP=""
+OWNED_STAGE=""
+# Remove only temporary directories created by this script.
+# shellcheck disable=SC2317 # Invoked by traps.
 cleanup() {
-  if [[ -n "${PYCACHE_TMP}" && -d "${PYCACHE_TMP}" ]]; then
-    rm -rf -- "${PYCACHE_TMP}"
+  local rc=$? cleanup_dir cleanup_base cleanup_allowed
+  if [[ $# -gt 0 ]]; then
+    rc="$1"
   fi
-  if [[ -n "${STAGE}" && -d "${STAGE}" ]]; then
-    rm -rf -- "${STAGE}"
-  fi
+  trap - EXIT
+  trap '' INT TERM
+  set +e
+  for cleanup_dir in "${OWNED_PYCACHE_TMP:-}" "${OWNED_STAGE:-}"; do
+    [[ -n "$cleanup_dir" ]] || continue
+    cleanup_allowed=0
+    if [[ "$cleanup_dir" == /tmp/?* ]]; then
+      cleanup_allowed=1
+    else
+      # Respect an explicitly configured temporary base, only for this script's own directory.
+      cleanup_base="${TMPDIR:-}"
+      if [[ "$cleanup_base" == /* && "$cleanup_base" != / && "$cleanup_dir" == "${cleanup_base%/}"/?* ]]; then
+        cleanup_allowed=1
+      fi
+    fi
+    case "$cleanup_dir/" in
+      */../*|*/./*) cleanup_allowed=0 ;;
+    esac
+    if [[ "$cleanup_allowed" -eq 1 && -d "$cleanup_dir" && ! -L "$cleanup_dir" ]]; then
+      rm -rf -- "$cleanup_dir" || true
+    fi
+  done
+  exit "$rc"
 }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
+# Pass the conventional signal status to the same cleanup handler.
+trap 'cleanup 130' INT
+trap 'cleanup 143' TERM
 
 # Required files, relative to the kit root. "$OEM$" and "$1" are literal directory names.
 required_files() {
@@ -319,6 +347,7 @@ clean_agent_pycache() {
   local -a targets=() owners=() nested=()
   PYCACHE_TMP="$(mktemp -d "${TMPDIR:-/tmp}/package-kit-clean.XXXXXX")" \
     || die "agent cleanup: cannot create temporary directory"
+  OWNED_PYCACHE_TMP="$PYCACHE_TMP"
 
   [[ -d "${base}" ]] || die "agent cleanup: Win11MacOS overlay directory not found: ${PAYLOAD_REL}"
   resolve_cache_path "${base}"
@@ -513,6 +542,7 @@ write_checksums() {
 build_zip() {
   command -v zip >/dev/null 2>&1 || die "zip is not installed (apt-get install zip)"
   STAGE="$(mktemp -d "${TMPDIR:-/tmp}/win11macos-package.XXXXXX")"
+  OWNED_STAGE="$STAGE"
   local stage_kit="${STAGE}/kit"
   mkdir -p -- "${stage_kit}" "${KIT_ROOT}/artifacts"
 

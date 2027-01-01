@@ -62,7 +62,42 @@ KIT_ROOT_FOR_PWSH="${KIT_ROOT}" "${PWSH_BIN}" -NoLogo -NoProfile -NonInteractive
 
 echo "[test-lint] Checking .py files with python3 -m py_compile..."
 TMP_PYC="$(mktemp -d "${TMPDIR:-/tmp}/win11-pyc.XXXXXX")"
-trap 'rm -rf -- "${TMP_PYC}"' EXIT
+OWNED_TMP_PYC="$TMP_PYC"
+# Remove only temporary directories created by this script.
+# shellcheck disable=SC2317 # Invoked by traps.
+cleanup() {
+  local rc=$? cleanup_dir cleanup_base cleanup_allowed
+  if [[ $# -gt 0 ]]; then
+    rc="$1"
+  fi
+  trap - EXIT
+  trap '' INT TERM
+  set +e
+  for cleanup_dir in "${OWNED_TMP_PYC:-}" ''; do
+    [[ -n "$cleanup_dir" ]] || continue
+    cleanup_allowed=0
+    if [[ "$cleanup_dir" == /tmp/?* ]]; then
+      cleanup_allowed=1
+    else
+      # Respect an explicitly configured temporary base, only for this script's own directory.
+      cleanup_base="${TMPDIR:-}"
+      if [[ "$cleanup_base" == /* && "$cleanup_base" != / && "$cleanup_dir" == "${cleanup_base%/}"/?* ]]; then
+        cleanup_allowed=1
+      fi
+    fi
+    case "$cleanup_dir/" in
+      */../*|*/./*) cleanup_allowed=0 ;;
+    esac
+    if [[ "$cleanup_allowed" -eq 1 && -d "$cleanup_dir" && ! -L "$cleanup_dir" ]]; then
+      rm -rf -- "$cleanup_dir" || true
+    fi
+  done
+  exit "$rc"
+}
+trap cleanup EXIT INT TERM
+# Pass the conventional signal status to the same cleanup handler.
+trap 'cleanup 130' INT
+trap 'cleanup 143' TERM
 "${PY_BIN}" - "${KIT_ROOT}" "${TMP_PYC}" <<'PY'
 import os
 import subprocess

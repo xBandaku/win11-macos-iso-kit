@@ -59,6 +59,10 @@ function Initialize-WinMacOSStagingDirectory {
     return $d
 }
 function Clear-WinMacOSStagingDirectory {}
+function Clear-WinMacOSCurrentTrustRecord {
+    $records = [AppDomain]::CurrentDomain.GetData('Win11MacOS.TrustVerificationRecords')
+    if ($null -ne $records) { $records.Remove('current') }
+}
 function Update-SessionPath { return $true }
 function winget {
     param([Parameter(ValueFromRemainingArguments = $true)]$Args)

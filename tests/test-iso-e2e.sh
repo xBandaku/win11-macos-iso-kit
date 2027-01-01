@@ -10,12 +10,42 @@ CREATE_ISO="${KIT_ROOT}/scripts/create-test-iso.sh"
 BUILD_ISO="${KIT_ROOT}/scripts/build-iso.sh"
 
 TMP_ISO_DIR="$(mktemp -d "${TMPDIR:-/tmp}/win11-iso-e2e.XXXXXX")"
+OWNED_TMP_ISO_DIR="$TMP_ISO_DIR"
+# Remove only temporary directories created by this script.
+# shellcheck disable=SC2317 # Invoked by traps.
 cleanup() {
-  if [[ -n "${TMP_ISO_DIR:-}" && -d "${TMP_ISO_DIR}" ]]; then
-    rm -rf -- "${TMP_ISO_DIR}"
+  local rc=$? cleanup_dir cleanup_base cleanup_allowed
+  if [[ $# -gt 0 ]]; then
+    rc="$1"
   fi
+  trap - EXIT
+  trap '' INT TERM
+  set +e
+  for cleanup_dir in "${OWNED_TMP_ISO_DIR:-}" ''; do
+    [[ -n "$cleanup_dir" ]] || continue
+    cleanup_allowed=0
+    if [[ "$cleanup_dir" == /tmp/?* ]]; then
+      cleanup_allowed=1
+    else
+      # Respect an explicitly configured temporary base, only for this script's own directory.
+      cleanup_base="${TMPDIR:-}"
+      if [[ "$cleanup_base" == /* && "$cleanup_base" != / && "$cleanup_dir" == "${cleanup_base%/}"/?* ]]; then
+        cleanup_allowed=1
+      fi
+    fi
+    case "$cleanup_dir/" in
+      */../*|*/./*) cleanup_allowed=0 ;;
+    esac
+    if [[ "$cleanup_allowed" -eq 1 && -d "$cleanup_dir" && ! -L "$cleanup_dir" ]]; then
+      rm -rf -- "$cleanup_dir" || true
+    fi
+  done
+  exit "$rc"
 }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
+# Pass the conventional signal status to the same cleanup handler.
+trap 'cleanup 130' INT
+trap 'cleanup 143' TERM
 
 check_wim_size_gt_4gib() {
   local iso="$1"

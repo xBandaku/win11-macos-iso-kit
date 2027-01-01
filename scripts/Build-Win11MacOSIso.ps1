@@ -1281,6 +1281,92 @@ function Dismount-MountedImageSafely {
     }
 }
 
+function Remove-WinMacOSUnmountedTree {
+    param([string]$LiteralPath)
+    $attrs = [System.IO.File]::GetAttributes($LiteralPath)
+    if (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "Refusing to remove reparse point '$LiteralPath'."
+    }
+    $pending = New-Object System.Collections.Generic.Stack[string]
+    $directories = New-Object System.Collections.Generic.List[string]
+    $files = New-Object System.Collections.Generic.List[string]
+    $links = New-Object System.Collections.Generic.List[string]
+    $pending.Push($LiteralPath)
+    while ($pending.Count -gt 0) {
+        $currentDir = $pending.Pop()
+        $directories.Add($currentDir)
+        foreach ($child in [System.IO.Directory]::GetFileSystemEntries($currentDir)) {
+            $childAttrs = [System.IO.File]::GetAttributes($child)
+            if (($childAttrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                $links.Add($child)
+            }
+            elseif (($childAttrs -band [System.IO.FileAttributes]::Directory) -ne 0) {
+                $pending.Push($child)
+            }
+            else {
+                $files.Add($child)
+            }
+        }
+    }
+    foreach ($link in $links) {
+        $linkAttrs = [System.IO.File]::GetAttributes($link)
+        if (($linkAttrs -band [System.IO.FileAttributes]::Directory) -ne 0) {
+            [System.IO.Directory]::Delete($link, $false)
+        }
+        else {
+            [System.IO.File]::Delete($link)
+        }
+    }
+    foreach ($file in $files) {
+        $fileAttrs = [System.IO.File]::GetAttributes($file)
+        if (($fileAttrs -band [System.IO.FileAttributes]::ReadOnly) -ne 0) {
+            [System.IO.File]::SetAttributes($file, ($fileAttrs -band (-bnot [System.IO.FileAttributes]::ReadOnly)))
+        }
+        [System.IO.File]::Delete($file)
+    }
+    for ($i = $directories.Count - 1; $i -ge 0; $i--) {
+        $removeDir = $directories[$i]
+        $removeAttrs = [System.IO.File]::GetAttributes($removeDir)
+        if (($removeAttrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "Refusing to remove reparse point '$removeDir'."
+        }
+        [System.IO.Directory]::Delete($removeDir, $false)
+    }
+}
+
+function Test-MountCleanupSafe {
+    param([string]$MountDir)
+    $target = [System.IO.Path]::GetFullPath($MountDir).TrimEnd('\', '/')
+    $cmd = Get-Command 'Get-WindowsImage' -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($cmd -and $cmd.Parameters.ContainsKey('Mounted')) {
+        try {
+            $mountedList = @(Get-WindowsImage -Mounted -ErrorAction Stop)
+        }
+        catch {
+            return $false
+        }
+        foreach ($m in $mountedList) {
+            if ($null -eq $m -or [string]::IsNullOrWhiteSpace([string]$m.Path)) { continue }
+            $mp = [System.IO.Path]::GetFullPath([string]$m.Path).TrimEnd('\', '/')
+            if ($mp.Equals($target, [System.StringComparison]::OrdinalIgnoreCase) -or
+                $mp.StartsWith($target + [System.IO.Path]::DirectorySeparatorChar, [System.StringComparison]::OrdinalIgnoreCase)) {
+                return $false
+            }
+        }
+    }
+    if ([System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Unix) {
+        foreach ($line in [System.IO.File]::ReadAllLines('/proc/self/mountinfo')) {
+            $fields = $line.Split(' ')
+            if ($fields.Length -lt 5) { return $false }
+            $mp = $fields[4].Replace('\040', ' ').Replace('\011', [string][char]9).Replace('\134', '\')
+            if ($mp -eq $target -or $mp.StartsWith($target + '/', [System.StringComparison]::Ordinal)) {
+                return $false
+            }
+        }
+    }
+    return $true
+}
+
 function Get-MountedImageEntries {
     # Fallback without wimlib: mount read-only and hash every readable file.
     # Never modifies ACLs or takes ownership of files inside the image.
@@ -1289,12 +1375,12 @@ function Get-MountedImageEntries {
         throw 'Trim verification needs wimlib-imagex or Mount-WindowsImage to compare file lists.'
     }
     $dir = Join-Path ([System.IO.Path]::GetTempPath()) ('win11macos-mnt-' + [guid]::NewGuid().ToString('N'))
-    New-Item -ItemType Directory -Path $dir -Force | Out-Null
     $entries = @{}
     $mounted = $false
     $dismountedCleanly = $false
     $workErr = $null
     try {
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
         Mount-WindowsImage -ImagePath $Path -Index $Index -Path $dir -ReadOnly -ErrorAction Stop | Out-Null
         $mounted = $true
         $stack = New-Object 'System.Collections.Generic.Stack[string]'
@@ -1351,10 +1437,23 @@ function Get-MountedImageEntries {
             Dismount-MountedImageSafely -MountDir $dir
             $dismountedCleanly = $true
         }
-        if ((-not $mounted -or $dismountedCleanly) -and (Test-Path -LiteralPath $dir) -and -not (Test-WindowsImagePathMounted -MountDir $dir)) {
-            $remaining = @([System.IO.Directory]::GetFileSystemEntries($dir))
-            if ($remaining.Count -eq 0) {
-                Remove-Item -LiteralPath $dir -Force -ErrorAction SilentlyContinue
+        $dirExists = $false
+        $dirAttrs = [System.IO.FileAttributes]0
+        try {
+            $dirAttrs = [System.IO.File]::GetAttributes($dir)
+            $dirExists = $true
+        }
+        catch [System.IO.FileNotFoundException] { $dirExists = $false }
+        catch [System.IO.DirectoryNotFoundException] { $dirExists = $false }
+        if ($dirExists -and ($dirAttrs -band [System.IO.FileAttributes]::Directory) -ne 0 -and
+            ($dirAttrs -band [System.IO.FileAttributes]::ReparsePoint) -eq 0 -and
+            (-not $mounted -or $dismountedCleanly) -and (Test-MountCleanupSafe -MountDir $dir)) {
+            if ($dismountedCleanly) {
+                Remove-WinMacOSUnmountedTree -LiteralPath $dir
+            }
+            elseif (@([System.IO.Directory]::GetFileSystemEntries($dir)).Count -eq 0) {
+                # Mounting did not complete; remove only an empty, unmounted directory.
+                [System.IO.Directory]::Delete($dir, $false)
             }
         }
     }

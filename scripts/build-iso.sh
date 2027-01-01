@@ -83,18 +83,44 @@ needed only for --edition and --trim-editions.
 EOF
 }
 
+OWNED_WORK=""
+OWNED_VERIFY_DIR=""
+# Remove only temporary directories created by this script.
+# shellcheck disable=SC2317 # Invoked by traps.
 cleanup() {
-  local d
-  for d in "${WORK}" "${VERIFY_DIR}"; do
-    if [[ -n "${d}" && -d "${d}" ]]; then
-      chmod -R u+rwx -- "${d}" 2>/dev/null || true
-      rm -rf -- "${d}"
+  local rc=$? cleanup_dir cleanup_base cleanup_allowed
+  if [[ $# -gt 0 ]]; then
+    rc="$1"
+  fi
+  trap - EXIT
+  trap '' INT TERM
+  set +e
+  for cleanup_dir in "${OWNED_WORK:-}" "${OWNED_VERIFY_DIR:-}"; do
+    [[ -n "$cleanup_dir" ]] || continue
+    cleanup_allowed=0
+    if [[ "$cleanup_dir" == /tmp/?* ]]; then
+      cleanup_allowed=1
+    else
+      # Respect an explicitly configured temporary base, only for this script's own directory.
+      cleanup_base="${TMPDIR:-}"
+      if [[ "$cleanup_base" == /* && "$cleanup_base" != / && "$cleanup_dir" == "${cleanup_base%/}"/?* ]]; then
+        cleanup_allowed=1
+      fi
+    fi
+    case "$cleanup_dir/" in
+      */../*|*/./*) cleanup_allowed=0 ;;
+    esac
+    if [[ "$cleanup_allowed" -eq 1 && -d "$cleanup_dir" && ! -L "$cleanup_dir" ]]; then
+      chmod -R u+rwx -- "$cleanup_dir" 2>/dev/null || true
+      rm -rf -- "$cleanup_dir" || true
     fi
   done
+  exit "$rc"
 }
-trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
+trap cleanup EXIT INT TERM
+# Pass the conventional signal status to the same cleanup handler.
+trap 'cleanup 130' INT
+trap 'cleanup 143' TERM
 
 need_arg() {
   # need_arg <option> <remaining-count>
@@ -980,6 +1006,7 @@ verify_iso() {
   fi
 
   VERIFY_DIR="$(mktemp -d "${TMPDIR:-/tmp}/win11macos-verify.XXXXXX")"
+  OWNED_VERIFY_DIR="$VERIFY_DIR"
   extract_iso "${iso}" "${VERIFY_DIR}"
 
   local unattend oem_rel
@@ -1098,6 +1125,7 @@ main() {
   select_engine
 
   WORK="$(mktemp -d "${TMPDIR:-/tmp}/win11macos-build.XXXXXX")"
+  OWNED_WORK="$WORK"
   extract_iso "${SRC_ISO}" "${WORK}"
 
   local install_img boot_img efi_img

@@ -273,6 +273,7 @@ function Invoke-SafeHttpsDownload {
         [Parameter(Mandatory = $true)]
         [string]$ExpectedSha256
     )
+    (Get-WinMacOSTrustRecords).Remove('current')
     $uri = [System.Uri]$Url
     if ($uri.Scheme -ne 'https') {
         throw (New-WinMacOSVerificationException -Kind policy -Message ("Refusing non-HTTPS download URL: $Url"))
@@ -306,9 +307,10 @@ function Invoke-SafeHttpsDownload {
     }
     $stageFile = Join-Path $stagingDir ('dl-' + [guid]::NewGuid().ToString('N') + '.tmp')
     $records = Get-WinMacOSTrustRecords
-    $record = @{ HashCheck = 'FAIL'; SignatureCheck = 'not performed'; Signer = 'not checked'; ActualSha256 = '' }
+    $record = @{ HashCheck = 'FAIL'; SignatureCheck = 'not performed'; Signer = 'not checked'; ActualSha256 = ''; FilePath = $destFull; Url = $Url }
     $records['url:' + $Url] = $record
     $records['current'] = $record
+    $downloadCompleted = $false
     try {
         Invoke-WebRequest -Uri $Url -OutFile $stageFile -UseBasicParsing -UserAgent 'Win11MacOS-ISO-Kit/1.2 (+https://github.com/xBandaku/win11-macos-iso-kit)' -ErrorAction Stop
         if (-not (Test-FileSha256 -Path $stageFile -ExpectedSha256 $cleanSha)) {
@@ -320,7 +322,11 @@ function Invoke-SafeHttpsDownload {
         }
         $record.HashCheck = 'PASS'
         Move-Item -LiteralPath $stageFile -Destination $Destination -Force
+        $downloadCompleted = $true
     } finally {
+        if (-not $downloadCompleted) {
+            $records.Remove('current')
+        }
         if (Test-Path -LiteralPath $stageFile) {
             Remove-Item -LiteralPath $stageFile -Force -ErrorAction SilentlyContinue
         }
@@ -2110,6 +2116,29 @@ function Get-WinMacOSDownloadPins {
     }
     return $byId
 }
+function Test-WinMacOSSameTrustPath {
+    [CmdletBinding()]
+    param([AllowEmptyString()][string]$Left, [AllowEmptyString()][string]$Right)
+    if ([string]::IsNullOrWhiteSpace($Left) -or [string]::IsNullOrWhiteSpace($Right)) { return $false }
+    try {
+        $leftFull = [System.IO.Path]::GetFullPath($Left)
+        $rightFull = [System.IO.Path]::GetFullPath($Right)
+    } catch {
+        return $false
+    }
+    $comparison = [System.StringComparison]::Ordinal
+    if ([System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT) {
+        $comparison = [System.StringComparison]::OrdinalIgnoreCase
+    }
+    return [string]::Equals($leftFull, $rightFull, $comparison)
+}
+
+function Clear-WinMacOSCurrentTrustRecord {
+    [CmdletBinding()]
+    param()
+    (Get-WinMacOSTrustRecords).Remove('current')
+}
+
 function Test-WinMacOSAuthenticodeSignature {
     [CmdletBinding()]
     param(
@@ -2129,117 +2158,143 @@ function Test-WinMacOSAuthenticodeSignature {
         throw "Cannot verify Authenticode signature; file not found: $Path"
     }
     $records = Get-WinMacOSTrustRecords
+    $activeRecord = $null
+    $matchesCurrentPath = $false
+    $completeCurrent = $false
+    if ($records.ContainsKey('current') -and $records['current'] -is [System.Collections.IDictionary]) {
+        $activeRecord = $records['current']
+        if ($activeRecord.Contains('FilePath')) {
+            $matchesCurrentPath = Test-WinMacOSSameTrustPath -Left ([string]$activeRecord['FilePath']) -Right $Path
+        }
+        if ($matchesCurrentPath) {
+            $completeCurrent = $true
+        } elseif ($null -ne $Pin) {
+            # An explicit pin may verify a file extracted from the downloaded archive.
+            $pinUrl = $Pin.PSObject.Properties['url']
+            if ($activeRecord.Contains('Url') -and $null -ne $pinUrl -and
+                [string]::Equals([string]$activeRecord['Url'], [string]$pinUrl.Value, [System.StringComparison]::Ordinal)) {
+                $completeCurrent = $true
+            }
+        }
+    }
 
-    # Existing callers pass only the signer; find the pin of the current download so
-    # that an expectedThumbprint in the manifest is still enforced.
-    if ($null -eq $Pin -and $records.ContainsKey('current')) {
-        $manifestPath = Join-Path $script:KitRoot 'scripts\download-pins.json'
-        if (Test-Path -LiteralPath $manifestPath) {
-            $pins = Get-WinMacOSDownloadPins -ManifestPath $manifestPath
-            foreach ($candidate in $pins.Values) {
-                $k = 'url:' + [string]$candidate.url
-                if ($records.ContainsKey($k) -and [object]::ReferenceEquals($records[$k], $records['current'])) {
-                    $Pin = $candidate
-                    break
+    try {
+        # Infer a pin only for the exact file verified by the current download, so that
+        # an expectedThumbprint in the manifest is still enforced.
+        if ($null -eq $Pin -and $matchesCurrentPath) {
+            $manifestPath = Join-Path $script:KitRoot 'scripts\download-pins.json'
+            if (Test-Path -LiteralPath $manifestPath) {
+                $pins = Get-WinMacOSDownloadPins -ManifestPath $manifestPath
+                foreach ($candidate in $pins.Values) {
+                    $k = 'url:' + [string]$candidate.url
+                    if ($records.ContainsKey($k) -and [object]::ReferenceEquals($records[$k], $records['current'])) {
+                        $Pin = $candidate
+                        break
+                    }
                 }
             }
         }
-    }
-    if ($null -ne $Pin) {
-        $pinPolicy = [string]$Pin.signaturePolicy
-        if ($pinPolicy -notin @('require-valid', 'hash-only')) {
-            throw (New-WinMacOSVerificationException -Kind policy -Message ("Invalid signature policy in download pin for $Path"))
-        }
-        if ($pinPolicy -ne $SignaturePolicy) {
-            throw (New-WinMacOSVerificationException -Kind policy -Message ("Signature policy does not match the download pin for $Path"))
-        }
-        $pinSigner = $Pin.PSObject.Properties['expectedSigner']
-        $manifestSigner = if ($null -ne $pinSigner) { [string]$pinSigner.Value } else { '' }
-        if (-not [string]::IsNullOrEmpty($ExpectedSigner) -and
-            -not [string]::Equals($ExpectedSigner, $manifestSigner, [StringComparison]::Ordinal)) {
-            throw (New-WinMacOSVerificationException -Kind signer -Message ("Expected signer does not match the download pin for $Path"))
-        }
-        $ExpectedSigner = $manifestSigner
-        $pinThumb = $Pin.PSObject.Properties['expectedThumbprint']
-        if ($null -ne $pinThumb -and $null -ne $pinThumb.Value) {
-            $manifestThumb = ([string]$pinThumb.Value).Replace(' ', '').ToUpperInvariant()
-            if (-not [string]::IsNullOrEmpty($ExpectedThumbprint) -and
-                $ExpectedThumbprint.Replace(' ', '').ToUpperInvariant() -cne $manifestThumb) {
-                throw (New-WinMacOSVerificationException -Kind signer -Message ("Expected certificate thumbprint does not match the download pin for $Path"))
+        if ($null -ne $Pin) {
+            $pinPolicy = [string]$Pin.signaturePolicy
+            if ($pinPolicy -notin @('require-valid', 'hash-only')) {
+                throw (New-WinMacOSVerificationException -Kind policy -Message ("Invalid signature policy in download pin for $Path"))
             }
-            $ExpectedThumbprint = $manifestThumb
-        }
-    }
-
-    $sig = Get-AuthenticodeSignature -LiteralPath $Path -ErrorAction Stop
-    $timestampSigner = 'none'
-    if ($sig) {
-        $tsProp = $sig.PSObject.Properties['TimeStamperCertificate']
-        if ($null -ne $tsProp -and $null -ne $tsProp.Value) {
-            $timestampSigner = [string]$tsProp.Value.Subject
-        }
-    }
-    $cert = if ($sig) { $sig.SignerCertificate } else { $null }
-    $status = if ($sig) { [string]$sig.Status } else { 'Unknown' }
-    $signer = if ($cert) { [string]$cert.Subject } else { 'Unsigned' }
-    $thumbprint = if ($cert) { ([string]$cert.Thumbprint).Replace(' ', '').ToUpperInvariant() } else { '' }
-
-    $hasSigner = -not [string]::IsNullOrWhiteSpace($ExpectedSigner)
-    $hasThumb = -not [string]::IsNullOrEmpty($ExpectedThumbprint)
-    if ($SignaturePolicy -eq 'hash-only' -and -not $hasThumb) {
-        $result = [PSCustomObject]@{
-            Passed = $true; Policy = 'hash-only'; Status = $status
-            Signer = if ($signer -eq 'Unsigned') { 'Unsigned (explicit hash-only policy)' } else { $signer }
-            Thumbprint = $thumbprint
-            Reason = 'Allowed by explicit hash-only manifest policy after SHA-256 verification'
-            TimestampSigner = $timestampSigner
-        }
-        $signatureCheck = "not required (hash-only; observed status: $status)"
-    } else {
-        $passed = ($status -eq 'Valid' -and $null -ne $cert)
-        $reason = if ($passed) { 'Valid Authenticode signature' } else { "Authenticode status is '$status' (expected Valid)" }
-        if ($passed -and -not $hasSigner -and -not $hasThumb) {
-            $passed = $false
-            $reason = 'No expected signer or certificate thumbprint was provided'
-        }
-        if ($passed -and $hasThumb) {
-            $wantedThumb = $ExpectedThumbprint.Replace(' ', '').ToUpperInvariant()
-            if ($wantedThumb -cnotmatch '^[0-9A-F]{40}$') {
-                $passed = $false
-                $reason = 'Expected certificate thumbprint is not a valid 40-hex SHA-1 thumbprint'
-            } elseif (-not [string]::Equals($thumbprint, $wantedThumb, [StringComparison]::Ordinal)) {
-                $passed = $false
-                $reason = "Certificate thumbprint '$thumbprint' does not match the expected thumbprint '$wantedThumb'"
+            if ($pinPolicy -ne $SignaturePolicy) {
+                throw (New-WinMacOSVerificationException -Kind policy -Message ("Signature policy does not match the download pin for $Path"))
+            }
+            $pinSigner = $Pin.PSObject.Properties['expectedSigner']
+            $manifestSigner = if ($null -ne $pinSigner) { [string]$pinSigner.Value } else { '' }
+            if (-not [string]::IsNullOrEmpty($ExpectedSigner) -and
+                -not [string]::Equals($ExpectedSigner, $manifestSigner, [StringComparison]::Ordinal)) {
+                throw (New-WinMacOSVerificationException -Kind signer -Message ("Expected signer does not match the download pin for $Path"))
+            }
+            $ExpectedSigner = $manifestSigner
+            $pinThumb = $Pin.PSObject.Properties['expectedThumbprint']
+            if ($null -ne $pinThumb -and $null -ne $pinThumb.Value) {
+                $manifestThumb = ([string]$pinThumb.Value).Replace(' ', '').ToUpperInvariant()
+                if (-not [string]::IsNullOrEmpty($ExpectedThumbprint) -and
+                    $ExpectedThumbprint.Replace(' ', '').ToUpperInvariant() -cne $manifestThumb) {
+                    throw (New-WinMacOSVerificationException -Kind signer -Message ("Expected certificate thumbprint does not match the download pin for $Path"))
+                }
+                $ExpectedThumbprint = $manifestThumb
             }
         }
-        # A thumbprint identifies one certificate. Without one, the full subject must match exactly.
-        # If both are supplied, both must match.
-        if ($passed -and $hasSigner) {
-            if (-not [string]::Equals($signer, $ExpectedSigner, [StringComparison]::Ordinal)) {
-                $passed = $false
-                $reason = "Signer '$signer' does not exactly match the expected publisher '$ExpectedSigner'"
+
+        $sig = Get-AuthenticodeSignature -LiteralPath $Path -ErrorAction Stop
+        $timestampSigner = 'none'
+        if ($sig) {
+            $tsProp = $sig.PSObject.Properties['TimeStamperCertificate']
+            if ($null -ne $tsProp -and $null -ne $tsProp.Value) {
+                $timestampSigner = [string]$tsProp.Value.Subject
             }
         }
-        $result = [PSCustomObject]@{
-            Passed = $passed; Policy = $SignaturePolicy; Status = $status
-            Signer = $signer; Thumbprint = $thumbprint; Reason = $reason
-            TimestampSigner = $timestampSigner
-        }
-        $signatureCheck = if ($passed) { 'PASS' } else { "FAIL ($reason)" }
-    }
+        $cert = if ($sig) { $sig.SignerCertificate } else { $null }
+        $status = if ($sig) { [string]$sig.Status } else { 'Unknown' }
+        $signer = if ($cert) { [string]$cert.Subject } else { 'Unsigned' }
+        $thumbprint = if ($cert) { ([string]$cert.Thumbprint).Replace(' ', '').ToUpperInvariant() } else { '' }
 
-    if ($records.ContainsKey('current')) {
-        $record = $records['current']
-        if (-not ([string]$record.SignatureCheck).StartsWith('FAIL')) {
-            $record.SignatureCheck = $signatureCheck
-            $record.Signer = [string]$result.Signer
-            if ($thumbprint) { $record.Signer = "$($result.Signer) (thumbprint $thumbprint)" }
+        $hasSigner = -not [string]::IsNullOrWhiteSpace($ExpectedSigner)
+        $hasThumb = -not [string]::IsNullOrEmpty($ExpectedThumbprint)
+        if ($SignaturePolicy -eq 'hash-only' -and -not $hasThumb) {
+            $result = [PSCustomObject]@{
+                Passed = $true; Policy = 'hash-only'; Status = $status
+                Signer = if ($signer -eq 'Unsigned') { 'Unsigned (explicit hash-only policy)' } else { $signer }
+                Thumbprint = $thumbprint
+                Reason = 'Allowed by explicit hash-only manifest policy after SHA-256 verification'
+                TimestampSigner = $timestampSigner
+            }
+            $signatureCheck = "not required (hash-only; observed status: $status)"
+        } else {
+            $passed = ($status -eq 'Valid' -and $null -ne $cert)
+            $reason = if ($passed) { 'Valid Authenticode signature' } else { "Authenticode status is '$status' (expected Valid)" }
+            if ($passed -and -not $hasSigner -and -not $hasThumb) {
+                $passed = $false
+                $reason = 'No expected signer or certificate thumbprint was provided'
+            }
+            if ($passed -and $hasThumb) {
+                $wantedThumb = $ExpectedThumbprint.Replace(' ', '').ToUpperInvariant()
+                if ($wantedThumb -cnotmatch '^[0-9A-F]{40}$') {
+                    $passed = $false
+                    $reason = 'Expected certificate thumbprint is not a valid 40-hex SHA-1 thumbprint'
+                } elseif (-not [string]::Equals($thumbprint, $wantedThumb, [StringComparison]::Ordinal)) {
+                    $passed = $false
+                    $reason = "Certificate thumbprint '$thumbprint' does not match the expected thumbprint '$wantedThumb'"
+                }
+            }
+            # A thumbprint identifies one certificate. Without one, the full subject must match exactly.
+            # If both are supplied, both must match.
+            if ($passed -and $hasSigner) {
+                if (-not [string]::Equals($signer, $ExpectedSigner, [StringComparison]::Ordinal)) {
+                    $passed = $false
+                    $reason = "Signer '$signer' does not exactly match the expected publisher '$ExpectedSigner'"
+                }
+            }
+            $result = [PSCustomObject]@{
+                Passed = $passed; Policy = $SignaturePolicy; Status = $status
+                Signer = $signer; Thumbprint = $thumbprint; Reason = $reason
+                TimestampSigner = $timestampSigner
+            }
+            $signatureCheck = if ($passed) { 'PASS' } else { "FAIL ($reason)" }
+        }
+
+        if ($completeCurrent -and $null -ne $activeRecord) {
+            $record = $activeRecord
+            if (-not ([string]$record.SignatureCheck).StartsWith('FAIL')) {
+                $record.SignatureCheck = $signatureCheck
+                $record.Signer = [string]$result.Signer
+                if ($thumbprint) { $record.Signer = "$($result.Signer) (thumbprint $thumbprint)" }
+            }
+        }
+        if (-not $result.Passed -and $FailClosed) {
+            throw (New-WinMacOSVerificationException -Kind signer -Message ("Authenticode verification failed for $Path : $($result.Reason)"))
+        }
+        return $result
+    } finally {
+        if ($completeCurrent -and $records.ContainsKey('current') -and
+            [object]::ReferenceEquals($records['current'], $activeRecord)) {
+            $records.Remove('current')
         }
     }
-    if (-not $result.Passed -and $FailClosed) {
-        throw (New-WinMacOSVerificationException -Kind signer -Message ("Authenticode verification failed for $Path : $($result.Reason)"))
-    }
-    return $result
 }
 
 function Protect-WinMacOSToolsDirectory {
@@ -2438,7 +2493,7 @@ function Write-WinMacOSTrustReport {
                 $signaturePath = $filePath
             }
             if ($signaturePath -and $hashCheckVal -eq 'PASS') {
-                $isolated = @{ HashCheck = $hashCheckVal; SignatureCheck = 'not performed'; Signer = 'not checked'; ActualSha256 = $expected }
+                $isolated = @{ HashCheck = $hashCheckVal; SignatureCheck = 'not performed'; Signer = 'not checked'; ActualSha256 = $expected; FilePath = $signaturePath }
                 $savedCurrent = $records.ContainsKey('current')
                 $previous = $null
                 if ($savedCurrent) { $previous = $records['current'] }
@@ -2488,6 +2543,14 @@ function Write-WinMacOSTrustReport {
         [void]$sb.AppendLine("Signer          : $signerVal")
         [void]$sb.AppendLine("Result          : $resultVal")
         [void]$sb.AppendLine('------------------------------------------------------------------------')
+    }
+
+    try {
+        foreach ($profileMessage in @(Get-WinMacOSOpenSshSavedProfileMessage -ErrorAction Stop)) {
+            [void]$sb.AppendLine([string]$profileMessage)
+        }
+    } catch {
+        [void]$sb.AppendLine("OpenSSH original saved firewall profile could not be read: $($_.Exception.Message)")
     }
 
     $content = $sb.ToString()
@@ -3509,6 +3572,218 @@ function Write-WinMacOSHandleRelativeText {
 }
 
 
+function Get-WinMacOSOpenSshProperty {
+    param($Object, [string]$Name)
+    if ($null -ne $Object) {
+        $prop = $Object.PSObject.Properties[$Name]
+        if ($null -ne $prop) { return $prop.Value }
+    }
+    return $null
+}
+
+function Invoke-WinMacOSOpenSshFirewallQuery {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][string]$Command,
+        $InputObject
+    )
+    $queryErrors = @()
+    $result = @()
+    if ($PSBoundParameters.ContainsKey('InputObject')) {
+        $result = @($InputObject | & $Command -ErrorAction SilentlyContinue -ErrorVariable +queryErrors)
+    } else {
+        $result = @(& $Command -ErrorAction SilentlyContinue -ErrorVariable +queryErrors)
+    }
+    foreach ($qe in $queryErrors) {
+        $isMissing = ([string]$qe.CategoryInfo.Category -eq 'ObjectNotFound') -or
+            ([string]$qe.FullyQualifiedErrorId -like '*NoMatching*') -or
+            ([string]$qe.Exception.Message -like 'No MSFT_* objects found*')
+        if (-not $isMissing) { throw $qe }
+    }
+    foreach ($item in $result) {
+        if ($null -ne $item) { $item }
+    }
+}
+
+function Test-WinMacOSOpenSshSshdProgram {
+    param([string]$Program)
+    if ([string]::IsNullOrWhiteSpace($Program)) { return $false }
+    $candidate = $Program.Trim().Trim([char]34).Trim()
+    $accepted = @('%SystemRoot%\System32\OpenSSH\sshd.exe', '%windir%\System32\OpenSSH\sshd.exe')
+    if ($env:SystemRoot) {
+        $accepted += ($env:SystemRoot.TrimEnd([char]92) + '\System32\OpenSSH\sshd.exe')
+    }
+    foreach ($a in $accepted) {
+        if ([string]::Equals($candidate, $a, [System.StringComparison]::OrdinalIgnoreCase)) { return $true }
+    }
+    return $false
+}
+
+function Test-WinMacOSOpenSshPort22 {
+    param($PortFilter)
+    $protocol = [string](Get-WinMacOSOpenSshProperty -Object $PortFilter -Name 'Protocol')
+    if ($protocol -notin @('TCP', '6', 'Any', '256', '')) { return $false }
+    $ports = Get-WinMacOSOpenSshProperty -Object $PortFilter -Name 'LocalPort'
+    foreach ($entry in @($ports)) {
+        foreach ($part in ([string]$entry -split ',')) {
+            $p = $part.Trim()
+            if ($p -eq '22') { return $true }
+            if ($p -match '^(\d{1,5})\s*-\s*(\d{1,5})$') {
+                if ([int]$Matches[1] -le 22 -and [int]$Matches[2] -ge 22) { return $true }
+            }
+        }
+    }
+    return $false
+}
+
+function Get-WinMacOSOpenSshAdditionalFirewallRules {
+    [CmdletBinding()]
+    param()
+    if (-not (Get-Command Get-NetFirewallRule -ErrorAction SilentlyContinue)) { return }
+    $hasApp = [bool](Get-Command Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue)
+    $hasPort = [bool](Get-Command Get-NetFirewallPortFilter -ErrorAction SilentlyContinue)
+    if (-not $hasApp -or -not $hasPort) {
+        if (Get-Command Test-WinMacOSIsWindows -ErrorAction SilentlyContinue) {
+            if (-not (Test-WinMacOSIsWindows)) { return }
+        } else {
+            return
+        }
+        throw 'Windows Firewall application or port filters are unavailable.'
+    }
+
+    $matchesByName = @{}
+    $ordered = New-Object System.Collections.Generic.List[object]
+    $candidates = New-Object System.Collections.Generic.List[object]
+
+    foreach ($filter in @(Invoke-WinMacOSOpenSshFirewallQuery -Command 'Get-NetFirewallApplicationFilter')) {
+        $program = [string](Get-WinMacOSOpenSshProperty -Object $filter -Name 'Program')
+        if (Test-WinMacOSOpenSshSshdProgram -Program $program) {
+            foreach ($rule in @(Invoke-WinMacOSOpenSshFirewallQuery -Command 'Get-NetFirewallRule' -InputObject $filter)) {
+                $candidates.Add($rule)
+            }
+        }
+    }
+    foreach ($filter in @(Invoke-WinMacOSOpenSshFirewallQuery -Command 'Get-NetFirewallPortFilter')) {
+        if (Test-WinMacOSOpenSshPort22 -PortFilter $filter) {
+            foreach ($rule in @(Invoke-WinMacOSOpenSshFirewallQuery -Command 'Get-NetFirewallRule' -InputObject $filter)) {
+                $labels = @(
+                    [string](Get-WinMacOSOpenSshProperty -Object $rule -Name 'DisplayName'),
+                    [string](Get-WinMacOSOpenSshProperty -Object $rule -Name 'Group'),
+                    [string](Get-WinMacOSOpenSshProperty -Object $rule -Name 'DisplayGroup')
+                )
+                foreach ($label in $labels) {
+                    if ($label -match '(?i)OpenSSH') {
+                        $candidates.Add($rule)
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    foreach ($rule in $candidates) {
+        $name = [string](Get-WinMacOSOpenSshProperty -Object $rule -Name 'Name')
+        if (-not $name -or $name -ieq 'OpenSSH-Server-In-TCP') { continue }
+        $direction = [string](Get-WinMacOSOpenSshProperty -Object $rule -Name 'Direction')
+        $action = [string](Get-WinMacOSOpenSshProperty -Object $rule -Name 'Action')
+        if ($direction -notin @('Inbound', '1')) { continue }
+        if ($action -notin @('Allow', '2')) { continue }
+        $key = $name.ToLowerInvariant()
+        if (-not $matchesByName.ContainsKey($key)) {
+            $matchesByName[$key] = $true
+            $ordered.Add($rule)
+        }
+    }
+    foreach ($rule in $ordered) { $rule }
+}
+
+function Save-WinMacOSOpenSshAdditionalRuleSnapshot {
+    [CmdletBinding()]
+    param([Parameter(Mandatory = $true)]$Rule)
+    $state = Read-BackupState -ErrorAction Stop
+    if (-not $state) {
+        $state = [PSCustomObject]@{
+            schemaVersion = 1
+            timestamp     = (Get-Date).ToUniversalTime().ToString('o')
+        }
+    }
+    $saved = @()
+    $existing = $state.PSObject.Properties['openSshAdditionalFirewallRules']
+    if ($existing -and $null -ne $existing.Value) { $saved = @($existing.Value) }
+    $name = [string]$Rule.Name
+    foreach ($item in $saved) {
+        if ([string]$item.name -ieq $name) { return }
+    }
+    $saved += [PSCustomObject]@{
+        name    = $name
+        enabled = [string](Get-WinMacOSOpenSshProperty -Object $Rule -Name 'Enabled')
+        profile = [string](Get-WinMacOSOpenSshProperty -Object $Rule -Name 'Profile')
+    }
+    $state | Add-Member -NotePropertyName 'openSshAdditionalFirewallRules' -NotePropertyValue @($saved) -Force
+    Save-BackupState -State $state -ErrorAction Stop
+}
+
+function Get-WinMacOSOpenSshKeysAcl {
+    [CmdletBinding()]
+    param([Parameter(Mandatory = $true)][string]$Path)
+    $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop
+    $entries = New-Object System.Collections.Generic.List[object]
+    foreach ($ace in @($acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))) {
+        $entries.Add([PSCustomObject]@{
+            Sid       = [string]$ace.IdentityReference.Value
+            Type      = [string]$ace.AccessControlType
+            Inherited = [bool]$ace.IsInherited
+        })
+    }
+    return [PSCustomObject]@{
+        Protected = [bool]$acl.AreAccessRulesProtected
+        Entries   = $entries.ToArray()
+    }
+}
+
+function Get-WinMacOSOpenSshSavedProfileMessage {
+    [CmdletBinding()]
+    param()
+    $state = Read-BackupState -ErrorAction Stop
+    if (-not $state) { return }
+    $messages = New-Object System.Collections.Generic.List[string]
+    $snap = Get-WinMacOSOpenSshProperty -Object $state -Name 'openSsh'
+    if ($snap) {
+        $profile = [string](Get-WinMacOSOpenSshProperty -Object $snap -Name 'firewallRuleProfile')
+        $existed = Get-WinMacOSOpenSshProperty -Object $snap -Name 'firewallRuleExisted'
+        if ($profile) {
+            $messages.Add("Original saved firewallRuleProfile for OpenSSH-Server-In-TCP: $profile. The kit uses Private only and does not automatically restore the earlier profile; restore it by hand if you want it back.")
+        } elseif ($existed -is [bool] -and -not $existed) {
+            $messages.Add('Original saved firewallRuleProfile for OpenSSH-Server-In-TCP: none (the rule did not exist before the kit ran).')
+        } else {
+            $messages.Add('Original saved firewallRuleProfile for OpenSSH-Server-In-TCP: not recorded in this snapshot.')
+        }
+    }
+    $additional = Get-WinMacOSOpenSshProperty -Object $state -Name 'openSshAdditionalFirewallRules'
+    foreach ($item in @($additional)) {
+        if ($null -ne $item) {
+            $messages.Add("Additional OpenSSH firewall rule '$($item.name)' was disabled by containment. Original saved state: Enabled=$($item.enabled), Profile=$($item.profile). It remains disabled; re-enable it by hand if you want it back.")
+        }
+    }
+    foreach ($m in $messages) { $m }
+}
+
+function Test-WinMacOSOpenSshExistingExposure {
+    [CmdletBinding()]
+    param()
+    # Used when the reconcile task cannot be registered and Enable-OpenSSH is not started.
+    $cap = Get-WindowsCapability -Online -Name 'OpenSSH.Server~~~~0.0.1.0' -ErrorAction Stop
+    if ($cap -and ([string]$cap.State -ne 'NotPresent')) { return $true }
+    $svc = Get-Service -Name sshd -ErrorAction SilentlyContinue
+    if ($svc) { return $true }
+    if (Get-Command Get-NetFirewallRule -ErrorAction SilentlyContinue) {
+        $rule = Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue
+        if ($rule) { return $true }
+        if (@(Get-WinMacOSOpenSshAdditionalFirewallRules -ErrorAction Stop).Count -gt 0) { return $true }
+    }
+    return $false
+}
+
 function Test-WinMacOSOpenSshHardened {
     [CmdletBinding()]
     param(
@@ -3529,7 +3804,36 @@ function Test-WinMacOSOpenSshHardened {
     }
     try {
         $cfgText = [System.IO.File]::ReadAllText($sshdConfig)
-        return ($cfgText -match '(?m)^\s*PasswordAuthentication\s+no\s*$') -and ($cfgText -match '(?m)^\s*PubkeyAuthentication\s+yes\s*$')
+        if (-not (($cfgText -match '(?m)^\s*PasswordAuthentication\s+no\s*$') -and ($cfgText -match '(?m)^\s*PubkeyAuthentication\s+yes\s*$'))) {
+            return $false
+        }
+
+        $rule = Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue
+        if (-not $rule) { return $false }
+        if ([string]$rule.Enabled -notin @('True', '1')) { return $false }
+        if ([string]$rule.Profile -ine 'Private') { return $false }
+
+        $service = Get-Service -Name sshd -ErrorAction SilentlyContinue
+        if (-not $service) { return $false }
+        if ([string]$service.StartType -ine 'Automatic') { return $false }
+
+        foreach ($extra in @(Get-WinMacOSOpenSshAdditionalFirewallRules -ErrorAction Stop)) {
+            if ([string]$extra.Enabled -notin @('False', '0')) {
+                if ([string]$extra.Profile -ine 'Private') { return $false }
+            }
+        }
+
+        $adminKeys = Join-Path (Join-Path $env:ProgramData 'ssh') 'administrators_authorized_keys'
+        if (Test-Path -LiteralPath $adminKeys) {
+            Assert-WinMacOSNoReparsePoint -Path $adminKeys -ErrorAction Stop
+            $keysAcl = Get-WinMacOSOpenSshKeysAcl -Path $adminKeys -ErrorAction Stop
+            if (-not $keysAcl.Protected) { return $false }
+            foreach ($entry in @($keysAcl.Entries)) {
+                if ($entry.Inherited) { return $false }
+                if ([string]$entry.Sid -notin @('S-1-5-32-544', 'S-1-5-18')) { return $false }
+            }
+        }
+        return $true
     } catch {
         return $false
     }
@@ -3573,6 +3877,28 @@ function Invoke-WinMacOSOpenSshContainment {
         $errors.Add("firewall containment failed: $($_.Exception.Message)")
     }
 
+    # 1b. Disable other inbound allow rules tied to sshd.exe or to OpenSSH on TCP 22.
+    #     Save each rule's prior state first so it can be reported on revert.
+    try {
+        foreach ($extraRule in @(Get-WinMacOSOpenSshAdditionalFirewallRules -ErrorAction Stop)) {
+            try {
+                if ([string]$extraRule.Enabled -notin @('False', '0')) {
+                    try {
+                        Save-WinMacOSOpenSshAdditionalRuleSnapshot -Rule $extraRule -ErrorAction Stop
+                    } catch {
+                        $errors.Add("could not save prior state of additional OpenSSH firewall rule $($extraRule.Name): $($_.Exception.Message)")
+                    }
+                    Disable-NetFirewallRule -InputObject $extraRule -ErrorAction Stop
+                    Write-WinMacOSLog -Message "Contained additional OpenSSH firewall rule $($extraRule.Name) (disabled)." -LogName $LogName
+                }
+            } catch {
+                $errors.Add("additional OpenSSH firewall rule $($extraRule.Name) containment failed: $($_.Exception.Message)")
+            }
+        }
+    } catch {
+        $errors.Add("additional OpenSSH firewall discovery failed: $($_.Exception.Message)")
+    }
+
     # 2. Set sshd service to Disabled and stop it if present.
     try {
         $svc = Get-Service -Name sshd -ErrorAction SilentlyContinue
@@ -3607,6 +3933,15 @@ function Invoke-WinMacOSOpenSshContainment {
         }
     } catch {
         $errors.Add("firewall containment verification failed: $($_.Exception.Message)")
+    }
+    try {
+        foreach ($extraAfter in @(Get-WinMacOSOpenSshAdditionalFirewallRules -ErrorAction Stop)) {
+            if ([string]$extraAfter.Enabled -notin @('False', '0')) {
+                $errors.Add("additional OpenSSH firewall rule $($extraAfter.Name) is still enabled after containment")
+            }
+        }
+    } catch {
+        $errors.Add("additional OpenSSH firewall verification failed: $($_.Exception.Message)")
     }
     try {
         $svcAfter = Get-Service -Name sshd -ErrorAction SilentlyContinue
@@ -3714,6 +4049,7 @@ Export-ModuleMember -Function @(
     'Resolve-WinMacOSThemeConfigRestore',
     'Get-WinMacOSDownloadPins',
     'Test-WinMacOSAuthenticodeSignature',
+    'Clear-WinMacOSCurrentTrustRecord',
     'Protect-WinMacOSToolsDirectory',
     'Get-WingetPackageTrustInfo',
     'Write-WinMacOSTrustReport',
@@ -3723,5 +4059,8 @@ Export-ModuleMember -Function @(
     'Test-WinMacOSOpenSshHardened',
     'Invoke-WinMacOSOpenSshContainment',
     'Register-WinMacOSOpenSshReconcileTask',
-    'Unregister-WinMacOSOpenSshReconcileTask'
+    'Unregister-WinMacOSOpenSshReconcileTask',
+    'Get-WinMacOSOpenSshAdditionalFirewallRules',
+    'Test-WinMacOSOpenSshExistingExposure',
+    'Get-WinMacOSOpenSshSavedProfileMessage'
 )

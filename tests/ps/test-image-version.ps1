@@ -157,8 +157,11 @@ if ($RunBuilder) {
         Copy-Item -LiteralPath $SourceImagePath -Destination $DestinationImagePath
         Add-Content -LiteralPath (Join-Path $env:VFIX_TMP 'exports.txt') -Value $SourceIndex
     }
+    $global:VfixMountDirs = New-Object System.Collections.Generic.List[string]
     function global:Mount-WindowsImage {
         param([string]$ImagePath, [int]$Index, [string]$Path, [switch]$ReadOnly, $ErrorAction)
+        $global:VfixMountDirs.Add($Path)
+        Add-Content -LiteralPath (Join-Path $env:VFIX_TMP 'mock-mounts.txt') -Value $Path
         New-Item -ItemType Directory -Path $Path -Force | Out-Null
         [System.IO.File]::WriteAllText((Join-Path $Path 'content.txt'), 'same content')
     }
@@ -174,8 +177,33 @@ if ($RunBuilder) {
     }
     if ($env:VFIX_TRIM -eq '1') { $builderArgs['TrimEditions'] = $true }
     if ($env:VFIX_EDITION) { $builderArgs['Edition'] = $env:VFIX_EDITION }
-    & $Builder @builderArgs
-    exit $LASTEXITCODE
+    $builderExit = 1
+    $leaked = @()
+    try {
+        & $Builder @builderArgs
+        $builderExit = $LASTEXITCODE
+        # The mocked dismount intentionally leaves content.txt behind so this checks
+        # that the builder itself removes the directory after a clean dismount.
+        $leaked = @($global:VfixMountDirs | Where-Object { Test-Path -LiteralPath $_ })
+    }
+    finally {
+        foreach ($mockMount in $global:VfixMountDirs) {
+            if ($mockMount -and (Test-Path -LiteralPath $mockMount)) {
+                $mockAttrs = [System.IO.File]::GetAttributes($mockMount)
+                if (($mockAttrs -band [System.IO.FileAttributes]::ReparsePoint) -eq 0) {
+                    Remove-Item -LiteralPath $mockMount -Recurse -Force -ErrorAction Stop
+                }
+                else {
+                    [System.IO.Directory]::Delete($mockMount, $false)
+                }
+            }
+        }
+    }
+    if ($leaked.Count -gt 0) {
+        Write-Output "Builder left temporary mount directories: $($leaked -join ', ')"
+        exit 1
+    }
+    exit $builderExit
 }
 
 $script:failures = 0
@@ -597,6 +625,8 @@ if (-not $TempDir) {
     $ownTemp = $true
 }
 $root = Join-Path $TempDir 'version-mock'
+$script:VersionMountLog = Join-Path $root 'mock-mounts.txt'
+$script:VersionCreatedMounts = New-Object System.Collections.Generic.List[string]
 $savedEnv = @{}
 foreach ($key in @('PATH', 'VFIX_TMP', 'VFIX_VERSION', 'VFIX_TRIM_VERSION', 'VFIX_NULL', 'VFIX_TRIM', 'VFIX_LANG_CASE', 'VFIX_TRIM_LANG_MISMATCH', 'VFIX_SPARSE', 'VFIX_EDITION', 'VFIX_MATRIX')) {
     $savedEnv[$key] = [Environment]::GetEnvironmentVariable($key)
@@ -620,8 +650,19 @@ function Invoke-MockBuild {
     $env:VFIX_NULL = if ($NullVersion) { '1' } else { '0' }
     $env:VFIX_TRIM = if ($Trim) { '1' } else { '0' }
     $pwshExe = (Get-Process -Id $PID).Path
-    $log = & $pwshExe -NoLogo -NoProfile -NonInteractive -File $PSCommandPath -Builder $Builder -RunBuilder 2>&1 | Out-String
-    return @{ Code = $LASTEXITCODE; Log = $log }
+    try {
+        $log = & $pwshExe -NoLogo -NoProfile -NonInteractive -File $PSCommandPath -Builder $Builder -RunBuilder 2>&1 | Out-String
+        $code = $LASTEXITCODE
+    }
+    finally {
+        if (Test-Path -LiteralPath $script:VersionMountLog) {
+            foreach ($createdMount in @(Get-Content -LiteralPath $script:VersionMountLog)) {
+                if ($createdMount) { $script:VersionCreatedMounts.Add([string]$createdMount) }
+            }
+            Remove-Item -LiteralPath $script:VersionMountLog -Force
+        }
+    }
+    return @{ Code = $code; Log = $log }
 }
 
 function Assert-Captured {
@@ -915,10 +956,14 @@ Test-Case 'real WIM metadata fixture matches wimlib XML and DISM-shaped mapping'
     $real = '/tmp/isom/install.wim'
     if (Test-Path -LiteralPath $real) {
         $xmlPath = Join-Path ([System.IO.Path]::GetTempPath()) ('real-wim-' + [guid]::NewGuid().ToString('N') + '.xml')
-        & /usr/bin/wimlib-imagex info $real --extract-xml $xmlPath | Out-Null
-        $bytes = [System.IO.File]::ReadAllBytes($xmlPath)
-        $text = [System.Text.Encoding]::Unicode.GetString($bytes)
-        Remove-Item -LiteralPath $xmlPath -Force
+        try {
+            & /usr/bin/wimlib-imagex info $real --extract-xml $xmlPath | Out-Null
+            $bytes = [System.IO.File]::ReadAllBytes($xmlPath)
+            $text = [System.Text.Encoding]::Unicode.GetString($bytes)
+        }
+        finally {
+            if (Test-Path -LiteralPath $xmlPath) { Remove-Item -LiteralPath $xmlPath -Force }
+        }
         $doc = ConvertFrom-WimXmlText -Text $text
         foreach ($img in @($fixture.images)) {
             $node = $doc.DocumentElement.SelectSingleNode("IMAGE[@INDEX='$($img.index)']")
@@ -990,8 +1035,36 @@ Test-Case 'CI diagnostic dump records DISM property names and types' {
 }
 }
 finally {
-    foreach ($key in $savedEnv.Keys) { [Environment]::SetEnvironmentVariable($key, $savedEnv[$key]) }
-    if ($ownTemp -and (Test-Path -LiteralPath $TempDir)) { Remove-Item -LiteralPath $TempDir -Recurse -Force }
+    try {
+        if (Test-Path -LiteralPath $script:VersionMountLog) {
+            foreach ($createdMount in @(Get-Content -LiteralPath $script:VersionMountLog)) {
+                if ($createdMount) { $script:VersionCreatedMounts.Add([string]$createdMount) }
+            }
+        }
+        $remainingMounts = @($script:VersionCreatedMounts | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -Unique)
+        if ($remainingMounts.Count -eq 0) {
+            Write-Output ("[v12] PASS: no win11macos-mnt-* directories created by image-version tests remain ({0} checked)" -f $script:VersionCreatedMounts.Count)
+        }
+        else {
+            $script:failures++
+            Write-Output ("[v12] FAIL: win11macos-mnt-* directories remain: " + ($remainingMounts -join ', '))
+        }
+    }
+    finally {
+        foreach ($createdMount in $script:VersionCreatedMounts) {
+            if ($createdMount -and (Test-Path -LiteralPath $createdMount)) {
+                $mountAttrs = [System.IO.File]::GetAttributes($createdMount)
+                if (($mountAttrs -band [System.IO.FileAttributes]::ReparsePoint) -eq 0) {
+                    Remove-Item -LiteralPath $createdMount -Recurse -Force -ErrorAction Stop
+                }
+                else {
+                    [System.IO.Directory]::Delete($createdMount, $false)
+                }
+            }
+        }
+        foreach ($key in $savedEnv.Keys) { [Environment]::SetEnvironmentVariable($key, $savedEnv[$key]) }
+        if ($ownTemp -and (Test-Path -LiteralPath $TempDir)) { Remove-Item -LiteralPath $TempDir -Recurse -Force }
+    }
 }
 if ($script:failures -gt 0) { exit 1 }
 exit 0

@@ -210,6 +210,9 @@ if (-not $existingState -or $ForceSnapshot -or $extrasOnlyState) {
         $state | Add-Member -MemberType NoteProperty -Name 'openSsh' -Value $existingState.openSsh -Force
         Write-WinMacOSLog -Message 'Preserved existing OpenSSH snapshot.' -LogName $logName
     }
+    if ($existingState -and $existingState.PSObject.Properties['openSshAdditionalFirewallRules']) {
+        $state | Add-Member -MemberType NoteProperty -Name 'openSshAdditionalFirewallRules' -Value $existingState.openSshAdditionalFirewallRules -Force
+    }
     Save-BackupState -State $state
     Write-WinMacOSLog -Message 'Baseline state snapshot written.' -LogName $logName
 } else {
@@ -338,6 +341,7 @@ $cursorResult = 'NOT VERIFIED (cursor archive unavailable)'
 if (-not (Test-Path -LiteralPath $cursorZip)) {
     try {
         Invoke-SafeHttpsDownload -Url $cursorUrls[$cursorZipName] -Destination $cursorZip -ExpectedSha256 $cursorExpectedHashes[$cursorZipName]
+        Clear-WinMacOSCurrentTrustRecord
     } catch {
         $cursorResult = "FAIL (cursor download failed: $($_.Exception.Message))"
         if ((Get-Command -Name Test-WinMacOSVerificationFailure -ErrorAction SilentlyContinue) -and (Test-WinMacOSVerificationFailure -ErrorRecord $_)) {

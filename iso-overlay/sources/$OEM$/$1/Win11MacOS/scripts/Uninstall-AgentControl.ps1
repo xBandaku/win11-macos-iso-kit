@@ -201,6 +201,16 @@ if ($shortcutTargets.Count -gt 0) {
     }
 }
 
+# Report the saved original firewall profile so the user can restore it by hand.
+try {
+    foreach ($sshProfileMessage in @(Get-WinMacOSOpenSshSavedProfileMessage -ErrorAction Stop)) {
+        Write-Host ([string]$sshProfileMessage)
+        Write-WinMacOSLog -Message ([string]$sshProfileMessage) -LogName $logName
+    }
+} catch {
+    Write-WinMacOSLog -Message "Could not report the original saved OpenSSH firewall profile: $_" -Level 'WARN' -LogName $logName
+}
+
 if ($DisableOpenSSH) {
     $sshdConfig = Join-Path $env:ProgramData 'ssh\sshd_config'
     $openSshMarker = Join-Path (Join-Path $kitRoot 'state') 'openssh-hardened.marker'

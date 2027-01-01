@@ -24,7 +24,6 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $work = Join-Path ([IO.Path]::GetTempPath()) ("oscdimg-smoke-" + [Guid]::NewGuid().ToString('N').Substring(0, 8))
-[void][IO.Directory]::CreateDirectory($work)
 
 $status = 'fail'
 $cases = @()
@@ -32,6 +31,7 @@ $errText = ''
 $lastHash = ''
 
 try {
+    [void][IO.Directory]::CreateDirectory($work)
     $oscdimg = Get-Command 'oscdimg.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
     if (-not $oscdimg) {
         foreach ($root in @($env:ProgramFiles, ${env:ProgramFiles(x86)})) {

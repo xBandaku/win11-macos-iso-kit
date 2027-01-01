@@ -252,6 +252,10 @@ CURSOR_REPORT = r"""
 function Initialize-WinMacOSDirectories { }
 function Get-WinMacOSStagingDirectory { return 'staging' }
 function Clear-WinMacOSStagingDirectory { }
+function Clear-WinMacOSCurrentTrustRecord {
+    $records = [AppDomain]::CurrentDomain.GetData('Win11MacOS.TrustVerificationRecords')
+    if ($null -ne $records) { $records.Remove('current') }
+}
 function Invoke-SafeHttpsDownload {
  [CmdletBinding()] param($Url,$Destination,$ExpectedSha256)
  throw 'simulated download failure'

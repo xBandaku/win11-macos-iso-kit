@@ -337,8 +337,8 @@ def test_uninstall_agent_shortcuts_respect_elevation(tmp_path, mode):
     if mode in ("unknown", "linked-start-menu") and os.name == "nt":
         pytest.skip("uses Linux elevation detection or symbolic links")
 
-    import tempfile
-    fixture = Path(tempfile.mkdtemp(prefix="shortcut-fixture-", dir=str(tmp_path)))
+    fixture = tmp_path / "shortcut-fixture"
+    fixture.mkdir()
     desktop = fixture / "Desktop"
     programs = fixture / "Start Menu" / "Programs"
     start = programs / "Win11 macOS"

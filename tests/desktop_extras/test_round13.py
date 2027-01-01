@@ -229,10 +229,20 @@ function Set-Acl {{
     if ($killStep -eq 'acl_admin_keys') {{ throw 'SIMULATED_KILL:acl_admin_keys' }}
     $script:state.aclSet = $true
 }}
+function Get-Acl {{ [CmdletBinding()] param([string]$LiteralPath)
+  $mockAcl = [PSCustomObject]@{{ AreAccessRulesProtected = $script:state.aclSet }}
+  $mockAcl | Add-Member -MemberType ScriptMethod -Name GetAccessRules -Value {{
+    param($a, $b, $c)
+    foreach ($sid in @('S-1-5-32-544', 'S-1-5-18')) {{
+      [PSCustomObject]@{{ IdentityReference = [PSCustomObject]@{{ Value = $sid }}; AccessControlType = 'Allow'; IsInherited = $false }}
+    }}
+  }}
+  return $mockAcl
+}}
 function Unregister-WinMacOSOpenSshReconcileTask {{ param([string]$LogName='') $script:state.reconcileUnregistered = $true }}
 
 $commonSrc = [System.IO.File]::ReadAllText('{COMMON_PSM1}')
-foreach ($fn in @('Test-WinMacOSOpenSshHardened', 'Invoke-WinMacOSOpenSshContainment')) {{
+foreach ($fn in @('Get-WinMacOSOpenSshProperty', 'Invoke-WinMacOSOpenSshFirewallQuery', 'Test-WinMacOSOpenSshSshdProgram', 'Test-WinMacOSOpenSshPort22', 'Get-WinMacOSOpenSshAdditionalFirewallRules', 'Save-WinMacOSOpenSshAdditionalRuleSnapshot', 'Get-WinMacOSOpenSshKeysAcl', 'Test-WinMacOSOpenSshHardened', 'Invoke-WinMacOSOpenSshContainment')) {{
     $m = [regex]::Match($commonSrc, "(?ms)^function $fn \{{.*?^\}}")
     if (-not $m.Success) {{ throw "Missing $fn" }}
     Invoke-Expression $m.Value
@@ -342,7 +352,7 @@ $env:ProgramData = '{prog_data}'
 $nl = [char]10
 
 $commonSrc = [System.IO.File]::ReadAllText('{COMMON_PSM1}')
-foreach ($fn in @('Test-WinMacOSOpenSshHardened', 'Invoke-WinMacOSOpenSshContainment')) {{
+foreach ($fn in @('Get-WinMacOSOpenSshProperty', 'Invoke-WinMacOSOpenSshFirewallQuery', 'Test-WinMacOSOpenSshSshdProgram', 'Test-WinMacOSOpenSshPort22', 'Get-WinMacOSOpenSshAdditionalFirewallRules', 'Save-WinMacOSOpenSshAdditionalRuleSnapshot', 'Get-WinMacOSOpenSshKeysAcl', 'Test-WinMacOSOpenSshHardened', 'Invoke-WinMacOSOpenSshContainment')) {{
     $m = [regex]::Match($commonSrc, "(?ms)^function $fn \{{.*?^\}}")
     Invoke-Expression $m.Value
 }}
@@ -377,6 +387,10 @@ $afterContain = [PSCustomObject]@{{
 
 [System.IO.File]::WriteAllText((Join-Path $env:ProgramData 'ssh/sshd_config'), ("PasswordAuthentication no" + $nl + "PubkeyAuthentication yes" + $nl))
 [System.IO.File]::WriteAllText((Join-Path $kitRoot 'state/openssh-hardened.marker'), ("status=hardened" + $nl))
+$script:fwProfile = 'Private'
+$script:fwEnabled = 'True'
+$script:svcStart = 'Automatic'
+$script:svcStatus = 'Running'
 $afterHardened = Test-WinMacOSOpenSshHardened -KitRoot $kitRoot
 
 [PSCustomObject]@{{
@@ -612,6 +626,20 @@ function global:Start-Process {{ [CmdletBinding()] param([string]$FilePath, $Arg
   $proc | Add-Member -MemberType ScriptMethod -Name Dispose -Value {{ }}
   return $proc }}
 function global:Set-Acl {{ [CmdletBinding()] param([string]$LiteralPath, $AclObject); Kill-At 'acl_admin_keys' }}
+if ('{pre_hardened}' -eq 'True') {{
+  $global:S.cap = $true; $global:S.svc = $true; $global:S.start = 'Automatic'; $global:S.status = 'Running'
+  $global:S.fw = $true; $global:S.profile = 'Private'; $global:S.enabled = 'True'
+}}
+function global:Get-Acl {{ [CmdletBinding()] param([string]$LiteralPath)
+  $mock = [PSCustomObject]@{{ AreAccessRulesProtected = $true }}
+  $mock | Add-Member -MemberType ScriptMethod -Name GetAccessRules -Value {{
+    param($a, $b, $c)
+    [PSCustomObject]@{{ IdentityReference = [PSCustomObject]@{{ Value = 'S-1-5-32-544' }}; AccessControlType = 'Allow'; IsInherited = $false }}
+    [PSCustomObject]@{{ IdentityReference = [PSCustomObject]@{{ Value = 'S-1-5-18' }}; AccessControlType = 'Allow'; IsInherited = $false }}
+  }}
+  return $mock
+}}
+
 function global:Get-ScheduledTask {{ [CmdletBinding()] param([string]$TaskName); if ($global:S.task) {{ return [PSCustomObject]@{{ TaskName = $TaskName }} }}; return $null }}
 function global:Unregister-ScheduledTask {{ [CmdletBinding()] param([string]$TaskName, [switch]$Confirm); $global:S.task = $false; $global:S.order.Add('task_removed') }}
 
@@ -712,4 +740,4 @@ def test_real_reconcile_already_hardened_removes_task() -> None:
     assert data["exit"] == 0, data
     assert data["marker"] is True, data
     assert "reconcile_child" not in data["order"], data
-    assert data["start"] == "Manual", data
+    assert data["start"] == "Automatic", data

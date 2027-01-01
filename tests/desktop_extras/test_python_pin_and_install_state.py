@@ -228,6 +228,7 @@ def test_first_logon_skips_hot_corners_after_agent_failure(tmp_path, monkeypatch
         marker.symlink_to(tmp_path / "absent")
     body = SETUP + r'''
 $kitConfig = [pscustomobject]@{ agentControl=[pscustomobject]@{enabled=($env:QA_SCENARIO -notlike 'disabled*')} }
+function Register-WinMacOSOpenSshReconcileTask { [CmdletBinding()] param($KitRoot, $TargetUser, $LogName) }
 $part = Get-ScriptPart 'FirstLogon-Setup.ps1' '# 7. Agent OS Control + OpenSSH' '# Secure scripts again immediately before'
 & ([scriptblock]::Create($part))
 Save-TestResult @{events=$global:Events.ToArray()}

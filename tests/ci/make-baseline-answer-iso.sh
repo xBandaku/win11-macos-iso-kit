@@ -20,7 +20,42 @@ done
 command -v xorriso >/dev/null || { echo "ERROR: xorriso is required to build the baseline answer ISO" >&2; exit 1; }
 
 STAGE="$(mktemp -d "${TMPDIR:-/tmp}/baseline-answer.XXXXXX")"
-trap 'rm -rf -- "${STAGE}"' EXIT
+OWNED_STAGE="$STAGE"
+# Remove only temporary directories created by this script.
+# shellcheck disable=SC2317 # Invoked by traps.
+cleanup() {
+  local rc=$? cleanup_dir cleanup_base cleanup_allowed
+  if [[ $# -gt 0 ]]; then
+    rc="$1"
+  fi
+  trap - EXIT
+  trap '' INT TERM
+  set +e
+  for cleanup_dir in "${OWNED_STAGE:-}" ''; do
+    [[ -n "$cleanup_dir" ]] || continue
+    cleanup_allowed=0
+    if [[ "$cleanup_dir" == /tmp/?* ]]; then
+      cleanup_allowed=1
+    else
+      # Respect an explicitly configured temporary base, only for this script's own directory.
+      cleanup_base="${TMPDIR:-}"
+      if [[ "$cleanup_base" == /* && "$cleanup_base" != / && "$cleanup_dir" == "${cleanup_base%/}"/?* ]]; then
+        cleanup_allowed=1
+      fi
+    fi
+    case "$cleanup_dir/" in
+      */../*|*/./*) cleanup_allowed=0 ;;
+    esac
+    if [[ "$cleanup_allowed" -eq 1 && -d "$cleanup_dir" && ! -L "$cleanup_dir" ]]; then
+      rm -rf -- "$cleanup_dir" || true
+    fi
+  done
+  exit "$rc"
+}
+trap cleanup EXIT INT TERM
+# Pass the conventional signal status to the same cleanup handler.
+trap 'cleanup 130' INT
+trap 'cleanup 143' TERM
 cp -- "${SRC}" "${STAGE}/autounattend.xml"
 mkdir -p -- "$(dirname -- "${OUT}")"
 # Joliet + Rock Ridge so Windows Setup sees the root file name autounattend.xml.

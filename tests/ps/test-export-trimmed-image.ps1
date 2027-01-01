@@ -20,7 +20,9 @@ function Fail([string]$Name, [string]$Detail) {
 # Always use a private directory. -TempDir is accepted for compatibility with the runner;
 # the test never writes into a caller-supplied directory.
 $TempDir = Join-Path ([IO.Path]::GetTempPath()) ('export-trim-' + [guid]::NewGuid().ToString('N'))
-New-Item -ItemType Directory -Path $TempDir | Out-Null
+$script:MockCreatedMountDirs = New-Object System.Collections.Generic.List[string]
+$script:MockDismountShouldFail = $false
+$script:MockDismountLeavesMounted = $false
 $script:TestTempDir = [IO.Path]::GetFullPath($TempDir)
 $script:SavedEnvironment = @{}
 foreach ($envName in @('PATH', 'DISM_MOCK_LOG', 'DISM_MOCK_EXIT', 'DISM_MOCK_WRITE')) {
@@ -102,6 +104,7 @@ function Test-SplatAgainstStub {
 }
 
 try {
+    New-Item -ItemType Directory -Path $TempDir | Out-Null
     $srcText = Get-Content -LiteralPath $Builder -Raw
     $ast = [System.Management.Automation.Language.Parser]::ParseInput($srcText, [ref]$null, [ref]$null)
     $funcs = $ast.FindAll({ $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)
@@ -343,6 +346,7 @@ exit "${DISM_MOCK_EXIT:-0}"
     function Mount-WindowsImage {
         param([string]$ImagePath, [int]$Index, [string]$Path, [switch]$ReadOnly)
         $script:MockLastMountDir = $Path
+        $script:MockCreatedMountDirs.Add($Path)
         [void]$script:MockMountedDirs.Add($Path)
         [IO.File]::WriteAllText((Join-Path $Path 'sample.txt'), 'hello', (New-Object System.Text.UTF8Encoding($false)))
     }
@@ -412,10 +416,29 @@ exit "${DISM_MOCK_EXIT:-0}"
     $env:PATH = $savedPath
 }
 finally {
+    foreach ($mockMount in $script:MockCreatedMountDirs) {
+        if ($mockMount -and (Test-Path -LiteralPath $mockMount)) {
+            $mockAttrs = [System.IO.File]::GetAttributes($mockMount)
+            if (($mockAttrs -band [System.IO.FileAttributes]::ReparsePoint) -eq 0) {
+                Remove-Item -LiteralPath $mockMount -Recurse -Force -ErrorAction Stop
+            }
+            else {
+                [System.IO.Directory]::Delete($mockMount, $false)
+            }
+        }
+    }
     foreach ($envName in @($script:SavedEnvironment.Keys)) {
         [Environment]::SetEnvironmentVariable($envName, $script:SavedEnvironment[$envName])
     }
     if (Test-Path -LiteralPath $TempDir) { Remove-Item -LiteralPath $TempDir -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+$mockMountLeaks = @($script:MockCreatedMountDirs | Where-Object { Test-Path -LiteralPath $_ })
+if ($script:MockCreatedMountDirs.Count -gt 0 -and $mockMountLeaks.Count -eq 0) {
+    Pass 'no win11macos-mnt-* directories created by the mount tests remain'
+}
+else {
+    Fail 'no win11macos-mnt-* directories created by the mount tests remain' ($mockMountLeaks -join ', ')
 }
 
 if (-not (Test-Path -LiteralPath $TempDir)) { Pass 'export test temp directory was removed' }
