@@ -603,7 +603,9 @@ ssh -L 8765:127.0.0.1:8765 <user>@<vm-host>
 
 ### OpenSSH key-only login
 
-`Enable-OpenSSH.ps1` installs the in-box OpenSSH Server, starts it automatically, and
+OpenSSH Server is enabled by default for remote agent access and is controlled by `openSsh.enabled` in `kit.json` (default `true`). Set `"openSsh": { "enabled": false }` in `kit.json` before building to skip OpenSSH Server installation and hardening completely.
+
+`Enable-OpenSSH.ps1` installs the in-box OpenSSH Server, immediately disables `sshd` and `OpenSSH-Server-In-TCP`, writes and validates (`sshd -t`) the hardened key-only `sshd_config`, locks down `%ProgramData%\ssh\administrators_authorized_keys` to `Administrators` and `SYSTEM`, and only then enables the Private-only rule and starts `sshd` (writing a hardening-confirmed marker). If first logon times out or fails before hardening is confirmed, `FirstLogon-Setup.ps1` kills only the script PID, keeps `sshd` disabled and the rule off, records `pending (contained)` in the Trust Report, and registers an elevated `Win11MacOS OpenSSH Reconcile` task to finish hardening on the next boot or logon (removed automatically once confirmed or on uninstall). It also
 hardens `%ProgramData%\ssh\sshd_config`: `PubkeyAuthentication yes`,
 `PasswordAuthentication no`, `PermitEmptyPasswords no`, and `AllowUsers` limited to the
 installing user. It uses the inbound firewall rule `OpenSSH-Server-In-TCP` (TCP 22),

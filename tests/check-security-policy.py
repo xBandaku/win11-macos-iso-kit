@@ -999,6 +999,7 @@ def main() -> int:
             ("$venvDir", "$agentRoot"),
             ("$profileDir", "$profileRoot"),
             ("$shortcutPath", "$shortcutDeleteRoot"),
+            ("$openSshMarker", "$kitRoot"),
             ("$child", "$agentUserParent"),
             ("$agentUserRoot", "$agentUserParent"),
         ],

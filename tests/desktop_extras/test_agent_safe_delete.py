@@ -27,6 +27,7 @@ EXPECTED = {
         ("$venvDir", "$agentRoot"),
         ("$profileDir", "$profileRoot"),
         ("$shortcutPath", "$shortcutDeleteRoot"),
+        ("$openSshMarker", "$kitRoot"),
         ("$child", "$agentUserParent"),
         ("$agentUserRoot", "$agentUserParent"),
     ],
@@ -77,6 +78,7 @@ $agentRoot = [IO.Path]::Combine($qa, 'kit', 'agent-control')
 $logName = 'uninstall.log'
 $script:agentRestoreFailures = 0
 $PurgeBrowserProfile = $true
+$DisableOpenSSH = $false
 function Test-AgentUninstallElevated { return $false }
 $profileRootExpected = [IO.Path]::Combine($env:LOCALAPPDATA, 'WinMacOS-Agent')
 

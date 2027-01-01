@@ -3508,6 +3508,166 @@ function Write-WinMacOSHandleRelativeText {
     }
 }
 
+
+function Test-WinMacOSOpenSshHardened {
+    [CmdletBinding()]
+    param(
+        [string]$KitRoot = 'C:\Win11MacOS'
+    )
+    $markerPath = Join-Path (Join-Path $KitRoot 'state') 'openssh-hardened.marker'
+    if (-not (Test-Path -LiteralPath $markerPath)) {
+        return $false
+    }
+    try {
+        Assert-WinMacOSNoReparsePoint -Path $markerPath -ErrorAction Stop
+    } catch {
+        return $false
+    }
+    $sshdConfig = Join-Path (Join-Path $env:ProgramData 'ssh') 'sshd_config'
+    if (-not (Test-Path -LiteralPath $sshdConfig)) {
+        return $false
+    }
+    try {
+        $cfgText = [System.IO.File]::ReadAllText($sshdConfig)
+        return ($cfgText -match '(?m)^\s*PasswordAuthentication\s+no\s*$') -and ($cfgText -match '(?m)^\s*PubkeyAuthentication\s+yes\s*$')
+    } catch {
+        return $false
+    }
+}
+
+function Invoke-WinMacOSOpenSshContainment {
+    [CmdletBinding()]
+    param(
+        [string]$KitRoot = 'C:\Win11MacOS',
+        [string]$LogName = 'openssh.log'
+    )
+    $capName = 'OpenSSH.Server~~~~0.0.1.0'
+    $fwRuleName = 'OpenSSH-Server-In-TCP'
+    $errors = New-Object System.Collections.Generic.List[string]
+
+    # Determine whether the firewall rule existed before the kit ran.
+    $ruleWasPreExisting = $false
+    try {
+        $snap = Read-BackupState
+        if ($snap -and $snap.PSObject.Properties['openSsh'] -and $snap.openSsh -and
+            $snap.openSsh.PSObject.Properties['firewallRuleExisted'] -and
+            $snap.openSsh.firewallRuleExisted -is [bool] -and $snap.openSsh.firewallRuleExisted) {
+            $ruleWasPreExisting = $true
+        }
+    } catch {}
+
+    # 1. Disable OpenSSH-Server-In-TCP (and restrict kit-added rule to Private).
+    try {
+        if (Get-Command Get-NetFirewallRule -ErrorAction SilentlyContinue) {
+            $fwRule = Get-NetFirewallRule -Name $fwRuleName -ErrorAction SilentlyContinue
+            if ($fwRule) {
+                if ($ruleWasPreExisting) {
+                    Disable-NetFirewallRule -Name $fwRuleName -ErrorAction Stop
+                } else {
+                    Set-NetFirewallRule -Name $fwRuleName -Profile Private -Enabled False -ErrorAction Stop
+                }
+                Write-WinMacOSLog -Message "Contained firewall rule $fwRuleName (disabled)." -LogName $LogName
+            }
+        }
+    } catch {
+        $errors.Add("firewall containment failed: $($_.Exception.Message)")
+    }
+
+    # 2. Set sshd service to Disabled and stop it if present.
+    try {
+        $svc = Get-Service -Name sshd -ErrorAction SilentlyContinue
+        if ($svc) {
+            Set-Service -Name sshd -StartupType Disabled -ErrorAction Stop
+            if ($svc.Status -ne 'Stopped') {
+                Stop-Service -Name sshd -Force -ErrorAction Stop
+            }
+            Write-WinMacOSLog -Message 'Contained sshd service (Disabled and Stopped).' -LogName $LogName
+        }
+    } catch {
+        $errors.Add("sshd containment failed: $($_.Exception.Message)")
+    }
+
+    # 3. Remove any hardening-confirmed marker so reconcile knows hardening is pending.
+    $markerPath = Join-Path (Join-Path $KitRoot 'state') 'openssh-hardened.marker'
+    if (Test-Path -LiteralPath $markerPath) {
+        try {
+            [void](Remove-WinMacOSSafeItem -Path $markerPath -Root $KitRoot -FileOnly -LogName $LogName -ErrorAction Stop)
+        } catch {
+            $errors.Add("marker cleanup failed: $($_.Exception.Message)")
+        }
+    }
+
+    # Verify containment actually took effect.
+    try {
+        if (Get-Command Get-NetFirewallRule -ErrorAction SilentlyContinue) {
+            $fwAfter = Get-NetFirewallRule -Name $fwRuleName -ErrorAction SilentlyContinue
+            if ($fwAfter -and ([string]$fwAfter.Enabled -ne 'False')) {
+                $errors.Add("firewall rule $fwRuleName is still enabled after containment")
+            }
+        }
+    } catch {
+        $errors.Add("firewall containment verification failed: $($_.Exception.Message)")
+    }
+    try {
+        $svcAfter = Get-Service -Name sshd -ErrorAction SilentlyContinue
+        if ($svcAfter) {
+            if (([string]$svcAfter.StartType -ne 'Disabled') -or ([string]$svcAfter.Status -ne 'Stopped')) {
+                $errors.Add("sshd is $($svcAfter.StartType)/$($svcAfter.Status) after containment")
+            }
+        }
+    } catch {
+        $errors.Add("sshd containment verification failed: $($_.Exception.Message)")
+    }
+
+    if ($errors.Count -gt 0) {
+        $msg = 'OpenSSH containment failed: ' + ($errors -join '; ')
+        Write-WinMacOSLog -Message $msg -Level 'ERROR' -LogName $LogName
+        throw $msg
+    }
+}
+
+function Register-WinMacOSOpenSshReconcileTask {
+    [CmdletBinding()]
+    param(
+        [string]$KitRoot = 'C:\Win11MacOS',
+        [string]$TargetUser = '',
+        [string]$LogName = 'openssh.log'
+    )
+    $taskName = 'Win11MacOS OpenSSH Reconcile'
+    $scriptPath = Join-Path (Join-Path $KitRoot 'scripts') 'Enable-OpenSSH.ps1'
+    $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $argList = "-NoProfile -ExecutionPolicy Bypass -File `"$scriptPath`" -Reconcile"
+    if ($TargetUser -and ($TargetUser -match '^[A-Za-z0-9._\-\\]+$')) {
+        $argList = "$argList -TargetUser `"$TargetUser`""
+    }
+    $action = New-ScheduledTaskAction -Execute $psExe -Argument $argList
+    $triggers = @(
+        (New-ScheduledTaskTrigger -AtStartup),
+        (New-ScheduledTaskTrigger -AtLogOn)
+    )
+    $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Minutes 10)
+    Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $triggers -Principal $principal -Settings $settings -Force -ErrorAction Stop | Out-Null
+    Write-WinMacOSLog -Message "Registered elevated reconcile scheduled task '$taskName'." -LogName $LogName
+}
+
+function Unregister-WinMacOSOpenSshReconcileTask {
+    [CmdletBinding()]
+    param(
+        [string]$LogName = 'openssh.log'
+    )
+    $taskName = 'Win11MacOS OpenSSH Reconcile'
+    try {
+        $existing = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+        if ($existing) {
+            Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction Stop
+            Write-WinMacOSLog -Message "Removed reconcile scheduled task '$taskName'." -LogName $LogName
+        }
+    } catch {
+        Write-WinMacOSLog -Message "Could not remove reconcile scheduled task '$taskName': $($_.Exception.Message)" -Level 'WARN' -LogName $LogName
+    }
+}
+
 Export-ModuleMember -Function @(
     'Initialize-WinMacOSDirectories',
     'Write-WinMacOSLog',
@@ -3559,5 +3719,9 @@ Export-ModuleMember -Function @(
     'Write-WinMacOSTrustReport',
     'Get-WinMacOSStagingDirectory',
     'Initialize-WinMacOSStagingDirectory',
-    'Clear-WinMacOSStagingDirectory'
+    'Clear-WinMacOSStagingDirectory',
+    'Test-WinMacOSOpenSshHardened',
+    'Invoke-WinMacOSOpenSshContainment',
+    'Register-WinMacOSOpenSshReconcileTask',
+    'Unregister-WinMacOSOpenSshReconcileTask'
 )

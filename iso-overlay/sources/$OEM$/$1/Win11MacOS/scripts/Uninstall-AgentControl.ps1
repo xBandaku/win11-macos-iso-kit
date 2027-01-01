@@ -22,7 +22,7 @@ $logName = 'uninstall.log'
 $script:agentRestoreFailures = 0
 Write-WinMacOSLog -Message '=== Uninstall-AgentControl starting ===' -LogName $logName
 
-foreach ($tn in @('Win11MacOS Agent HUD', 'Win11MacOS Agent Control')) {
+foreach ($tn in @('Win11MacOS Agent HUD', 'Win11MacOS Agent Control', 'Win11MacOS OpenSSH Reconcile')) {
     try { Stop-ScheduledTask -TaskName $tn -ErrorAction SilentlyContinue } catch {}
     try { Unregister-ScheduledTask -TaskName $tn -Confirm:$false -ErrorAction SilentlyContinue } catch {}
 }
@@ -203,6 +203,15 @@ if ($shortcutTargets.Count -gt 0) {
 
 if ($DisableOpenSSH) {
     $sshdConfig = Join-Path $env:ProgramData 'ssh\sshd_config'
+    $openSshMarker = Join-Path (Join-Path $kitRoot 'state') 'openssh-hardened.marker'
+    if (Test-Path -LiteralPath $openSshMarker) {
+        try {
+            [void](Remove-WinMacOSSafeItem -Path $openSshMarker -Root $kitRoot -FileOnly -LogName $logName -ErrorAction Stop)
+        } catch {
+            $script:agentRestoreFailures++
+            Write-WinMacOSLog -Message "Could not safely remove $openSshMarker : $_" -Level 'ERROR' -LogName $logName
+        }
+    }
     $backupSshd = Join-Path $kitRoot 'backup\sshd_config.orig'
     if (Test-Path -LiteralPath $backupSshd) {
         try {

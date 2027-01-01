@@ -106,7 +106,7 @@ def test_app_installer_deps_skip_satisfied_and_force_shutdown_needed(tmp_path):
 function Get-AppxPackage {
     param([string]$Name)
     if ($Name -eq 'Microsoft.VCLibs.140.00') {
-        return @([PSCustomObject]@{ Name = $Name; Version = '14.0.33519.0'; Architecture = 'X64' })
+        return @([PSCustomObject]@{ Name = $Name; Version = '14.0.33519.0'; Architecture = 'X64'; SignatureKind = 'Store'; Publisher = 'CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US'; PublisherId = '8wekyb3d8bbwe' })
     }
     if ($Name -eq 'Microsoft.VCLibs.140.00.UWPDesktop') {
         # Older version installed -> must NOT be skipped
