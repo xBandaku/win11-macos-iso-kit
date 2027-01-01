@@ -183,8 +183,68 @@ T0="$(date +%s)"
 # Disk bootindex 0, install CD bootindex 1, answer-file CD bootindex 2.
 # Do not also pass -boot order=dc: that puts the CD ahead of the disk, so the
 # reboot after Setup's first pass returns to the installation media.
+fail_storage_args() {
+  local reason="$1"
+  echo "ERROR: ${reason}; QEMU will not be started" >&2
+  mkdir -p -- "$(dirname -- "${JSON_OUT}")"
+  python3 - "${JSON_OUT}" "${LABEL}" "${ENGINE}" "${reason}" <<'PY'
+import json, sys
+path, label, engine, reason = sys.argv[1:]
+with open(path, "w", encoding="utf-8") as f:
+    json.dump({
+        "suite": f"vm-install-{label}", "label": label, "engine": engine,
+        "status": "fail", "reasons": [reason], "boot_ok": False,
+        "setup_ok": False, "timed_out": False,
+    }, f, indent=2)
+    f.write("\n")
+PY
+  exit 1
+}
+
 STORAGE_ARGS=()
-mapfile -d '' STORAGE_ARGS < <(python3 "${SCRIPT_DIR}/boot-order.py" args --disk "${DISK_QCOW2}" --install-iso "${GUEST_INSTALL_ISO}" --install-format "${GUEST_INSTALL_FORMAT}" ${GUEST_SECOND_CD:+--answer-iso "${GUEST_SECOND_CD}"})
+SECOND_CD_ARGS=()
+if [[ -n "${GUEST_SECOND_CD}" ]]; then
+  SECOND_CD_ARGS=(--answer-iso "${GUEST_SECOND_CD}")
+fi
+BOOT_ORDER_RC=0
+python3 "${SCRIPT_DIR}/boot-order.py" args --disk "${DISK_QCOW2}" --install-iso "${GUEST_INSTALL_ISO}" --install-format "${GUEST_INSTALL_FORMAT}" "${SECOND_CD_ARGS[@]}" > "${WORK}/storage-args" || BOOT_ORDER_RC=$?
+if (( BOOT_ORDER_RC != 0 )); then
+  fail_storage_args "boot-order.py failed with exit status ${BOOT_ORDER_RC}"
+fi
+mapfile -d '' STORAGE_ARGS < "${WORK}/storage-args"
+if (( ${#STORAGE_ARGS[@]} == 0 )); then
+  fail_storage_args "boot-order.py returned no storage arguments"
+fi
+if ! python3 - "${WORK}/storage-args" "${DISK_QCOW2}" "${GUEST_INSTALL_ISO}" "${GUEST_INSTALL_FORMAT}" "${GUEST_SECOND_CD}" <<'PY'
+import sys
+from pathlib import Path
+raw = Path(sys.argv[1]).read_bytes()
+if not raw.endswith(b"\0"):
+    sys.exit(1)
+args = raw[:-1].decode("utf-8", "surrogateescape").split("\0")
+if len(args) % 2:
+    sys.exit(1)
+pairs = list(zip(args[::2], args[1::2]))
+if any(k not in ("-drive", "-device") or not v for k, v in pairs):
+    sys.exit(1)
+drives = [v for k, v in pairs if k == "-drive"]
+devices = [v for k, v in pairs if k == "-device"]
+expected = [
+    (sys.argv[2], "qcow2", "disk0", "ide-hd"),
+    (sys.argv[3], sys.argv[4], "installcd", "ide-cd"),
+]
+if sys.argv[5]:
+    expected.append((sys.argv[5], "raw", "answercd", "ide-cd"))
+for path, fmt, ident, device in expected:
+    prefix = f"file={path},format={fmt},if=none,id={ident}"
+    if not any(d == prefix or d.startswith(prefix + ",") for d in drives):
+        sys.exit(1)
+    if not any(d.startswith(device + ",") and f"drive={ident}" in d.split(",") for d in devices):
+        sys.exit(1)
+PY
+then
+  fail_storage_args "boot-order.py returned incomplete or malformed storage arguments"
+fi
 if [[ -n "${ANSWER_ISO}" ]]; then
   echo "[vm-install:${LABEL}] Attaching test-only answer ISO as second CD-ROM (bootindex 2, never ejected): ${ANSWER_ISO}"
 fi
@@ -1030,6 +1090,25 @@ check_reboot_into_media() {
   info="$(python3 "${SCRIPT_DIR}/detect-setup-screen.py" "${png}")"
   screen="$(python3 -c 'import json,sys; print(json.load(sys.stdin).get("screen","other"))' <<<"${info}")"
   ocr="$(python3 -c 'import json,sys; print(json.load(sys.stdin).get("ocr",""))' <<<"${info}")"
+  if [[ "${screen}" == "no-bootable-device" ]]; then
+    NO_BOOTABLE_DEVICE=1
+    cp -f -- "${png}" "${OUT_DIR}/screenshots/no-bootable-device.png" || true
+    log_action "FAIL: no-bootable-device: firmware reported 'No bootable option or device was found' on $(basename -- "${png}"); stopping VM immediately"
+    return 0
+  fi
+  if [[ "${BOOT_OK:-0}" -eq 0 ]]; then
+    if python3 - "${screen}" "${ocr}" "${SCRIPT_DIR}" <<'PY'
+import sys
+from importlib.machinery import SourceFileLoader
+from pathlib import Path
+det = SourceFileLoader("detect_setup_screen", str(Path(sys.argv[3]) / "detect-setup-screen.py")).load_module()
+sys.exit(0 if det.windows_stage_detected(sys.argv[1], sys.argv[2]) else 1)
+PY
+    then
+      BOOT_OK=1
+      log_action "Windows Setup or a later Windows stage detected on $(basename -- "${png}") (screen=${screen})"
+    fi
+  fi
   if python3 - "${ocr}" "${SCRIPT_DIR}" <<'PY'
 import sys
 from importlib.machinery import SourceFileLoader
@@ -1078,6 +1157,7 @@ PY
 }
 
 BOOT_OK=0
+NO_BOOTABLE_DEVICE=0
 SHOT=0
 SHOTS_SAVED=0
 TIMED_OUT=0
@@ -1123,7 +1203,6 @@ while kill -0 "${QEMU_PID}" 2>/dev/null; do
     PPM="${WORK}/shot_$(printf '%03d' "${SHOT}").ppm"
     SHOT_PNG="${OUT_DIR}/screenshots/shot_$(printf '%03d' "${SHOT}").png"
     if qmp screendump "${PPM}" && [[ -s "${PPM}" ]]; then
-      BOOT_OK=1
       if to_png "${PPM}" "${SHOT_PNG}" && [[ -s "${SHOT_PNG}" ]]; then
         SHOTS_SAVED=$((SHOTS_SAVED + 1))
       else
@@ -1135,6 +1214,9 @@ while kill -0 "${QEMU_PID}" 2>/dev/null; do
     if [[ "${DESKTOP_SEEN}" -eq 1 ]]; then NEXT_SHOT=$((NOW + 60)); else NEXT_SHOT=$((NOW + 20)); fi
     SHOT_FILE="${OUT_DIR}/screenshots/shot_$(printf '%03d' "${SHOT}").png"
     check_reboot_into_media "${SHOT_FILE}"
+    if [[ "${NO_BOOTABLE_DEVICE}" -eq 1 ]]; then
+      break
+    fi
     if [[ "${REBOOT_INTO_MEDIA}" -eq 0 ]]; then
       SHOT_INFO="$(screen_of "${SHOT_FILE}")"
       SHOT_SCREEN="${SHOT_INFO%% *}"
@@ -1177,6 +1259,7 @@ while kill -0 "${QEMU_PID}" 2>/dev/null; do
   if [[ "${CI_COMPLETION}" -eq 0 && "${LIVE_POLL_STOPPED:-0}" -eq 0 ]] && (( NOW >= NEXT_EVIDENCE )); then
     if evidence_on_disk; then
       echo "[vm-install:${LABEL}] First-logon evidence found on disk; stopping VM"
+      BOOT_OK=1
       EVIDENCE_SEEN=1
       break
     fi
@@ -1186,7 +1269,19 @@ while kill -0 "${QEMU_PID}" 2>/dev/null; do
 done
 
 # Final screendump before stopping (wake display first if needed).
-if kill -0 "${QEMU_PID}" 2>/dev/null; then
+if [[ "${NO_BOOTABLE_DEVICE}" -eq 1 ]]; then
+  # The firmware never started Windows; stop immediately instead of waiting for ACPI.
+  if kill -0 "${QEMU_PID}" 2>/dev/null; then
+    kill "${QEMU_PID}" 2>/dev/null || true
+    for (( stop_try=0; stop_try<10; stop_try++ )); do
+      kill -0 "${QEMU_PID}" 2>/dev/null || break
+      sleep 0.2
+    done
+    if kill -0 "${QEMU_PID}" 2>/dev/null; then
+      kill -KILL "${QEMU_PID}" 2>/dev/null || true
+    fi
+  fi
+elif kill -0 "${QEMU_PID}" 2>/dev/null; then
   if [[ "${DESKTOP_SEEN}" -eq 1 || "${BLACK_SCREEN_COUNT}" -gt 0 ]]; then
     wake_display
     sleep 2
@@ -1235,7 +1330,7 @@ if kill -0 "${QEMU_PID}" 2>/dev/null; then
   fi
 fi
 
-if [[ "${CI_COMPLETION}" -eq 1 && "${TIMED_OUT}" -eq 0 && -z "${GUEST_CRASH}" && "${REBOOT_INTO_MEDIA}" -eq 0 ]]; then
+if [[ "${CI_COMPLETION}" -eq 1 && "${TIMED_OUT}" -eq 0 && "${NO_BOOTABLE_DEVICE}" -eq 0 && -z "${GUEST_CRASH}" && "${REBOOT_INTO_MEDIA}" -eq 0 ]]; then
   sleep 1
   if [[ -f "${QMP_EVENTS}" ]] && grep -q '^SHUTDOWN$' "${QMP_EVENTS}"; then
     GUEST_SHUTDOWN=1
@@ -1352,15 +1447,23 @@ done
 sudo qemu-nbd --disconnect "${NBD_DEV}"
 NBD_DEV=""
 
+# Offline evidence confirms Windows started even when periodic screenshots missed Setup.
+if [[ "${NO_BOOTABLE_DEVICE}" -eq 0 ]]; then
+  if (( SETUP_OK == 1 || FIRSTLOGON_OK == 1 || SETUPCOMPLETE_OK == 1 )) || \
+     [[ -s "${OUT_DIR}/logs/winpe-setupact.log" ]]; then
+    BOOT_OK=1
+  fi
+fi
+
 VERDICT_JSON="${WORK}/verdict.json"
 VERDICT_RC=0
-CI_VERDICT_ARGS=()
+CI_VERDICT_ARGS=(--boot-ok "${BOOT_OK}" --no-bootable-device "${NO_BOOTABLE_DEVICE}")
 if [[ "${CI_COMPLETION}" -eq 1 ]]; then
   CI_DONE=0
   CI_FAILED=0
   if [[ -f "${OUT_DIR}/logs/first-logon.done" || -f "${OUT_DIR}/logs/kit-state-first-logon.done" ]]; then CI_DONE=1; fi
   if [[ -f "${OUT_DIR}/logs/first-logon.failed" || -f "${OUT_DIR}/logs/kit-state-first-logon.failed" ]]; then CI_FAILED=1; fi
-  CI_VERDICT_ARGS=(--require-completion-markers --completion-done "${CI_DONE}" --completion-failed "${CI_FAILED}")
+  CI_VERDICT_ARGS+=(--require-completion-markers --completion-done "${CI_DONE}" --completion-failed "${CI_FAILED}")
 fi
 python3 "${SCRIPT_DIR}/vm-verdict.py" \
   --timed-out "${TIMED_OUT}" \

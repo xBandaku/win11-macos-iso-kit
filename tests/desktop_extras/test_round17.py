@@ -235,8 +235,24 @@ public class QASecurity {
  public QASecurity() {
    if (QAEnv.Mode=="security-error") throw new Exception("security descriptor failed");
  }
+ public QASid Owner;
+ public void SetOwner(QASid owner) { Owner=owner; }
+ public QASid GetOwner(Type t) {
+   if (QAEnv.Mode=="owner-missing") return null;
+   if (QAEnv.Mode=="owner-user") return new QASid("S-1-5-21-100-200-300-1001");
+   if (QAEnv.Mode=="owner-error") throw new UnauthorizedAccessException("owner unavailable");
+   return Owner;
+ }
  public void AddAccessRule(QARule rule) { Rules.Add(rule); }
  public QARule[] GetAccessRules(bool a,bool b,Type t) { return Rules.ToArray(); }
+}
+public class QAIdentity {
+ public QASid User;
+ public QAIdentity() {
+   User=new QASid(QAEnv.Mode=="system" ? "S-1-5-18" : "S-1-5-21-100-200-300-500");
+ }
+ public void Dispose() { }
+ public static QAIdentity GetCurrent() { return new QAIdentity(); }
 }
 public class QAMutex {
  private QASecurity security;
@@ -299,6 +315,7 @@ def test_secure_mutex_windows_branches(tmp_path, monkeypatch, edition, name, mod
         ("System.Security.AccessControl.MutexRights", "QARights"),
         ("System.Security.AccessControl.AccessControlType", "QAAccess"),
         ("System.Security.Principal.SecurityIdentifier", "QASid"),
+        ("[System.Security.Principal.WindowsIdentity]", "[QAIdentity]"),
         ("[System.Threading.Mutex].GetConstructor", "[QAFramework]::GetConstructor"),
         ("[System.Threading.MutexAcl]", "[QACore]"),
         ("[System.Threading.ThreadingAclExtensions]", "[QAExtensions]"),
@@ -320,15 +337,18 @@ $failure=''
 $mutex=$null
 try { $mutex=New-WinMacOSSecureMutex -Name $env:QA_NAME -ErrorAction Stop } catch { $failure=$_.Exception.Message }
 $sids=@()
+$ownerValue=''
+if ($null -ne $mutex) { $ownerValue=[string]$mutex.GetAccessControl().Owner.Value }
 if ($null -ne $mutex) { $sids=@($mutex.GetAccessControl().Rules | ForEach-Object { $_.IdentityReference.Value }) }
-""" + save("@{failure=$failure; created=($null -ne $mutex); api=[QAEnv]::CreatedBy; disposed=[QAEnv]::Disposed; sids=$sids}")
+""" + save("@{failure=$failure; created=($null -ne $mutex); api=[QAEnv]::CreatedBy; disposed=[QAEnv]::Disposed; sids=$sids; owner=$ownerValue}")
     r = run(tmp_path, ["New-WinMacOSSecureMutex"], body)
-    success = mode == "ok" or (mode == "missing-constructor" and edition == "Core")
+    success = mode in ("ok", "system") or (mode == "missing-constructor" and edition == "Core")
     if success:
         assert r["failure"] == ""
         assert r["created"]
         assert sorted(r["sids"]) == ["S-1-5-18", "S-1-5-32-544"]
         assert r["api"] == ("framework" if edition == "Desktop" else "core")
+        assert r["owner"] == ("S-1-5-18" if mode == "system" else "S-1-5-32-544")
     else:
         assert "Could not create the secured mutex" in r["failure"]
         assert not r["created"]

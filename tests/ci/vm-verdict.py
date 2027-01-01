@@ -39,8 +39,14 @@ def judge(
     reboot_into_media: bool = False,
     oobe_stuck_page: str | None = None,
     guest_crash: str | None = None,
+    boot_ok: bool | None = None,
+    no_bootable_device: bool = False,
 ) -> tuple[str, list[str]]:
     reasons: list[str] = []
+    if no_bootable_device:
+        reasons.append("no-bootable-device: firmware reported 'No bootable option or device was found'; Windows did not boot")
+    if boot_ok is False and not no_bootable_device:
+        reasons.append("boot not detected: neither Windows Setup nor a later Windows stage was detected")
     if guest_crash:
         reasons.append(f"guest crashed: {guest_crash}")
     if reboot_into_media:
@@ -73,6 +79,8 @@ def evidence_ok(result: dict) -> tuple[bool, list[str]]:
         problems.append(f"status={status}")
     if _truthy(result.get("timed_out", False)):
         problems.append("timed_out=true")
+    if "boot_ok" in result and not _truthy(result.get("boot_ok")):
+        problems.append("boot_ok=false")
     if not _truthy(result.get("first_logon_log_present")) and not _truthy(result.get("first_logon_marker_present")):
         problems.append("no first-logon evidence")
     return (not problems), problems
@@ -97,6 +105,8 @@ def main() -> int:
     ap.add_argument("--reboot-into-media", type=int, default=0)
     ap.add_argument("--oobe-stuck-page", default="")
     ap.add_argument("--guest-crash", default="")
+    ap.add_argument("--boot-ok", type=int, choices=[0, 1], default=None)
+    ap.add_argument("--no-bootable-device", type=int, default=0)
     ap.add_argument("--json-out", type=Path, default=None, help="Optional path to write the verdict JSON")
     ap.add_argument("--require-completion-markers", action="store_true")
     ap.add_argument("--completion-done", type=int, default=0)
@@ -113,6 +123,8 @@ def main() -> int:
         reboot_into_media=bool(args.reboot_into_media),
         oobe_stuck_page=(args.oobe_stuck_page or None),
         guest_crash=(args.guest_crash or None),
+        boot_ok=(None if args.boot_ok is None else bool(args.boot_ok)),
+        no_bootable_device=bool(args.no_bootable_device),
     )
     if args.require_completion_markers:
         status, reasons = judge_completion(status, reasons, done=bool(args.completion_done), failed=bool(args.completion_failed))

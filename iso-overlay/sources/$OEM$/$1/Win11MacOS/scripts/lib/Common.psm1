@@ -4232,6 +4232,17 @@ function New-WinMacOSSecureMutex {
             )
             $security.AddAccessRule($rule)
         }
+        # Set an administrator-owned descriptor even when Windows defaults the owner to the creating user.
+        $currentIdentity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+        try {
+            $ownerSid = 'S-1-5-32-544'
+            if ([string]$currentIdentity.User.Value -eq 'S-1-5-18') {
+                $ownerSid = 'S-1-5-18'
+            }
+        } finally {
+            $currentIdentity.Dispose()
+        }
+        $security.SetOwner((New-Object System.Security.Principal.SecurityIdentifier($ownerSid)))
         $securityType = [System.Security.AccessControl.MutexSecurity]
         [bool]$createdNew = $false
         if ($desktop) {
@@ -4254,6 +4265,10 @@ function New-WinMacOSSecureMutex {
             $actual = $mutex.GetAccessControl()
         } else {
             $actual = [System.Threading.ThreadingAclExtensions]::GetAccessControl($mutex)
+        }
+        $owner = $actual.GetOwner([System.Security.Principal.SecurityIdentifier])
+        if ($null -eq $owner -or $allowed -notcontains [string]$owner.Value) {
+            throw "The mutex $Name is not owned by SYSTEM or Administrators."
         }
         $rules = @($actual.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))
         if ($rules.Count -ne 2) { throw "The mutex $Name does not have the required access rules." }

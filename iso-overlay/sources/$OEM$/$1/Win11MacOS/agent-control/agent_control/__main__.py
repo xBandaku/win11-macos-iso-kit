@@ -84,29 +84,12 @@ class _AgentRotatingHandler(RotatingFileHandler):
             os.close(fd)
             raise
 
-    def _trim(self, path: Path) -> None:
-        _check_agent_log_path(self.path)
-        if not path.exists() or path.stat().st_size <= self.maxBytes:
-            return
-        flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
-        fd = os.open(str(path), flags)
-        with os.fdopen(fd, "r+b", buffering=0) as stream:
-            size = os.fstat(fd).st_size
-            stream.seek(max(0, size - self.maxBytes // 2))
-            tail = stream.read(self.maxBytes // 2)
-            stream.seek(0)
-            stream.write(tail)
-            stream.truncate(len(tail))
-
     def doRollover(self) -> None:
         _check_agent_log_path(self.path)
         if self.stream:
             self.stream.flush()
             self.stream.close()
             self.stream = None
-        self._trim(self.path)
-        for index in range(1, self.backupCount + 1):
-            self._trim(Path(f"{self.path}.{index}"))
         for index in range(self.backupCount - 1, 0, -1):
             source = Path(f"{self.path}.{index}")
             if source.exists():
@@ -146,8 +129,6 @@ class _AgentLogStream(io.TextIOBase):
         try:
             if os.fstat(self._handler.stream.fileno()).st_size >= _AGENT_LOG_MAX_BYTES:
                 self._handler.doRollover()
-            for index in range(1, _AGENT_LOG_BACKUPS + 1):
-                self._handler._trim(Path(f"{path}.{index}"))
         except BaseException:
             self._handler.close_owned()
             raise

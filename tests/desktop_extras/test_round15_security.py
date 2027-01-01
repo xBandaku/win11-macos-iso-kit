@@ -272,6 +272,7 @@ def test_all_guest_copies_use_no_dereference():
     allowed_host_copies = {
         'cp -- "${OVMF_SB_VARS}" "${WORK}/OVMF_VARS.fd"',
         'cp -f -- "${png}" "${OUT_DIR}/screenshots/reboot-into-media.png" || true',
+        'cp -f -- "${png}" "${OUT_DIR}/screenshots/no-bootable-device.png" || true',
         'cp -f -- "${SHOT_FILE}" "${OUT_DIR}/screenshots/guest-crash.png" || true',
     }
     copies = []

@@ -86,17 +86,26 @@ def test_utf8_and_oversized_writes_are_bounded(agent):
     assert_bounded(module, path)
 
 
-def test_startup_rotates_and_trims_legacy_oversized_logs(agent):
+def test_startup_rotates_entire_legacy_oversized_log(agent):
     module, path, open_log = agent
     path.parent.mkdir(parents=True)
-    path.write_bytes(b"a" * 5000 + b"recent")
-    Path(str(path) + ".1").write_bytes(b"b" * 7000)
+    original = b"a" * 5000 + b"recent"
+    previous = b"b" * 7000
+    path.write_bytes(original)
+    Path(str(path) + ".1").write_bytes(previous)
+    Path(str(path) + ".2").write_bytes(b"oldest")
     stream = open_log()
     assert isinstance(stream, module._AgentLogStream)
-    assert_bounded(module, path)
-    assert Path(str(path) + ".1").read_bytes().endswith(b"recent")
+    assert Path(str(path) + ".1").read_bytes() == original
+    assert Path(str(path) + ".2").read_bytes() == previous
+    assert path.read_bytes() == b""
     stream.write("new")
     assert path.read_text() == "new"
+    # The preserved oversized backup ages out through normal rotations.
+    stream.write("x" * 1024)
+    assert Path(str(path) + ".2").read_bytes() == original
+    stream.write("y" * 1024)
+    assert_bounded(module, path)
 
 
 def link_path(module, path, kind):
@@ -204,3 +213,16 @@ def test_concurrent_writes_remain_bounded(agent):
         t.join()
     assert not stream._failed
     assert_bounded(module, path)
+
+
+def test_runtime_rotation_preserves_log_grown_past_limit(agent):
+    module, path, open_log = agent
+    stream = open_log()
+    stream.write("start")
+    with path.open("ab") as other:
+        other.write(b"z" * 2048)
+    Path(str(path) + ".1").write_bytes(b"previous")
+    stream.write("next")
+    assert path.read_text() == "next"
+    assert Path(str(path) + ".1").read_bytes() == b"start" + b"z" * 2048
+    assert Path(str(path) + ".2").read_bytes() == b"previous"

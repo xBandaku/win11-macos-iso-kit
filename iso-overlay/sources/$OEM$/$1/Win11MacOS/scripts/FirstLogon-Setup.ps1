@@ -759,20 +759,39 @@ try {
                     }
                 } catch {
                     Write-WinMacOSLog -Message "Could not start Enable-OpenSSH.ps1 (non-critical): $($_.Exception.Message)" -Level 'WARN' -LogName 'first-logon.log'
-                    $startResult = 'pending (contained)'
+                    $startResult = 'FAIL (containment not performed after launch error)'
+                    $launchContained = $false
                     if (Get-Command Invoke-WinMacOSOpenSshContainment -ErrorAction SilentlyContinue) {
                         try {
                             Invoke-WinMacOSOpenSshContainment -KitRoot $kitRoot -LogName 'first-logon.log' -ErrorAction Stop
+                            $launchContained = $true
+                            $startResult = 'pending (contained)'
                             Register-WinMacOSOpenSshReconcileTask -KitRoot $kitRoot -TargetUser ([string]$env:USERNAME) -LogName 'first-logon.log' -ErrorAction Stop
                         } catch {
-                            $containErr = "OpenSSH containment failed after launch error: $($_.Exception.Message)"
+                            if ($launchContained) {
+                                $containErr = "OpenSSH reconcile task registration failed after containment following launch error: $($_.Exception.Message)"
+                            } else {
+                                $containErr = "OpenSSH containment failed after launch error: $($_.Exception.Message)"
+                            }
                             Write-WinMacOSLog -Message $containErr -Level 'ERROR' -LogName 'first-logon.log'
                             if (Get-Command Add-WinMacOSCriticalFailure -ErrorAction SilentlyContinue) {
                                 Add-WinMacOSCriticalFailure -Reason $containErr
                             } elseif (Test-Path variable:criticalFailures) {
                                 $criticalFailures.Add($containErr)
                             }
-                            $startResult = "FAIL (containment failed: $($_.Exception.Message))"
+                            if ($launchContained) {
+                                $startResult = "FAIL (contained; reconcile task registration failed: $($_.Exception.Message))"
+                            } else {
+                                $startResult = "FAIL (containment failed: $($_.Exception.Message))"
+                            }
+                        }
+                    } else {
+                        $containErr = 'OpenSSH containment failed after launch error: containment command is unavailable.'
+                        Write-WinMacOSLog -Message $containErr -Level 'ERROR' -LogName 'first-logon.log'
+                        if (Get-Command Add-WinMacOSCriticalFailure -ErrorAction SilentlyContinue) {
+                            Add-WinMacOSCriticalFailure -Reason $containErr
+                        } elseif (Test-Path variable:criticalFailures) {
+                            $criticalFailures.Add($containErr)
                         }
                     }
                     if (Test-Path variable:trustEntries) {

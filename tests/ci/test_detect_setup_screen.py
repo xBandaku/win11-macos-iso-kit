@@ -79,9 +79,18 @@ def test_setup_error_detected(engine: str) -> None:
 
 
 @pytest.mark.parametrize("engine", ["genisoimage", "xorriso"])
-def test_stock_boot_prompt_detected(engine: str) -> None:
+def test_stock_no_bootable_device_detected(engine: str) -> None:
     d = classify(f"vm-install-report-{engine}/vm-baseline/screenshots/shot_120.ppm")
-    assert d["screen"] == "boot-prompt", d["ocr"]
+    assert d["screen"] == "no-bootable-device", d["ocr"]
+
+
+def test_stock_boot_prompt_detected() -> None:
+    from importlib.util import module_from_spec, spec_from_file_location
+    spec = spec_from_file_location("detector", DET)
+    det = module_from_spec(spec)
+    spec.loader.exec_module(det)
+    d = det.classify("Press any key to boot from CD or DVD......")
+    assert d["screen"] == "boot-prompt"
 
 
 def test_firmware_screen_is_not_disk_page() -> None:

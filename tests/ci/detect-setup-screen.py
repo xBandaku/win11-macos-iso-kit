@@ -7,6 +7,7 @@ Prints JSON:
               | "oobe-privacy" | "oobe-region" | "oobe-keyboard"
               | "oobe-network" | "oobe-account" | "oobe-eula"
               | "desktop" | "black-screen" | "guest-crash" | "other",
+              | "no-bootable-device",
     "cant_install": bool,
     "ocr": "...",
     "oobe_targets": {"toggles": [[abs_x, abs_y], ...], "action": [abs_x, abs_y] | null, "action_label": str | null}
@@ -250,7 +251,9 @@ def classify(text: str, taskbar_text: str = "") -> dict:
         or "windows 11 license terms" in c
     )
 
-    if crash:
+    if "no bootable option or device was found" in c:
+        screen = "no-bootable-device"
+    elif crash:
         screen = "guest-crash"
     elif media:
         screen = "reboot-into-media"
@@ -290,6 +293,42 @@ def classify(text: str, taskbar_text: str = "") -> dict:
     if stop_code:
         res["stop_code"] = stop_code
     return res
+
+
+def windows_stage_detected(screen: str, text: str) -> bool:
+    """Return True only for Windows Setup or a later Windows stage, not firmware screens."""
+    c = re.sub(r"\s+", " ", text.lower())
+    if screen == "no-bootable-device" or "no bootable option or device was found" in c:
+        return False
+    if screen in {
+        "disk-page", "setup-error", "reboot-into-media", "guest-crash", "desktop",
+        "oobe-privacy", "oobe-region", "oobe-keyboard", "oobe-network",
+        "oobe-account", "oobe-eula",
+    }:
+        return True
+    if _boot.setup_start_page(text) or _boot.installing_phase(text):
+        return True
+    return any(phrase in c for phrase in (
+        "windows setup",
+        "windows 11 setup",
+        "getting files ready",
+        "getting windows ready",
+        "windows is collecting",
+        "copying windows files",
+        "installing features",
+        "installing updates",
+        "finishing up",
+        "this might take a few minutes",
+        "getting devices ready",
+        "preparing windows",
+        "hi there",
+        "let's set up",
+        "getting things ready",
+        "windows boot manager",
+        "just a moment",
+        "updates are underway",
+        "working on updates",
+    ))
 
 
 def main() -> int:
