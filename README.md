@@ -1,5 +1,7 @@
 # Windows 11 macOS-Edition ISO + AI Agent OS Control Kit
 
+> **Preview:** main currently carries a preview of v1.2. v1.2 is still being tested (the VM install CI is not yet passing), so expect rough edges.
+
 This kit turns an **official Microsoft Windows 11 x64 ISO** into a bootable
 `Win11-macOS-Edition.iso`. After setup, Windows gets a macOS-style desktop built only
 from free, open-source, or official tools, plus an optional **AI Agent OS Control**
