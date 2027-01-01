@@ -463,6 +463,15 @@ if ($UserFileCleanup) {
     exit 0
 }
 
+# Cancel a pending FirstLogon resume before any restore step (also with -KeepAgentControl).
+$script:firstLogonUninstallFailures = 0
+try {
+    $script:firstLogonUninstallFailures = [int](Stop-WinMacOSFirstLogonResumeForUninstall -KitRoot $kitRoot -LogName $logName -ErrorAction Stop)
+} catch {
+    $script:firstLogonUninstallFailures = 1
+    Write-WinMacOSLog -Message "Could not cancel FirstLogon resume: $($_.Exception.Message)" -Level 'ERROR' -LogName $logName
+}
+
 # Run every delete in the user's profile in a non-elevated step before the elevated
 # restore starts. There is no elevated fallback: if the step fails, user files are
 # left in place and the uninstall reports the failure.
@@ -527,7 +536,7 @@ foreach ($procName in $appsToStop) {
 }
 
 $state = Read-BackupState
-$extrasRestoreFailures = 0
+$extrasRestoreFailures = [int]$script:firstLogonUninstallFailures
 $lateRestoreFailures = 0
 if ($hasExtras) {
     try {
@@ -811,6 +820,15 @@ if ($Purge -and $extrasRestoreFailures -gt 0) {
     }
 }
 
+# -Purge removes the state directory; keep the marker that blocks automatic FirstLogon resume.
+if ($Purge -and $extrasRestoreFailures -eq 0) {
+    try {
+        Write-WinMacOSUninstalledMarker -KitRoot $kitRoot -ErrorAction Stop
+    } catch {
+        $extrasRestoreFailures++
+        Write-WinMacOSLog -Message "Could not restore the uninstall marker after purge: $($_.Exception.Message)" -Level 'ERROR' -LogName $logName
+    }
+}
 if ($script:deferUserDeletes -and -not $script:limitedUserCleanupOk) {
     $extrasRestoreFailures++
 }

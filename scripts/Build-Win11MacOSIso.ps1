@@ -1338,20 +1338,21 @@ function Test-MountCleanupSafe {
     param([string]$MountDir)
     $target = [System.IO.Path]::GetFullPath($MountDir).TrimEnd('\', '/')
     $cmd = Get-Command 'Get-WindowsImage' -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($cmd -and $cmd.Parameters.ContainsKey('Mounted')) {
-        try {
-            $mountedList = @(Get-WindowsImage -Mounted -ErrorAction Stop)
-        }
-        catch {
+    if (-not $cmd -or -not $cmd.Parameters.ContainsKey('Mounted')) {
+        return $false
+    }
+    try {
+        $mountedList = @(Get-WindowsImage -Mounted -ErrorAction Stop)
+    }
+    catch {
+        return $false
+    }
+    foreach ($m in $mountedList) {
+        if ($null -eq $m -or [string]::IsNullOrWhiteSpace([string]$m.Path)) { continue }
+        $mp = [System.IO.Path]::GetFullPath([string]$m.Path).TrimEnd('\', '/')
+        if ($mp.Equals($target, [System.StringComparison]::OrdinalIgnoreCase) -or
+            $mp.StartsWith($target + [System.IO.Path]::DirectorySeparatorChar, [System.StringComparison]::OrdinalIgnoreCase)) {
             return $false
-        }
-        foreach ($m in $mountedList) {
-            if ($null -eq $m -or [string]::IsNullOrWhiteSpace([string]$m.Path)) { continue }
-            $mp = [System.IO.Path]::GetFullPath([string]$m.Path).TrimEnd('\', '/')
-            if ($mp.Equals($target, [System.StringComparison]::OrdinalIgnoreCase) -or
-                $mp.StartsWith($target + [System.IO.Path]::DirectorySeparatorChar, [System.StringComparison]::OrdinalIgnoreCase)) {
-                return $false
-            }
         }
     }
     if ([System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Unix) {

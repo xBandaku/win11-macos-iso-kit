@@ -620,8 +620,8 @@ profile; the original saved firewallRuleProfile is printed in the Trust Report a
 Uninstall-AgentControl output so you can restore it by hand.
 
 If the reconcile task cannot be registered, first logon does not start Enable-OpenSSH.ps1 and
-records FAIL (reconcile task not registered). This is critical when an OpenSSH capability or
-firewall rule is already present. During containment, other inbound allow rules for the
+records FAIL (reconcile task not registered). This is critical when an OpenSSH capability, the
+sshd service, OpenSSH-Server-In-TCP, or an additional OpenSSH firewall rule is already present. During containment, other inbound allow rules for the
 Windows sshd.exe program, and OpenSSH-named rules for local port 22, are also disabled and
 verified. Those additional rules stay disabled; their original state is saved and printed so
 you can restore them by hand.
@@ -740,6 +740,12 @@ powershell -ExecutionPolicy Bypass -File C:\Win11MacOS\scripts\Uninstall-AgentCo
 
 By default, `Uninstall-MacOSTheme.ps1` does not remove OpenSSH. To remove both, run
 `Uninstall-AgentControl.ps1 -DisableOpenSSH` first, while the backup still exists.
+
+Both uninstallers stop and remove a pending 'Win11MacOS FirstLogon Resume' task and its
+C:\Win11MacOS\state\first-logon.in-progress marker, and write
+C:\Win11MacOS\state\first-logon.uninstalled.
+FirstLogon-Setup.ps1 will not reapply the kit while that marker exists unless it is run
+explicitly with -Force.
 
 Both are idempotent. The uninstaller restores the snapshotted taskbar, theme,
 wallpaper, cursors, icons, sounds, lock screen settings, and configs, and removes apps

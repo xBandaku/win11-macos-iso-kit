@@ -417,6 +417,7 @@ if ($scenario -eq 'throws' -or $scenario -eq 'restore-throws') {
         script += r'''
 function Restore-XDesktopExtras { [CmdletBinding()]param([switch]$SkipCmdRetry) throw 'Simulated restore failure' }
 '''
+    script += "function Write-WinMacOSUninstalledMarker { [CmdletBinding()] param([string]$KitRoot) $script:UninstalledMarkerWritten = $true }\n"
     script += second + r'''
 $restoreCount=$extrasRestoreFailures
 $state=Read-BackupState
@@ -450,6 +451,7 @@ if ($scenario -ne 'none') {
  Check ($retained.Count -eq 2) 'Purge discarded retained keyboard snapshots'
 } else {
  Check ($script:ExitCode -eq 0) 'Successful uninstall reported an error'
+ Check ([bool](Get-Variable -Name UninstalledMarkerWritten -Scope Script -ValueOnly -ErrorAction SilentlyContinue)) 'Purge did not restore the uninstall marker'
 }
 '''
     run_ps(tmp_path, KEYBOARD + [

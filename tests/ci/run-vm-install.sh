@@ -493,23 +493,76 @@ ensure_live_nbd_export() {
 LIVE_NBD_BOUNDED_CAP_BYTES=$((512 * 1024 * 1024))
 LIVE_NBD_HDR_LOGGED=0
 
+# Copy guest evidence without following symbolic links in the guest path.
+# If the file is replaced by a link during the copy, discard the copied link
+# before changing permissions, because chmod follows symbolic links.
+copy_guest_file() {  # copy_guest_file <src> <dest>
+  local src="$1" dest="$2" current
+  current="$src"
+  while [[ -n "$current" && "$current" != "${MNT_DIR}" && "$current" != "/" && "$current" != "." ]]; do
+    if sudo test -L "$current"; then
+      return 1
+    fi
+    current="$(dirname -- "$current")"
+  done
+  sudo test -f "$src" || return 1
+  sudo cp -P --remove-destination -- "$src" "$dest" || return 1
+  if sudo test -L "$dest" || ! sudo test -f "$dest"; then
+    sudo rm -f -- "$dest"
+    return 1
+  fi
+  sudo chmod a+r -- "$dest"
+}
+
 live_nbd_free_kb() {
   df -Pk "${WORK:-/tmp}" | awk 'NR==2 {print $4}'
 }
 
-live_nbd_partition_reads_fail() {
-  local part
-  local saw=0
-  for part in "$@"; do
-    [[ -b "${part}" ]] || continue
-    saw=1
-    if ! sudo dd if="${part}" of=/dev/null bs=512 count=1 status=none 2>/dev/null; then
-      return 0
-    fi
-  done
-  if [[ "${saw}" -eq 0 ]]; then
+live_nbd_dev_readable() {
+  local dev="$1"
+  [[ -b "${dev}" ]] || return 1
+  if sudo dd if="${dev}" of=/dev/null bs=4096 count=1 status=none 2>/dev/null; then
     return 0
   fi
+  sudo dd if="${dev}" of=/dev/null bs=512 count=1 status=none 2>/dev/null
+}
+
+live_nbd_readable_parts() {
+  local part
+  for part in "$@"; do
+    if live_nbd_dev_readable "${part}"; then
+      printf "%s\n" "${part}"
+    fi
+  done
+}
+
+
+disconnect_live_nbd() {
+  local dev="$1"
+  if command -v nbd-client >/dev/null 2>&1; then
+    sudo nbd-client -d "${dev}" >/dev/null 2>&1 || true
+  fi
+  sudo qemu-nbd --disconnect "${dev}" >/dev/null 2>&1 || true
+}
+
+connect_live_nbd() {
+  local dev="$1" log_live="${2:-0}" err=""
+  disconnect_live_nbd "${dev}"
+  if command -v nbd-client >/dev/null 2>&1; then
+    if err="$(sudo nbd-client -N disk0 -r -b 512 127.0.0.1 "${LIVE_NBD_PORT}" "${dev}" 2>&1)"; then
+      if live_nbd_dev_readable "${dev}"; then
+        return 0
+      fi
+      [[ "${log_live}" -eq 1 ]] && log_action "WARN: nbd-client connected ${dev} (ss=$(sudo blockdev --getss "${dev}" 2>/dev/null || echo ?), size=$(sudo blockdev --getsize64 "${dev}" 2>/dev/null || echo ?)) but reads failed; falling back to qemu-nbd --cache=none"
+      disconnect_live_nbd "${dev}"
+    else
+      [[ "${log_live}" -eq 1 ]] && log_action "WARN: nbd-client direct connect to 127.0.0.1:${LIVE_NBD_PORT}/disk0 failed: ${err}; falling back to qemu-nbd --cache=none"
+    fi
+  fi
+  if err="$(sudo qemu-nbd --read-only --format=raw --cache=none --aio=threads --connect="${dev}" "nbd://127.0.0.1:${LIVE_NBD_PORT}/disk0" 2>&1)"; then
+    return 0
+  fi
+  [[ "${log_live}" -eq 1 ]] && log_action "WARN: live poll qemu-nbd --read-only --format=raw --cache=none --connect=${dev} nbd://127.0.0.1:${LIVE_NBD_PORT}/disk0 failed: ${err}"
   return 1
 }
 
@@ -586,16 +639,36 @@ PY
 
 live_nbd_offset_parts() {
   local dev="$1"
-  local off_bytes size_bytes loopdev idx=0
+  local off_bytes size_bytes loopdev part_nbd idx=0 nbd_idx=2
+  local dev_ok=0
   LIVE_LOOP_DEVS=()
+  LIVE_OFFSET_NBDS=()
+  if live_nbd_dev_readable "${dev}"; then
+    dev_ok=1
+  fi
   while IFS=" " read -r off_bytes size_bytes; do
     [[ -n "${off_bytes}" && -n "${size_bytes}" ]] || continue
-    loopdev="$(sudo losetup -r -o "${off_bytes}" --sizelimit "${size_bytes}" -f --show "${dev}")" || continue
-    LIVE_LOOP_DEVS+=("${loopdev}")
-    idx=$((idx + 1))
-    printf "%s\n" "${loopdev}"
+    if [[ "${dev_ok}" -eq 1 ]]; then
+      loopdev="$(sudo losetup -r -b 512 -o "${off_bytes}" --sizelimit "${size_bytes}" -f --show "${dev}" 2>/dev/null || sudo losetup -r -o "${off_bytes}" --sizelimit "${size_bytes}" -f --show "${dev}")" || continue
+      LIVE_LOOP_DEVS+=("${loopdev}")
+      idx=$((idx + 1))
+      printf "%s\n" "${loopdev}"
+    elif [[ -n "${LIVE_NBD_PORT:-}" && "${nbd_idx}" -le 7 ]]; then
+      part_nbd="/dev/nbd${nbd_idx}"
+      nbd_idx=$((nbd_idx + 1))
+      disconnect_live_nbd "${part_nbd}"
+      if sudo qemu-nbd --read-only --format=raw --cache=none --aio=threads --offset="${off_bytes}" --connect="${part_nbd}" "nbd://127.0.0.1:${LIVE_NBD_PORT}/disk0" >/dev/null 2>&1; then
+        LIVE_OFFSET_NBDS+=("${part_nbd}")
+        idx=$((idx + 1))
+        printf "%s\n" "${part_nbd}"
+      fi
+    fi
   done < <(live_nbd_gpt_offsets "${dev}" || true)
-  log_action "Live NBD offset fallback attached ${idx} GPT partition(s) read-only from ${dev}" >&2
+  if [[ "${dev_ok}" -eq 1 ]]; then
+    log_action "Live NBD offset fallback attached ${idx} GPT partition(s) read-only via losetup from ${dev}" >&2
+  else
+    log_action "Live NBD offset fallback attached ${idx} GPT partition(s) read-only via direct qemu-nbd --offset from nbd://127.0.0.1:${LIVE_NBD_PORT:-?}/disk0" >&2
+  fi
 }
 
 live_nbd_bounded_efi_probe() {
@@ -646,48 +719,55 @@ live_nbd_userspace_cleanup() {
     if [[ -n "${dev}" ]]; then sudo losetup -d "${dev}" 2>/dev/null || true; fi
   done
   LIVE_LOOP_DEVS=()
+  for dev in "${LIVE_OFFSET_NBDS[@]:-}"; do
+    if [[ -n "${dev}" ]]; then disconnect_live_nbd "${dev}"; fi
+  done
+  LIVE_OFFSET_NBDS=()
   rm -f -- "${WORK}/live-nbd.raw" "${WORK}/live-efi-bounded.img" "${WORK}/live-gpt-hdr.bin"
 }
 
 evidence_on_disk() {
-  local found=1 part log_live=0 nbd_err=""
+  local found=1 part log_live=0
   [[ "${DESKTOP_SEEN:-0}" -eq 1 ]] && log_live=1
   sudo modprobe nbd max_part=8 2>/dev/null || true
   if ! ensure_live_nbd_export; then
     return 1
   fi
   local kernel_nbd=1
-  if ! nbd_err="$(sudo qemu-nbd --read-only --format=raw --connect=/dev/nbd1 "nbd://127.0.0.1:${LIVE_NBD_PORT}/disk0" 2>&1)"; then
-    [[ "${log_live}" -eq 1 ]] && log_action "WARN: live poll qemu-nbd --read-only --format=raw --connect=/dev/nbd1 nbd://127.0.0.1:${LIVE_NBD_PORT}/disk0 failed: ${nbd_err}"
+  if ! connect_live_nbd /dev/nbd1 "${log_live}"; then
     kernel_nbd=0
   fi
-  sudo partprobe /dev/nbd1 2>/dev/null || true
-  sudo udevadm settle 2>/dev/null || true
-  for _ in 1 2 3 4 5 6; do
-    compgen -G "/dev/nbd1p*" >/dev/null 2>&1 && break
-    sleep 0.5
-  done
+  if [[ "${kernel_nbd}" -eq 1 ]]; then
+    sudo partprobe /dev/nbd1 2>/dev/null || true
+    sudo udevadm settle 2>/dev/null || true
+    for _ in 1 2 3 4 5 6; do
+      compgen -G "/dev/nbd1p*" >/dev/null 2>&1 && break
+      sleep 0.5
+    done
+  fi
   local use_offsets=0
   local -a live_parts=()
   local -a kernel_parts=()
+  local -a raw_offsets=()
   for part in /dev/nbd1p*; do
     [[ -b "${part}" ]] && kernel_parts+=("${part}")
   done
   if [[ "${kernel_nbd}" -eq 0 ]]; then
     [[ "${log_live}" -eq 1 ]] && log_action "Live-poll failure: kernel NBD connect failed; not copying the live disk. Post-shutdown reads remain authoritative."
-  elif live_nbd_partition_reads_fail "${kernel_parts[@]}"; then
-    [[ "${log_live}" -eq 1 ]] && log_action "WARN: live NBD kernel partition reads failed; attaching GPT offsets on /dev/nbd1"
-    use_offsets=1
-    mapfile -t live_parts < <(live_nbd_offset_parts /dev/nbd1 || true)
-    if [[ "${#live_parts[@]}" -eq 0 ]] || live_nbd_partition_reads_fail "${live_parts[@]}"; then
-      [[ "${log_live}" -eq 1 ]] && log_action "WARN: live NBD offset partitions were not readable; trying a bounded read"
-      live_nbd_userspace_cleanup
-      live_nbd_bounded_efi_probe /dev/nbd1 || true
-      [[ "${log_live}" -eq 1 ]] && log_action "Live-poll failure: live partition reads failed. Continuing; post-shutdown dislocker reads remain authoritative."
-      live_parts=()
-    fi
   else
-    live_parts=("${kernel_parts[@]}")
+    mapfile -t live_parts < <(live_nbd_readable_parts "${kernel_parts[@]}")
+    if [[ "${#live_parts[@]}" -eq 0 ]]; then
+      [[ "${log_live}" -eq 1 ]] && log_action "WARN: live NBD kernel partition reads failed; attaching GPT offsets on /dev/nbd1"
+      use_offsets=1
+      mapfile -t raw_offsets < <(live_nbd_offset_parts /dev/nbd1 || true)
+      mapfile -t live_parts < <(live_nbd_readable_parts "${raw_offsets[@]}")
+      if [[ "${#live_parts[@]}" -eq 0 ]]; then
+        [[ "${log_live}" -eq 1 ]] && log_action "WARN: live NBD offset partitions were not readable; trying a bounded read"
+        live_nbd_userspace_cleanup
+        live_nbd_bounded_efi_probe /dev/nbd1 || true
+        [[ "${log_live}" -eq 1 ]] && log_action "Live-poll failure: live partition reads failed. Continuing; post-shutdown dislocker reads remain authoritative."
+      fi
+    fi
   fi
   for part in "${live_parts[@]}"; do
     [[ -b "${part}" ]] || continue
@@ -701,22 +781,23 @@ evidence_on_disk() {
             "Win11MacOS/logs/first-logon.log" \
             "Win11MacOS/logs/first-logon-transcript.log" \
             "Win11MacOS/state/first-logon.done" \
-            "Win11MacOS/state/first-logon.failed"; do
+            "Win11MacOS/state/first-logon.failed" \
+            "Win11MacOS/state/first-logon.in-progress"; do
             if sudo test -f "${MNT_DIR}/${rel}"; then
-              sudo cp -- "${MNT_DIR}/${rel}" "${OUT_DIR}/logs/live-$(basename -- "${rel}")" 2>/dev/null || true
-              sudo chmod a+r "${OUT_DIR}/logs/live-$(basename -- "${rel}")" 2>/dev/null || true
+              copy_guest_file "${MNT_DIR}/${rel}" "${OUT_DIR}/logs/live-$(basename -- "${rel}")" 2>/dev/null || true
             fi
           done
         fi
         # SetupComplete runs before OOBE finishes. Do not stop there.
-        # Stop only when first-logon evidence is present.
+        # Stop when first-logon reaches a terminal marker (.done, or .failed without .in-progress).
         if [[ "${LABEL}" == "baseline" ]]; then
           if sudo test -f "${MNT_DIR}/Windows/Temp/baseline-first-logon.marker"; then
             found=0
           fi
-        # first-logon.log appears as soon as first logon STARTS; only state/first-logon.done
-        # (written after the theme and Trust Report steps) proves the kit finished.
         elif sudo test -f "${MNT_DIR}/Win11MacOS/state/first-logon.done"; then
+          found=0
+        elif sudo test -f "${MNT_DIR}/Win11MacOS/state/first-logon.failed" && ! sudo test -f "${MNT_DIR}/Win11MacOS/state/first-logon.in-progress"; then
+          log_action "First-logon terminal failure marker (first-logon.failed) found on disk; stopping VM early"
           found=0
         fi
       fi
@@ -727,7 +808,7 @@ evidence_on_disk() {
   if [[ "${use_offsets}" -eq 1 ]]; then
     live_nbd_userspace_cleanup
   fi
-  sudo qemu-nbd --disconnect /dev/nbd1 2>/dev/null || true
+  disconnect_live_nbd /dev/nbd1
   return ${found}
 }
 
@@ -1148,8 +1229,7 @@ log_partition_table "${NBD_DEV}"
 
 copy_if() {  # copy_if <src> <dest-name>
   if sudo test -f "$1"; then
-    sudo cp -- "$1" "${OUT_DIR}/logs/$2"
-    sudo chmod a+r "${OUT_DIR}/logs/$2"
+    copy_guest_file "$1" "${OUT_DIR}/logs/$2" || return 1
     return 0
   fi
   return 1
@@ -1180,8 +1260,7 @@ for part in "${NBD_DEV}p"*; do
         sudo test -d "$src" || return 0
         while IFS= read -r -d '' f; do
           base="$(basename -- "$f")"
-          sudo cp -- "$f" "${OUT_DIR}/logs/${prefix}${base}" || true
-          sudo chmod a+r "${OUT_DIR}/logs/${prefix}${base}" || true
+          copy_guest_file "$f" "${OUT_DIR}/logs/${prefix}${base}" || true
         done < <(sudo find "$src" -type f -print0 2>/dev/null)
       }
       copy_tree "${MNT_DIR}/Windows/Panther/UnattendGC" "unattendgc-"

@@ -312,6 +312,7 @@ function Invoke-SafeHttpsDownload {
     $records['current'] = $record
     $downloadCompleted = $false
     try {
+        $ProgressPreference = 'SilentlyContinue'
         Invoke-WebRequest -Uri $Url -OutFile $stageFile -UseBasicParsing -UserAgent 'Win11MacOS-ISO-Kit/1.2 (+https://github.com/xBandaku/win11-macos-iso-kit)' -ErrorAction Stop
         if (-not (Test-FileSha256 -Path $stageFile -ExpectedSha256 $cleanSha)) {
             throw (New-WinMacOSVerificationException -Kind hash -Message ("SHA-256 verification failed for $Url (expected $cleanSha)"))
@@ -3818,20 +3819,20 @@ function Test-WinMacOSOpenSshHardened {
         if ([string]$service.StartType -ine 'Automatic') { return $false }
 
         foreach ($extra in @(Get-WinMacOSOpenSshAdditionalFirewallRules -ErrorAction Stop)) {
-            if ([string]$extra.Enabled -notin @('False', '0')) {
-                if ([string]$extra.Profile -ine 'Private') { return $false }
-            }
+            # Containment disables every additional OpenSSH rule; only the main rule is re-enabled.
+            if ([string]$extra.Enabled -notin @('False', '0')) { return $false }
         }
 
         $adminKeys = Join-Path (Join-Path $env:ProgramData 'ssh') 'administrators_authorized_keys'
-        if (Test-Path -LiteralPath $adminKeys) {
-            Assert-WinMacOSNoReparsePoint -Path $adminKeys -ErrorAction Stop
-            $keysAcl = Get-WinMacOSOpenSshKeysAcl -Path $adminKeys -ErrorAction Stop
-            if (-not $keysAcl.Protected) { return $false }
-            foreach ($entry in @($keysAcl.Entries)) {
-                if ($entry.Inherited) { return $false }
-                if ([string]$entry.Sid -notin @('S-1-5-32-544', 'S-1-5-18')) { return $false }
-            }
+        if (-not (Test-Path -LiteralPath $adminKeys -PathType Leaf)) {
+            return $false
+        }
+        Assert-WinMacOSNoReparsePoint -Path $adminKeys -ErrorAction Stop
+        $keysAcl = Get-WinMacOSOpenSshKeysAcl -Path $adminKeys -ErrorAction Stop
+        if (-not $keysAcl.Protected) { return $false }
+        foreach ($entry in @($keysAcl.Entries)) {
+            if ($entry.Inherited) { return $false }
+            if ([string]$entry.Sid -notin @('S-1-5-32-544', 'S-1-5-18')) { return $false }
         }
         return $true
     } catch {
@@ -3976,9 +3977,11 @@ function Register-WinMacOSOpenSshReconcileTask {
         $argList = "$argList -TargetUser `"$TargetUser`""
     }
     $action = New-ScheduledTaskAction -Execute $psExe -Argument $argList
+    $delayedRetry = New-ScheduledTaskTrigger -Once -At ((Get-Date).AddMinutes(5)) -RepetitionInterval (New-TimeSpan -Minutes 15) -RepetitionDuration (New-TimeSpan -Hours 2)
     $triggers = @(
         (New-ScheduledTaskTrigger -AtStartup),
-        (New-ScheduledTaskTrigger -AtLogOn)
+        (New-ScheduledTaskTrigger -AtLogOn),
+        $delayedRetry
     )
     $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Minutes 10)
@@ -4001,6 +4004,125 @@ function Unregister-WinMacOSOpenSshReconcileTask {
     } catch {
         Write-WinMacOSLog -Message "Could not remove reconcile scheduled task '$taskName': $($_.Exception.Message)" -Level 'WARN' -LogName $LogName
     }
+}
+
+
+function Register-WinMacOSFirstLogonResumeTask {
+    [CmdletBinding()]
+    param(
+        [string]$KitRoot = 'C:\Win11MacOS',
+        [string]$TargetUser = '',
+        [string]$LogName = 'first-logon.log'
+    )
+    $taskName = 'Win11MacOS FirstLogon Resume'
+    $scriptPath = Join-Path (Join-Path $KitRoot 'scripts') 'FirstLogon-Setup.ps1'
+    $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $argList = "-NoProfile -ExecutionPolicy Bypass -File `"$scriptPath`""
+    $user = $TargetUser
+    if (-not $user -and $env:USERNAME) { $user = [string]$env:USERNAME }
+    if (-not $user -or ($user -ieq 'SYSTEM') -or ($user -like '*$') -or ($user -notmatch '^[A-Za-z0-9._\-\\]+$')) {
+        throw "Invalid target user for FirstLogon resume task: '$user'"
+    }
+    $action = New-ScheduledTaskAction -Execute $psExe -Argument $argList
+    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
+    $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest
+    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Hours 2)
+    Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force -ErrorAction Stop | Out-Null
+    Write-WinMacOSLog -Message "Registered elevated FirstLogon resume task '$taskName' for '$user'." -LogName $LogName
+}
+
+function Unregister-WinMacOSFirstLogonResumeTask {
+    [CmdletBinding()]
+    param(
+        [string]$LogName = 'first-logon.log',
+        [switch]$Stop
+    )
+    # Only uninstall passes -Stop; FirstLogon-Setup removes its own task when it finishes.
+    $taskName = 'Win11MacOS FirstLogon Resume'
+    $stopError = $null
+    try {
+        $existing = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+        if ($existing) {
+            if ($Stop) {
+                try {
+                    Stop-ScheduledTask -TaskName $taskName -ErrorAction Stop
+                } catch {
+                    $stopError = $_.Exception.Message
+                }
+            }
+            Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction Stop
+            Write-WinMacOSLog -Message "Removed FirstLogon resume task '$taskName'." -LogName $LogName
+        }
+        if ($Stop) {
+            if (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue) {
+                throw "Task '$taskName' is still registered."
+            }
+            if ($stopError) { throw "Could not stop task '$taskName': $stopError" }
+        }
+    } catch {
+        Write-WinMacOSLog -Message "Could not remove FirstLogon resume task '$taskName': $($_.Exception.Message)" -Level 'WARN' -LogName $LogName
+        if ($Stop) { throw }
+    }
+}
+
+function Write-WinMacOSUninstalledMarker {
+    [CmdletBinding()]
+    param([Parameter(Mandatory = $true)][string]$KitRoot)
+    $state = Join-Path $KitRoot 'state'
+    $marker = Join-Path $state 'first-logon.uninstalled'
+    Assert-WinMacOSNoReparsePoint -Path $marker -ErrorAction Stop
+    $content = "status=uninstalled`nat=$((Get-Date).ToUniversalTime().ToString('o'))`n"
+    Write-WinMacOSHandleRelativeText -Directory $KitRoot -CreateChildDirectory 'state' -FileName 'first-logon.uninstalled' -Content $content -ErrorAction Stop
+}
+
+function Stop-WinMacOSFirstLogonResumeForUninstall {
+    # Returns the number of cleanup failures. Each step runs even if an earlier one fails.
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][string]$KitRoot,
+        [string]$LogName = 'uninstall.log'
+    )
+    $failures = 0
+    try {
+        Write-WinMacOSUninstalledMarker -KitRoot $KitRoot -ErrorAction Stop
+    } catch {
+        $failures++
+        Write-WinMacOSLog -Message "Could not record the uninstall marker: $($_.Exception.Message)" -Level 'ERROR' -LogName $LogName
+    }
+    try {
+        Unregister-WinMacOSFirstLogonResumeTask -Stop -LogName $LogName -ErrorAction Stop
+    } catch {
+        $failures++
+        Write-WinMacOSLog -Message "Could not stop and remove the FirstLogon resume task: $($_.Exception.Message)" -Level 'ERROR' -LogName $LogName
+    }
+    try {
+        $pending = Join-Path (Join-Path $KitRoot 'state') 'first-logon.in-progress'
+        if (-not (Remove-WinMacOSSafeItem -Path $pending -Root @($KitRoot) -FileOnly -LogName $LogName -ErrorAction Stop)) {
+            throw "Path still exists after deletion: $pending"
+        }
+    } catch {
+        $failures++
+        Write-WinMacOSLog -Message "Could not safely remove first-logon.in-progress: $($_.Exception.Message)" -Level 'ERROR' -LogName $LogName
+    }
+    return $failures
+}
+
+function Test-WinMacOSFirstLogonUninstalled {
+    [CmdletBinding()]
+    param([Parameter(Mandatory = $true)][string]$KitRoot)
+    $uninstalledMarker = Join-Path (Join-Path $KitRoot 'state') 'first-logon.uninstalled'
+    $kitUninstalled = $false
+    try {
+        [void][System.IO.File]::GetAttributes($uninstalledMarker)
+        $kitUninstalled = $true
+    } catch {
+        $markerError = $_.Exception
+        while ($null -ne $markerError.InnerException) { $markerError = $markerError.InnerException }
+        if (-not ($markerError -is [System.IO.FileNotFoundException] -or $markerError -is [System.IO.DirectoryNotFoundException])) {
+            $kitUninstalled = $true
+        }
+    }
+    return $kitUninstalled
 }
 
 Export-ModuleMember -Function @(
@@ -4062,5 +4184,10 @@ Export-ModuleMember -Function @(
     'Unregister-WinMacOSOpenSshReconcileTask',
     'Get-WinMacOSOpenSshAdditionalFirewallRules',
     'Test-WinMacOSOpenSshExistingExposure',
-    'Get-WinMacOSOpenSshSavedProfileMessage'
+    'Get-WinMacOSOpenSshSavedProfileMessage',
+    'Register-WinMacOSFirstLogonResumeTask',
+    'Unregister-WinMacOSFirstLogonResumeTask',
+    'Stop-WinMacOSFirstLogonResumeForUninstall',
+    'Write-WinMacOSUninstalledMarker',
+    'Test-WinMacOSFirstLogonUninstalled'
 )

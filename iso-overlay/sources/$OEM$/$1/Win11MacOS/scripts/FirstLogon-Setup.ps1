@@ -16,7 +16,9 @@ $scriptsDir = Join-Path $kitRoot 'scripts'
 $stateDir = Join-Path $kitRoot 'state'
 $doneMarker = Join-Path $stateDir 'first-logon.done'
 $failedMarker = Join-Path $stateDir 'first-logon.failed'
+$inProgressMarker = Join-Path $stateDir 'first-logon.in-progress'
 $stagedFlag = Join-Path $stateDir 'staged.flag'
+$maxResumeAttempts = 3
 $criticalFailures = New-Object System.Collections.Generic.List[string]
 
 function Add-WinMacOSCriticalFailure {
@@ -83,6 +85,20 @@ function Write-WinMacOSEarlyFailureMarker {
 }
 
 Import-Module (Join-Path $scriptsDir 'lib\Common.psm1') -Force
+# Do not reapply the kit after an uninstall. An explicit -Force run is the only way to reapply it.
+$uninstalledMarker = Join-Path $stateDir 'first-logon.uninstalled'
+if (Test-WinMacOSFirstLogonUninstalled -KitRoot $kitRoot) {
+    if ($Force) {
+        if (-not (Remove-WinMacOSSafeItem -Path $uninstalledMarker -Root @($kitRoot) -FileOnly -LogName 'first-logon.log' -ErrorAction Stop)) {
+            throw "Could not remove the uninstall marker: $uninstalledMarker"
+        }
+    } else {
+        Write-WinMacOSLog -Message 'The kit was uninstalled; FirstLogon-Setup will not reapply it (use -Force to reapply).' -LogName 'first-logon.log'
+        Unregister-WinMacOSFirstLogonResumeTask -LogName 'first-logon.log'
+        exit 0
+    }
+}
+
 Initialize-WinMacOSDirectories
 try {
     Protect-WinMacOSScriptsDirectory -ErrorAction Stop
@@ -116,7 +132,52 @@ $transcriptPath = Join-Path $kitRoot 'logs\first-logon-transcript.log'
 try { Start-Transcript -Path $transcriptPath -Append | Out-Null } catch {}
 
 try {
-    Write-WinMacOSLog -Message '=== Win11 macOS-Edition FirstLogon-Setup starting ===' -LogName 'first-logon.log'
+    if ((-not $Force) -and (Test-Path -LiteralPath $doneMarker)) {
+        Write-WinMacOSLog -Message 'first-logon.done already exists; clearing resume state and exiting cleanly.' -LogName 'first-logon.log'
+        if (Test-Path -LiteralPath $inProgressMarker) { Remove-Item -LiteralPath $inProgressMarker -Force -ErrorAction SilentlyContinue }
+        Unregister-WinMacOSFirstLogonResumeTask -LogName 'first-logon.log'
+        return
+    }
+
+    $resumeAttempt = 1
+    $resumeStartedUtc = (Get-Date).ToUniversalTime().ToString('o')
+    if (Test-Path -LiteralPath $inProgressMarker) {
+        try {
+            $prevState = Get-Content -LiteralPath $inProgressMarker -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+            if ($null -ne $prevState -and $prevState.PSObject.Properties['attempts'] -and $null -ne $prevState.attempts) {
+                $resumeAttempt = ([int]$prevState.attempts) + 1
+            }
+            if ($null -ne $prevState -and $prevState.PSObject.Properties['startedUtc'] -and $prevState.startedUtc) {
+                $resumeStartedUtc = [string]$prevState.startedUtc
+            }
+        } catch {
+            $resumeAttempt = 2
+        }
+    }
+    if ($resumeAttempt -gt $maxResumeAttempts) {
+        $exceededMsg = "FirstLogon-Setup exceeded maximum resume attempts ($maxResumeAttempts) after unexpected reboots or interruptions"
+        Write-WinMacOSLog -Message $exceededMsg -Level 'ERROR' -LogName 'first-logon.log'
+        $failSummary = "status=failed`nfailed-at=$((Get-Date).ToUniversalTime().ToString('o'))`nreasons=$exceededMsg"
+        Write-WinMacOSAtomicText -Path $failedMarker -Content $failSummary -ErrorAction Stop
+        if (Test-Path -LiteralPath $inProgressMarker) { Remove-Item -LiteralPath $inProgressMarker -Force -ErrorAction SilentlyContinue }
+        Unregister-WinMacOSFirstLogonResumeTask -LogName 'first-logon.log'
+        throw $exceededMsg
+    }
+    $inProgressJson = [PSCustomObject]@{
+        attempts       = $resumeAttempt
+        maxAttempts    = $maxResumeAttempts
+        startedUtc     = $resumeStartedUtc
+        lastAttemptUtc = (Get-Date).ToUniversalTime().ToString('o')
+        targetUser     = [string]$env:USERNAME
+    } | ConvertTo-Json -Compress
+    Write-WinMacOSAtomicText -Path $inProgressMarker -Content $inProgressJson -ErrorAction Stop
+    try {
+        Register-WinMacOSFirstLogonResumeTask -KitRoot $kitRoot -TargetUser ([string]$env:USERNAME) -LogName 'first-logon.log' -ErrorAction Stop
+    } catch {
+        Write-WinMacOSLog -Message ("Could not register FirstLogon resume task (continuing): $($_.Exception.Message)") -Level 'WARN' -LogName 'first-logon.log'
+    }
+
+    Write-WinMacOSLog -Message ("=== Win11 macOS-Edition FirstLogon-Setup starting (attempt $resumeAttempt/$maxResumeAttempts) ===") -LogName 'first-logon.log'
     $kitConfig = Get-KitConfig
 
     # 1. OEM-key resilient staging fallback (SetupComplete.cmd may be skipped on OEM keys)
@@ -525,16 +586,33 @@ try {
     if ($null -ne $kitConfig.agentControl -and $null -ne $kitConfig.agentControl.enabled) {
         $agentEnabled = [bool]$kitConfig.agentControl.enabled
     }
-    $openSshEnabled = $true
+    $openSshEnabled = $false
+    $openSshConfigValid = $false
     if ($null -ne $kitConfig -and $kitConfig.PSObject.Properties['openSsh'] -and $null -ne $kitConfig.openSsh -and
-        $kitConfig.openSsh.PSObject.Properties['enabled'] -and $null -ne $kitConfig.openSsh.enabled) {
+        $kitConfig.openSsh.PSObject.Properties['enabled'] -and $null -ne $kitConfig.openSsh.enabled -and
+        $kitConfig.openSsh.enabled -is [bool]) {
         $openSshEnabled = [bool]$kitConfig.openSsh.enabled
+        $openSshConfigValid = $true
     }
     $agentInstallFailed = $false
     $openSshProc = $null
     $openSshTimeoutSec = 180
     if ($agentEnabled) {
-        if (-not $openSshEnabled) {
+        if (-not $openSshConfigValid) {
+            Write-WinMacOSLog -Message 'FAIL: Could not read openSsh.enabled from kit.json; failing closed and not starting Enable-OpenSSH.ps1.' -Level 'ERROR' -LogName 'first-logon.log'
+            if (Test-Path variable:trustEntries) {
+                $trustEntries.Add([PSCustomObject]@{
+                    Name      = 'OpenSSH.Server (Windows Capability)'
+                    Source    = 'WindowsCapability:OpenSSH.Server~~~~0.0.1.0'
+                    Version   = '0.0.1.0'
+                    Sha256    = 'not applicable (Windows capability)'
+                    HashCheck = 'not applicable'
+                    Policy    = 'windows-capability'
+                    Signer    = 'Microsoft Windows'
+                    Result    = 'FAIL (could not read openSsh.enabled from kit.json)'
+                })
+            }
+        } elseif (-not $openSshEnabled) {
             Write-WinMacOSLog -Message 'OpenSSH Server skipped (openSsh.enabled is false in kit.json).' -LogName 'first-logon.log'
             if (Test-Path variable:trustEntries) {
                 $trustEntries.Add([PSCustomObject]@{
@@ -895,12 +973,16 @@ try {
         $failSummary = "status=failed`nfailed-at=$((Get-Date).ToUniversalTime().ToString('o'))`nreasons=" + ($criticalFailures -join '; ')
         Write-WinMacOSAtomicText -Path $failedMarker -Content $failSummary -ErrorAction Stop
         if (Test-Path -LiteralPath $doneMarker) { Remove-Item -LiteralPath $doneMarker -Force -ErrorAction SilentlyContinue }
+        if (Test-Path -LiteralPath $inProgressMarker) { Remove-Item -LiteralPath $inProgressMarker -Force -ErrorAction SilentlyContinue }
+        Unregister-WinMacOSFirstLogonResumeTask -LogName 'first-logon.log'
         Write-WinMacOSLog -Message "FirstLogon-Setup finished with $($criticalFailures.Count) critical failure(s); first-logon.done NOT written: $($criticalFailures -join '; ')" -Level 'ERROR' -LogName 'first-logon.log'
         throw "FirstLogon-Setup failed critical step(s): $($criticalFailures -join '; ')"
     }
 
     if ((Test-Path variable:failedMarker) -and (Test-Path -LiteralPath $failedMarker)) { Remove-Item -LiteralPath $failedMarker -Force -ErrorAction SilentlyContinue }
     Write-WinMacOSAtomicText -Path $doneMarker -Content "status=ok`ncompleted-at=$((Get-Date).ToUniversalTime().ToString('o'))" -ErrorAction Stop
+    if (Test-Path -LiteralPath $inProgressMarker) { Remove-Item -LiteralPath $inProgressMarker -Force -ErrorAction SilentlyContinue }
+    Unregister-WinMacOSFirstLogonResumeTask -LogName 'first-logon.log'
     Write-WinMacOSLog -Message '=== Win11 macOS-Edition FirstLogon-Setup completed ===' -LogName 'first-logon.log'
 } catch {
     $errDetail = ($_ | Out-String).Trim()
@@ -912,6 +994,8 @@ try {
         if (-not (Test-Path -LiteralPath $failedMarker)) {
             Write-WinMacOSAtomicText -Path $failedMarker -Content "status=failed`nfailed-at=$((Get-Date).ToUniversalTime().ToString('o'))`nerror=$($_.Exception.Message)" -ErrorAction Stop
         }
+        if (Test-Path -LiteralPath $inProgressMarker) { Remove-Item -LiteralPath $inProgressMarker -Force -ErrorAction SilentlyContinue }
+        Unregister-WinMacOSFirstLogonResumeTask -LogName 'first-logon.log'
     } catch {}
     throw
 } finally {

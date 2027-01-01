@@ -22,6 +22,14 @@ $logName = 'uninstall.log'
 $script:agentRestoreFailures = 0
 Write-WinMacOSLog -Message '=== Uninstall-AgentControl starting ===' -LogName $logName
 
+# Cancel a pending FirstLogon resume before changing anything else.
+try {
+    $script:agentRestoreFailures += [int](Stop-WinMacOSFirstLogonResumeForUninstall -KitRoot $kitRoot -LogName $logName -ErrorAction Stop)
+} catch {
+    $script:agentRestoreFailures++
+    Write-WinMacOSLog -Message "Could not cancel FirstLogon resume: $($_.Exception.Message)" -Level 'ERROR' -LogName $logName
+}
+
 foreach ($tn in @('Win11MacOS Agent HUD', 'Win11MacOS Agent Control', 'Win11MacOS OpenSSH Reconcile')) {
     try { Stop-ScheduledTask -TaskName $tn -ErrorAction SilentlyContinue } catch {}
     try { Unregister-ScheduledTask -TaskName $tn -Confirm:$false -ErrorAction SilentlyContinue } catch {}

@@ -336,7 +336,7 @@ switch ($scenario) {
     "scenario,expected",
     [
         ("good", True),
-        ("keys-absent", True),
+        ("keys-absent", False),
         ("rule-missing", False),
         ("rule-disabled", False),
         ("rule-any", False),

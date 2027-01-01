@@ -57,7 +57,8 @@ function New-MockDetailImage {
 
 if ($RunBuilder) {
     function global:Get-WindowsImage {
-        param([string]$ImagePath, [uint32]$Index, $ErrorAction)
+        param([string]$ImagePath, [uint32]$Index, [switch]$Mounted, $ErrorAction)
+        if ($Mounted) { return @() }
         Add-Content -LiteralPath (Join-Path $env:VFIX_TMP 'calls.txt') -Value "Get-WindowsImage $ImagePath $Index"
         $trimmed = ((Split-Path -Leaf $ImagePath) -like '.trim-*')
         if ($env:VFIX_MATRIX) {
@@ -584,12 +585,16 @@ function Invoke-SparseTrim {
     function Write-Warning { param([string]$Message) }
     function Write-Log { param([string]$Message) }
     function Get-WindowsImage {
-        param([string]$ImagePath, [uint32]$Index, $ErrorAction)
+        param([string]$ImagePath, [uint32]$Index, [switch]$Mounted, $ErrorAction)
+        if ($Mounted) { return @() }
         $d = if ((Split-Path -Leaf $ImagePath) -like '.trim-*') { $script:trimTarget } else { $script:trimSource }
         if (-not $PSBoundParameters.ContainsKey('Index')) { return (New-MockBasicImage -Index $d.ImageIndex -Name $d.ImageName) }
         return $d
     }
-    function Mount-WindowsImage { param([string]$ImagePath, [int]$Index, [string]$Path, [switch]$ReadOnly, $ErrorAction) }
+    function Mount-WindowsImage {
+        param([string]$ImagePath, [int]$Index, [string]$Path, [switch]$ReadOnly, $ErrorAction)
+        $vcm = Get-Variable -Scope Script -Name VersionCreatedMounts -ErrorAction SilentlyContinue; if ($vcm -and $vcm.Value -and $Path) { $vcm.Value.Add($Path) }
+    }
     function Dismount-WindowsImage { param([string]$Path, $ErrorAction) }
     return @(Test-TrimmedImage -Source 'mock.wim' -Index 1 -Trimmed '.trim-mock.wim')
 }

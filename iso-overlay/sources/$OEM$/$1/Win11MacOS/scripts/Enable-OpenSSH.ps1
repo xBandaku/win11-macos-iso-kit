@@ -23,15 +23,36 @@ Initialize-WinMacOSDirectories
 $logName = 'openssh.log'
 $capName = 'OpenSSH.Server~~~~0.0.1.0'
 
-$openSshEnabled = $true
+$openSshEnabled = $false
+$openSshConfigValid = $false
+$openSshConfigErr = ''
 try {
     $kitCfg = Get-KitConfig
     if ($null -ne $kitCfg -and $kitCfg.PSObject.Properties['openSsh'] -and $null -ne $kitCfg.openSsh -and
         $kitCfg.openSsh.PSObject.Properties['enabled'] -and $null -ne $kitCfg.openSsh.enabled) {
-        $openSshEnabled = [bool]$kitCfg.openSsh.enabled
+        $rawVal = $kitCfg.openSsh.enabled
+        if ($rawVal -is [bool]) {
+            $openSshEnabled = [bool]$rawVal
+            $openSshConfigValid = $true
+        } else {
+            $openSshConfigErr = "openSsh.enabled is not a boolean ('$rawVal')"
+        }
+    } else {
+        $openSshConfigErr = 'openSsh.enabled is missing from kit.json'
     }
 } catch {
-    $openSshEnabled = $true
+    $openSshConfigErr = $_.Exception.Message
+}
+if (-not $openSshConfigValid) {
+    Write-WinMacOSLog -Message ("FAIL: Could not read openSsh.enabled from kit.json ($openSshConfigErr); failing closed and refusing to enable OpenSSH.") -Level 'ERROR' -LogName $logName
+    try {
+        if (Test-WinMacOSOpenSshExistingExposure -ErrorAction Stop) {
+            Invoke-WinMacOSOpenSshContainment -KitRoot $kitRoot -LogName $logName -ErrorAction Stop
+        }
+    } catch {
+        Write-WinMacOSLog -Message ("OpenSSH fail-closed containment check failed: $($_.Exception.Message)") -Level 'ERROR' -LogName $logName
+    }
+    exit 1
 }
 if (-not $openSshEnabled) {
     Write-WinMacOSLog -Message 'OpenSSH Server skipped (openSsh.enabled is false in kit.json).' -LogName $logName
@@ -180,7 +201,13 @@ if (-not $alreadySnapshotted) {
 
 # Step 2: Install the OpenSSH Server capability if absent.
 if (-not $wasInstalled) {
-    Write-WinMacOSLog -Message "Installing Windows capability $capName..." -LogName $logName
+    try {
+        $wuSvc = Get-Service -Name 'wuauserv' -ErrorAction SilentlyContinue
+        $wuInfo = if ($wuSvc) { "$($wuSvc.Status)/$($wuSvc.StartType)" } else { 'missing' }
+        Write-WinMacOSLog -Message "Installing Windows capability $capName (wuauserv=$wuInfo)..." -LogName $logName
+    } catch {
+        Write-WinMacOSLog -Message "Installing Windows capability $capName..." -LogName $logName
+    }
     Add-WindowsCapability -Online -Name $capName | Out-Null
 } else {
     Write-WinMacOSLog -Message "$capName is already installed." -LogName $logName

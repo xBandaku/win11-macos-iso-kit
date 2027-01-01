@@ -385,7 +385,18 @@ $afterContain = [PSCustomObject]@{{
     svcStatus = $script:svcStatus
 }}
 
+function Get-Acl {{
+    param([string]$LiteralPath)
+    $mock = [PSCustomObject]@{{ AreAccessRulesProtected = $true }}
+    $mock | Add-Member -MemberType ScriptMethod -Name GetAccessRules -Value {{
+        param($a, $b, $c)
+        [PSCustomObject]@{{ IdentityReference = [PSCustomObject]@{{ Value = 'S-1-5-32-544' }}; AccessControlType = 'Allow'; IsInherited = $false }}
+        [PSCustomObject]@{{ IdentityReference = [PSCustomObject]@{{ Value = 'S-1-5-18' }}; AccessControlType = 'Allow'; IsInherited = $false }}
+    }}
+    return $mock
+}}
 [System.IO.File]::WriteAllText((Join-Path $env:ProgramData 'ssh/sshd_config'), ("PasswordAuthentication no" + $nl + "PubkeyAuthentication yes" + $nl))
+[System.IO.File]::WriteAllText((Join-Path $env:ProgramData 'ssh/administrators_authorized_keys'), '')
 [System.IO.File]::WriteAllText((Join-Path $kitRoot 'state/openssh-hardened.marker'), ("status=hardened" + $nl))
 $script:fwProfile = 'Private'
 $script:fwEnabled = 'True'
@@ -413,24 +424,26 @@ $afterHardened = Test-WinMacOSOpenSshHardened -KitRoot $kitRoot
 
 
 def test_openssh_enabled_false_skips_openssh_entirely() -> None:
-    """Verify FirstLogon-Setup.ps1 honors kit.json openSsh.enabled = false and defaults to true."""
+    """Verify FirstLogon-Setup.ps1 honors kit.json openSsh.enabled = false and fails closed if missing/unreadable."""
     src = FIRST_LOGON.read_text(encoding="utf-8")
     m = re.search(
-        r"(?ms)(\$openSshEnabled = \$true.*?if \(\$agentEnabled\) \{.*?if \(-not \$openSshEnabled\) \{.*?\n        \} else \{)",
+        r"(?ms)(\$openSshEnabled = \$false.*?\$openSshConfigValid = \$false.*?if \(\$agentEnabled\) \{.*?if \(-not \$openSshConfigValid\) \{.*?elseif \(-not \$openSshEnabled\) \{.*?\n        \} else \{)",
         src,
     )
-    assert m, "Could not find openSsh.enabled gate in FirstLogon-Setup.ps1"
+    assert m, "Could not find fail-closed openSsh.enabled gate in FirstLogon-Setup.ps1"
 
     ps = """
 $ErrorActionPreference = 'Stop'
 function Eval-Gate {
     param($kitConfig)
-    $openSshEnabled = $true
+    $openSshEnabled = $false
+    $openSshConfigValid = $false
     if ($null -ne $kitConfig -and $kitConfig.PSObject.Properties['openSsh'] -and $null -ne $kitConfig.openSsh -and
-        $kitConfig.openSsh.PSObject.Properties['enabled'] -and $null -ne $kitConfig.openSsh.enabled) {
+        $kitConfig.openSsh.PSObject.Properties['enabled'] -and $kitConfig.openSsh.enabled -is [bool]) {
         $openSshEnabled = [bool]$kitConfig.openSsh.enabled
+        $openSshConfigValid = $true
     }
-    return $openSshEnabled
+    return [PSCustomObject]@{ valid = $openSshConfigValid; enabled = $openSshEnabled }
 }
 [PSCustomObject]@{
     explicitFalse = (Eval-Gate ([PSCustomObject]@{ openSsh = [PSCustomObject]@{ enabled = $false } }))
@@ -441,7 +454,11 @@ function Eval-Gate {
     res = _run_pwsh(ps)
     assert res.returncode == 0, res.stderr
     data = json.loads(res.stdout.strip().splitlines()[-1])
-    assert data == {"explicitFalse": False, "explicitTrue": True, "missingKey": True}
+    assert data == {
+        "explicitFalse": {"valid": True, "enabled": False},
+        "explicitTrue": {"valid": True, "enabled": True},
+        "missingKey": {"valid": False, "enabled": False},
+    }
 
 
 def test_app_installer_dependency_skip_requires_exact_name_and_trusted_publisher() -> None:
@@ -629,6 +646,7 @@ function global:Set-Acl {{ [CmdletBinding()] param([string]$LiteralPath, $AclObj
 if ('{pre_hardened}' -eq 'True') {{
   $global:S.cap = $true; $global:S.svc = $true; $global:S.start = 'Automatic'; $global:S.status = 'Running'
   $global:S.fw = $true; $global:S.profile = 'Private'; $global:S.enabled = 'True'
+  [IO.File]::WriteAllText((Join-Path $env:ProgramData 'ssh/administrators_authorized_keys'), '')
 }}
 function global:Get-Acl {{ [CmdletBinding()] param([string]$LiteralPath)
   $mock = [PSCustomObject]@{{ AreAccessRulesProtected = $true }}

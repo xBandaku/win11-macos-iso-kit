@@ -74,7 +74,7 @@ jobs:
           sudo apt-get install -y -qq \
             qemu-system-x86 qemu-utils ovmf swtpm swtpm-tools \
             xorriso genisoimage p7zip-full wimtools \
-            tesseract-ocr ntfs-3g dislocker ffmpeg
+            tesseract-ocr ntfs-3g dislocker ffmpeg nbd-client
 
       - name: Download and verify official Win11 Enterprise Eval ISO
         run: |
@@ -95,6 +95,7 @@ jobs:
           printf '%s  %s\n' "$EVAL_ISO_SHA256" "$ISO_WORK/input.iso" | sha256sum --check --strict -
 
       - name: Build standard kit ISO and run hands-off VM install
+        id: vm_kit
         run: |
           set -euo pipefail
           bash scripts/build-iso.sh \
@@ -114,6 +115,7 @@ jobs:
           rm -f -- "$ISO_WORK/kit-std.iso" "$ISO_WORK/kit-std.iso.sha256"
 
       - name: Run stock untouched ISO baseline and diff
+        id: vm_baseline
         if: ${{ github.event_name == 'push' || inputs.run_baseline }}
         run: |
           set -euo pipefail
@@ -148,6 +150,7 @@ jobs:
           fi
 
       - name: Run v1.2 edition, trim-editions (>4 GB WIM), and drivers VM cases
+        id: vm_v12
         if: ${{ github.event_name == 'push' || inputs.run_v12_cases }}
         run: |
           set -euo pipefail
@@ -189,6 +192,11 @@ jobs:
       - name: Generate per-build QA report and enforce no-image guard
         if: always()
         run: |
+          python3 tests/ci/record-skipped-vm-results.py \
+            --report-dir "$REPORT_DIR" \
+            --vm-kit-outcome "${{ steps.vm_kit.outcome }}" \
+            --vm-baseline-outcome "${{ steps.vm_baseline.outcome }}" \
+            --vm-v12-outcome "${{ steps.vm_v12.outcome }}"
           python3 tests/ci/make-report.py \
             --output-dir "$REPORT_DIR" \
             --engine "${{ matrix.engine }}" \

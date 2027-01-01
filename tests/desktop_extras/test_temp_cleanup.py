@@ -74,6 +74,43 @@ def temp_base():
     with tempfile.TemporaryDirectory(prefix="win11-cleanup-test-", dir="/tmp") as d:
         yield Path(d)
 
+def _non_tmp_parent() -> Path:
+    """Return a writable directory guaranteed to lie outside /tmp and outside ROOT."""
+    repo_root = ROOT.resolve()
+    candidates = [Path("/var/tmp"), Path.home()]
+    for cand in candidates:
+        try:
+            resolved = cand.resolve()
+        except OSError:
+            continue
+        if resolved == Path("/tmp") or str(resolved).startswith("/tmp/"):
+            continue
+        if resolved == repo_root or str(resolved).startswith(str(repo_root) + os.sep):
+            continue
+        if resolved.is_dir() and os.access(resolved, os.W_OK):
+            return resolved
+    art = (ROOT / "artifacts").resolve()
+    if art.is_dir() and os.access(art, os.W_OK) and art != Path("/tmp") and not str(art).startswith("/tmp/"):
+        return art
+    pytest.skip("No writable directory outside /tmp available on this host")
+
+
+def _new_entries(base: Path, before: set[Path]) -> list[Path]:
+    """Return entries in base created after 'before', excluding the repo checkout root."""
+    repo_root = ROOT.resolve()
+    out = []
+    for p in sorted(base.iterdir()):
+        if p in before:
+            continue
+        try:
+            rp = p.resolve()
+        except OSError:
+            rp = p
+        if rp == repo_root or str(repo_root).startswith(str(rp) + os.sep):
+            continue
+        out.append(p)
+    return out
+
 
 def wait_ready(proc, ready: Path, timeout=15):
     deadline = time.monotonic() + timeout
@@ -101,6 +138,7 @@ def test_temp_dirs_removed_on_failure_or_interrupt(tmp_path, temp_base, rel, mod
     unrelated = temp_base / "user-output"
     unrelated.mkdir()
     (unrelated / "keep.txt").write_text("keep")
+    before = set(temp_base.iterdir())
     ready = tmp_path / "ready"
     ending = "false\n" if mode == "false" else ("(exit 7)\n" if mode == "failure" else READY)
     harness = tmp_path / "harness.sh"
@@ -115,7 +153,7 @@ def test_temp_dirs_removed_on_failure_or_interrupt(tmp_path, temp_base, rel, mod
     try:
         if mode != "failure":
             wait_ready(proc, ready)
-            assert len(list(temp_base.iterdir())) > 1
+            assert len(_new_entries(temp_base, before)) >= 1
             os.killpg(proc.pid, getattr(signal, mode))
         out, err = proc.communicate(timeout=15)
     finally:
@@ -124,12 +162,14 @@ def test_temp_dirs_removed_on_failure_or_interrupt(tmp_path, temp_base, rel, mod
             proc.communicate()
     expected = {"failure": 7, "SIGINT": 130, "SIGTERM": 143}[mode]
     assert proc.returncode == expected, (rel, out, err)
-    assert list(temp_base.iterdir()) == [unrelated], (rel, out, err)
+    assert _new_entries(temp_base, before) == [], (rel, out, err)
+    assert unrelated.is_dir()
     assert (unrelated / "keep.txt").read_text() == "keep"
 
 
 @pytest.mark.parametrize("rel", SHELL_SCRIPTS)
 def test_temp_dirs_removed_on_normal_exit(tmp_path, temp_base, rel):
+    before = set(temp_base.iterdir())
     output = tmp_path / "user-output.iso"
     output.write_text("keep")
     harness = tmp_path / "harness.sh"
@@ -137,12 +177,12 @@ def test_temp_dirs_removed_on_normal_exit(tmp_path, temp_base, rel):
     res = subprocess.run(["bash", str(harness)], env=environment(temp_base),
                          capture_output=True, text=True, timeout=15)
     assert res.returncode == 0, res.stderr
-    assert list(temp_base.iterdir()) == []
+    assert _new_entries(temp_base, before) == []
     assert output.read_text() == "keep"
 
 
 def test_cleanup_refuses_paths_outside_temp_and_preserves_exit_code(tmp_path):
-    with tempfile.TemporaryDirectory(prefix="win11-outside-", dir=str(ROOT / "artifacts")) as outside:
+    with tempfile.TemporaryDirectory(prefix="win11-outside-", dir=str(_non_tmp_parent())) as outside:
         # Use an owned-looking path outside /tmp with no custom TMPDIR to verify the guard.
         harness = tmp_path / "harness.sh"
         text = (ROOT / "scripts/create-test-iso.sh").read_text()
@@ -178,6 +218,7 @@ def test_actual_baseline_script_cleans_temp_and_keeps_output(tmp_path, temp_base
         "fi\n"
     )
     fake.chmod(0o755)
+    before = set(temp_base.iterdir())
     output = tmp_path / "output" / "answer.iso"
     ready = tmp_path / "ready"
     env = environment(temp_base, TEST_MODE=mode, READY_FILE=str(ready))
@@ -190,7 +231,7 @@ def test_actual_baseline_script_cleans_temp_and_keeps_output(tmp_path, temp_base
     try:
         if mode == "SIGINT":
             wait_ready(proc, ready)
-            assert list(temp_base.iterdir())
+            assert _new_entries(temp_base, before)
             os.killpg(proc.pid, signal.SIGINT)
         out, err = proc.communicate(timeout=15)
     finally:
@@ -198,7 +239,7 @@ def test_actual_baseline_script_cleans_temp_and_keeps_output(tmp_path, temp_base
             os.killpg(proc.pid, signal.SIGKILL)
             proc.communicate()
     assert proc.returncode == {"normal": 0, "failure": 6, "SIGINT": 130}[mode], (out, err)
-    assert list(temp_base.iterdir()) == []
+    assert _new_entries(temp_base, before) == []
     assert output.read_text() == "iso"
 
 
@@ -275,13 +316,14 @@ def _pwsh() -> str:
 
 
 def test_export_trim_test_leaves_no_mount_directories(temp_base):
+    before = set(temp_base.iterdir())
     res = subprocess.run(
         [_pwsh(), "-NoProfile", "-NonInteractive", "-File", str(ROOT / "tests/ps/test-export-trimmed-image.ps1")],
         env=_isolated_env(temp_base), capture_output=True, text=True, timeout=120,
     )
     assert res.returncode == 0, res.stdout + res.stderr
     assert not list(temp_base.glob("win11macos-mnt-*")), res.stdout
-    assert list(temp_base.iterdir()) == [], res.stdout
+    assert _new_entries(temp_base, before) == [], res.stdout
 
 
 @pytest.mark.parametrize("mode", ["clean", "dismount-fails", "still-mounted", "query-fails", "root-link"])
