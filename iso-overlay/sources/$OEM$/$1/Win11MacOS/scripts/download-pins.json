@@ -1,0 +1,70 @@
+{
+  "schema_version": 1,
+  "updated": "2026-12-31",
+  "downloads": [
+    {
+      "id": "alt-app-switcher",
+      "name": "AltAppSwitcher",
+      "version": "v0.112",
+      "url": "https://github.com/hdlx/AltAppSwitcher/releases/download/v0.112/AltAppSwitcher_v0_112_x86_64.zip",
+      "sha256": "838ff96d9cde092f2b08f67d9c845c59b0737c3640be7f04f167fd0a3868035a",
+      "expectedSigner": null,
+      "signaturePolicy": "hash-only",
+      "signatureNote": "Upstream hdlx/AltAppSwitcher v0.112 PE binaries are unsigned; verified strictly by pinned SHA-256.",
+      "archiveBinaryRelativePaths": [
+        "AltAppSwitcher.exe"
+      ]
+    },
+    {
+      "id": "files-community-fallback",
+      "name": "Files (GitHub/CDN fallback)",
+      "version": "4.4.0.0",
+      "url": "https://cdn.files.community/files/stable/Files.Package_4.4.0.0_Test/Files.Package_4.4.0.0_x64_arm64.msixbundle",
+      "sha256": "35e61d34901fbd861c2ed25dcda4d3bd519b4181ad934050ebc007cb50f4c4f0",
+      "expectedSigner": "CN=Yair Aichenbaum, O=Yair Aichenbaum, L=Baltimore, S=Maryland, C=US",
+      "expectedThumbprint": "8CE51C0995500AE31A86F9D62454D6F8129A57D6",
+      "signaturePolicy": "require-valid",
+      "signatureNote": "Signed with Microsoft ID Verified Code Signing certificate (CN=Yair Aichenbaum, O=Yair Aichenbaum, L=Baltimore, S=Maryland, C=US). The thumbprint is the SHA-1 of the package signer certificate."
+    },
+    {
+      "id": "apple-cursor-dark",
+      "name": "Apple Cursor (Dark)",
+      "version": "v2.0.1",
+      "url": "https://github.com/ful1e5/apple_cursor/releases/download/v2.0.1/macOS-Windows.zip",
+      "sha256": "64a2c74780908954a2ec497f67919709280ebb8ebdf3e3b9336bac071589c9de",
+      "expectedSigner": null,
+      "signaturePolicy": "hash-only",
+      "signatureNote": "Non-executable cursor asset archive (.cur/.ani files only; vendor install.inf is never executed)."
+    },
+    {
+      "id": "apple-cursor-light",
+      "name": "Apple Cursor (Light)",
+      "version": "v2.0.1",
+      "url": "https://github.com/ful1e5/apple_cursor/releases/download/v2.0.1/macOS-White-Windows.zip",
+      "sha256": "241585cf0f2476fc89b1fc6f6a773e06749ae35cff55f6a0daed5722a3b1c794",
+      "expectedSigner": null,
+      "signaturePolicy": "hash-only",
+      "signatureNote": "Non-executable cursor asset archive (.cur/.ani files only; vendor install.inf is never executed)."
+    },
+    {
+      "id": "winget-app-installer",
+      "name": "App Installer (winget)",
+      "version": "v1.30.320",
+      "url": "https://github.com/microsoft/winget-cli/releases/download/v1.30.320/Microsoft.DesktopAppInstaller_8wekyb3d8bbwe.msixbundle",
+      "sha256": "b2e5161a4e767b18965712a709ddb1b9c01e277a315deb0e125637fa2e627a3c",
+      "expectedSigner": "CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US",
+      "signaturePolicy": "require-valid",
+      "signatureNote": "Official microsoft/winget-cli v1.30.320 msixbundle signed by Microsoft Corporation; updates inbox v1.6.10121 whose certificate pin hits 0x8A15005E."
+    },
+    {
+      "id": "winget-app-installer-deps",
+      "name": "App Installer Dependencies (winget)",
+      "version": "v1.30.320",
+      "url": "https://github.com/microsoft/winget-cli/releases/download/v1.30.320/DesktopAppInstaller_Dependencies.zip",
+      "sha256": "30201a7a84d2204ec2f22729794f86f726cde5c6f33437d1e54a2bc113b500a0",
+      "expectedSigner": null,
+      "signaturePolicy": "hash-only",
+      "signatureNote": "Official microsoft/winget-cli v1.30.320 dependency archive (VCLibs + WindowsAppRuntime x64 .appx); verified by pinned SHA-256 and Windows Add-AppxPackage signature checks."
+    }
+  ]
+}

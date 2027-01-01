@@ -1,0 +1,82 @@
+{
+  "$schema": "https://aka.ms/terminal-profiles-schema",
+  "theme": "system",
+  "useAcrylicInTabRow": true,
+  "tabWidthMode": "equal",
+  "copyOnSelect": false,
+  "copyFormatting": "none",
+  "profiles": {
+    "defaults": {
+      "font": {
+        "face": "JetBrainsMono Nerd Font",
+        "size": 11,
+        "weight": "normal"
+      },
+      "colorScheme": {
+        "dark": "macOS Dark",
+        "light": "macOS Light"
+      },
+      "useAcrylic": true,
+      "opacity": 88,
+      "padding": "12, 14, 12, 14",
+      "cursorShape": "bar",
+      "scrollbarState": "visible",
+      "antialiasingMode": "grayscale"
+    },
+    "list": [
+      {
+        "name": "PowerShell",
+        "commandline": "powershell.exe -NoLogo",
+        "icon": "C:\\Win11MacOS\\assets\\icons\\terminal.ico"
+      }
+    ]
+  },
+  "schemes": [
+    {
+      "name": "macOS Dark",
+      "background": "#161822",
+      "foreground": "#E5E9F0",
+      "cursorColor": "#5AC8FA",
+      "selectionBackground": "#2F4B7C",
+      "black": "#1E212E",
+      "red": "#FF5F56",
+      "green": "#32D74B",
+      "yellow": "#FFD60A",
+      "blue": "#0A84FF",
+      "purple": "#BF5AF2",
+      "cyan": "#64D2FF",
+      "white": "#E5E9F0",
+      "brightBlack": "#636B83",
+      "brightRed": "#FF6961",
+      "brightGreen": "#30D158",
+      "brightYellow": "#FFE620",
+      "brightBlue": "#409CFF",
+      "brightPurple": "#DA8FFF",
+      "brightCyan": "#70D7FF",
+      "brightWhite": "#FFFFFF"
+    },
+    {
+      "name": "macOS Light",
+      "background": "#F5F7FB",
+      "foreground": "#1C1E26",
+      "cursorColor": "#007AFF",
+      "selectionBackground": "#B8D8FF",
+      "black": "#1C1E26",
+      "red": "#D70015",
+      "green": "#248A3D",
+      "yellow": "#B25000",
+      "blue": "#007AFF",
+      "purple": "#8944AB",
+      "cyan": "#0071A4",
+      "white": "#E5E9F0",
+      "brightBlack": "#6E7387",
+      "brightRed": "#FF3B30",
+      "brightGreen": "#34C759",
+      "brightYellow": "#FF9500",
+      "brightBlue": "#0A84FF",
+      "brightPurple": "#AF52DE",
+      "brightCyan": "#32ADE6",
+      "brightWhite": "#FFFFFF"
+    }
+  ]
+}

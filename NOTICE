@@ -1,0 +1,644 @@
+Win11 macOS-Edition kit
+Third-Party Notices
+
+This notice corresponds to LICENSE-THIRD-PARTY.md. The kit does not redistribute
+Windows. Most third-party apps are installed at first logon from official winget
+packages or official GitHub releases. Each component remains under its own license.
+Where the kit does not pin a version, the version field says so.
+
+Desktop apps
+============
+
+Name: Seelen UI
+Version: Not pinned by the kit (installed by winget package ID) Seelen.SeelenUI
+License: AGPL-3.0-or-later
+Copyright: Seelen Inc © 2026 - All rights reserved
+URL: https://github.com/eythaann/Seelen-UI
+
+Name: Flow Launcher
+Version: Not pinned by the kit (installed by winget package ID) Flow-Launcher.Flow-Launcher
+License: MIT
+Copyright: Copyright (c) 2019 Flow-Launcher
+           Copyright (c) 2015 Wox
+URL: https://github.com/Flow-Launcher/Flow.Launcher
+
+Name: Microsoft PowerToys (FancyZones, Text Extractor, Quick Accent, Keyboard Manager, Awake)
+Version: Not pinned by the kit (installed by winget package ID) Microsoft.PowerToys
+License: MIT
+Copyright: Copyright (c) Microsoft Corporation. All rights reserved.
+URL: https://github.com/microsoft/PowerToys
+
+Name: Auto Dark Mode (ArminOsaj.AutoDarkMode)
+Version: Not pinned by the kit (installed by winget package ID) ArminOsaj.AutoDarkMode
+License: GPL-3.0
+Copyright: Copyright (C) 2022 Auto Dark Mode
+URL: https://github.com/AutoDarkMode/Windows-Auto-Night-Mode
+
+Name: Flameshot
+Version: Not pinned by the kit (installed by winget package ID) Flameshot.Flameshot
+License: Main code: GPL-3.0-or-later. Logo: Free Art License 1.3. Button icons: Apache-2.0 (Google Material Design Icons). Source: https://github.com/flameshot-org/flameshot/blob/HEAD/README.md#license
+Copyright: 2017-2019 Alejandro Sirgo Rica & Contributors (SPDX-FileCopyrightText)
+URL: https://github.com/flameshot-org/flameshot
+
+Name: Everything
+Version: Not pinned by the kit (installed by winget package ID) voidtools.Everything
+License: MIT (MIT license text published by voidtools under the heading "Everything"; the file does not print a license name; other components listed there have their own licenses). See https://www.voidtools.com/License.txt
+Copyright: Copyright (C) 2018 David Carpenter
+URL: https://www.voidtools.com/
+
+Name: Files
+Version: Not pinned by the kit (installed by winget package ID) FilesCommunity.Files; direct-download fallback 4.4.0.0
+License: MIT and MPL-2.0 — dual license files shipped upstream; see repo
+Copyright: Copyright (c) 2018 - present Files Community
+URL: https://github.com/files-community/Files
+
+Name: QuickLook
+Version: Not pinned by the kit (installed by winget package ID) QL-Win.QuickLook
+License: Main app: GPL-3.0 (LICENSE-GPL.txt https://github.com/QL-Win/QuickLook/blob/HEAD/LICENSE-GPL.txt). SDK: 0BSD (SDK/LICENSE https://github.com/QL-Win/QuickLook/blob/HEAD/SDK/LICENSE). QuickLook.Common: MIT (QuickLook.Common/LICENSE https://github.com/QL-Win/QuickLook/blob/HEAD/QuickLook.Common/LICENSE)
+Copyright: Copyright © 2017-2026 QL-Win Contributors
+URL: https://github.com/QL-Win/QuickLook
+Notes: SDK: Copyright (C) 2026 QL-Win Contributors. QuickLook.Common: Copyright (c) 2021 Contributors
+
+Name: ModernFlyouts
+Version: Not pinned by the kit (installed by winget package ID) ModernFlyouts.ModernFlyouts
+License: MIT
+Copyright: Copyright (c) 2020 Shankar
+URL: https://github.com/ModernFlyouts-Community/ModernFlyouts
+
+Name: Windows Terminal
+Version: Not pinned by the kit (installed by winget package ID) Microsoft.WindowsTerminal
+License: MIT
+Copyright: Copyright (c) Microsoft Corporation. All rights reserved.
+URL: https://github.com/microsoft/terminal
+
+Name: Oh My Posh
+Version: Not pinned by the kit (installed by winget package ID) JanDeDobbeleer.OhMyPosh
+License: MIT
+Copyright: Copyright 2022 Jan De Dobbeleer
+URL: https://github.com/JanDeDobbeleer/oh-my-posh
+
+Name: JetBrainsMono Nerd Font
+Version: Not pinned by the kit (installed with oh-my-posh font install JetBrainsMono)
+License: JetBrains Mono: SIL Open Font License 1.1. Nerd Fonts patcher and glyphs: MIT (Nerd Fonts also bundles glyphs under other licenses; see its LICENSE)
+Copyright: Copyright 2020 The JetBrains Mono Project Authors (https://github.com/JetBrains/JetBrainsMono)
+           Copyright (c) 2014 Ryan L McIntyre
+URL: https://github.com/JetBrains/JetBrainsMono
+     https://github.com/ryanoasis/nerd-fonts
+
+Name: AltAppSwitcher
+Version: v0.112
+License: MIT
+Copyright: Copyright (c) 2024 Paul Hubert
+URL: https://github.com/hdlx/AltAppSwitcher
+
+Name: App Installer (winget) (winget-app-installer)
+Version: v1.30.320
+License: MIT
+Copyright: Copyright (c) Microsoft Corporation. All rights reserved.
+URL: https://github.com/microsoft/winget-cli
+Notes: Downloaded at first logon from the official microsoft/winget-cli v1.30.320 release. The kit does not bundle this package. License confirmed from LICENSE at tag v1.30.320.
+
+Name: App Installer dependencies (winget-app-installer-deps)
+Version: v1.30.320 (Microsoft.VCLibs.140.00 14.0.33519.0; Microsoft.VCLibs.140.00.UWPDesktop 14.0.33728.0; Microsoft.WindowsAppRuntime.1.8 8000.616.304.0)
+License: Microsoft Software License Terms (Microsoft Visual C++ 2015-2022 Runtime; Microsoft Windows App SDK)
+Copyright: Copyright (c) Microsoft Corporation. All rights reserved.
+URL: https://github.com/microsoft/winget-cli/releases/tag/v1.30.320
+     https://visualstudio.microsoft.com/license-terms/vs2022-cruntime/
+     https://www.nuget.org/packages/Microsoft.WindowsAppSDK/1.8.251003001/License
+Notes: DesktopAppInstaller_Dependencies.zip contains only the VCLibs, VCLibs UWPDesktop, and Windows App Runtime appx packages. Those packages ship no license-terms file. Downloaded at first logon from the official release. The kit does not bundle these packages.
+
+Name: Bulk Crap Uninstaller (Klocman.BulkCrapUninstaller)
+Version: Not pinned by the kit (installed by winget package ID) Klocman.BulkCrapUninstaller
+License: Apache-2.0
+Copyright: Copyright 2017 Marcin Szeniak
+URL: https://github.com/BCUninstaller/Bulk-Crap-Uninstaller
+
+Name: NanaZip (M2Team.NanaZip)
+Version: Not pinned by the kit (installed by winget package ID) M2Team.NanaZip
+License: NanaZip code: MIT. Bundled 7-Zip code: 7-Zip License (LGPL, with the unRAR restriction for some code). Logo: CC BY-ND 4.0
+Copyright: Copyright (c) M2-Team and Contributors. All rights reserved.
+           7-Zip Copyright (C) 1999-2021 Igor Pavlov.
+URL: https://github.com/M2Team/NanaZip
+
+Name: LocalSend
+Version: Not pinned by the kit (installed by winget package ID) LocalSend.LocalSend
+License: Apache-2.0
+Copyright: Copyright 2022-2026 Tien Nam Do
+URL: https://github.com/localsend/localsend
+
+Name: Ditto
+Version: Not pinned by the kit (installed by winget package ID) Ditto.Ditto
+License: GPL-3.0
+Copyright: Copyright (C) 2002, Copyright (C) 2003 (as shown in the upstream CP_Main.rc, which does not name a holder on those lines)
+URL: https://github.com/sabrogden/Ditto
+
+Name: Mica For Everyone
+Version: Not pinned by the kit (installed by winget package ID) MicaForEveryone.MicaForEveryone
+License: MIT
+Copyright: Copyright (c) 2023 Mica For Everyone
+URL: https://github.com/MicaForEveryone/MicaForEveryone
+
+Name: ImageGlass
+Version: Not pinned by the kit (installed by winget package ID) DuongDieuPhap.ImageGlass
+License: GPL-3.0 for the source code and the free ImageGlass Classic edition. The paid ImageGlass Pro edition has separate terms. The ImageGlass name and logo are trademarks of Duong Dieu Phap and are not covered by the GPL
+Copyright: Copyright (c) 2010 - 2026 Duong Dieu Phap
+URL: https://github.com/d2phap/ImageGlass
+Notes: ImageGlass: The kit does not redistribute ImageGlass. It installs ImageGlass through winget (DuongDieuPhap.ImageGlass) from the official upstream source, and the user receives it under upstream's terms. The kit includes only a configuration file for ImageGlass.
+
+Name: Git for Windows
+Version: Not pinned by the kit (installed by winget package ID) Git.Git
+License: GPL-2.0
+Copyright: Copyright (C) Linus Torvalds, 2005
+URL: https://gitforwindows.org/
+
+Name: Node.js LTS
+Version: Not pinned by the kit (installed by winget package ID) OpenJS.NodeJS.LTS
+License: MIT
+Copyright: Copyright Node.js contributors. All rights reserved.
+URL: https://nodejs.org/
+
+Name: Microsoft Edge WebView2 Runtime (preinstalled dependency of Seelen UI)
+Version: Not pinned by the kit (preinstalled Evergreen runtime)
+License: Proprietary (Microsoft software license)
+Copyright: © Microsoft 2026
+URL: https://learn.microsoft.com/en-us/microsoft-edge/webview2/
+
+Cursors
+=======
+
+Name: apple_cursor (macOS-Windows.zip, macOS-White-Windows.zip)
+Version: v2.0.1
+License: GPL-3.0
+Copyright: Copyright (C) 2024  Abdulkaiz Khatri
+URL: https://github.com/ful1e5/apple_cursor
+
+AI Agent OS Control runtime
+===========================
+
+Name: Python 3.12
+Version: Not pinned by the kit (installed by winget package ID) Python.Python.3.12
+License: PSF-2.0
+Copyright: Copyright (c) 2001, 2002, 2003, 2004, 2005, 2006, 2007, 2008, 2009, 2010, 2011, 2012, 2013, 2014, 2015, 2016, 2017, 2018, 2019, 2020, 2021, 2022, 2023 Python Software Foundation; All Rights Reserved
+URL: https://www.python.org/
+
+Name: FastAPI
+Version: 0.169.1
+License: MIT
+Copyright: Copyright (c) 2018 Sebastián Ramírez
+URL: https://github.com/fastapi/fastapi
+
+Name: Uvicorn
+Version: 0.58.0
+License: BSD-3-Clause
+Copyright: Copyright © 2017-present, Encode OSS Ltd (https://www.encode.io/).
+           All rights reserved.
+URL: https://github.com/Kludex/uvicorn
+
+Name: MCP Python SDK (mcp)
+Version: 2.4.1
+License: MIT
+Copyright: Copyright (c) 2024 Anthropic, PBC
+URL: https://github.com/modelcontextprotocol/python-sdk
+
+Name: Starlette
+Version: 1.11.2
+License: BSD-3-Clause
+Copyright: Copyright © 2018, Encode OSS Ltd (https://www.encode.io/).
+           All rights reserved.
+URL: https://github.com/Kludex/starlette
+
+Name: Pydantic
+Version: 2.14.4
+License: MIT
+Copyright: Copyright (c) 2017 to present Pydantic Services Inc. and individual contributors.
+URL: https://github.com/pydantic/pydantic
+
+Name: AnyIO
+Version: 4.16.0
+License: MIT
+Copyright: Copyright (c) 2018 Alex Grönholm
+URL: https://github.com/agronholm/anyio
+
+Name: HTTPX
+Version: 0.29.0
+License: BSD-3-Clause
+Copyright: Copyright © 2019, Encode OSS Ltd (https://www.encode.io/).
+           All rights reserved.
+URL: https://github.com/encode/httpx
+
+Name: psutil
+Version: 7.2.2
+License: BSD-3-Clause
+Copyright: Copyright (c) 2009, Jay Loden, Dave Daeschler, Giampaolo Rodola
+           All rights reserved.
+URL: https://github.com/giampaolo/psutil
+
+Name: mss (Windows only)
+Version: 10.2.0
+License: MIT
+Copyright: Copyright (c) 2013-2026, Mickaël 'Tiger-222' Schoentgen
+URL: https://github.com/BoboTiG/python-mss
+
+Name: Pillow (Windows only)
+Version: 13.0.0
+License: MIT-CMU
+Copyright: Copyright © 1997-2011 by Secret Labs AB
+           Copyright © 1995-2011 by Fredrik Lundh and contributors
+           Copyright © 2010 by Jeffrey 'Alex' Clark and contributors
+URL: https://github.com/python-pillow/Pillow
+
+Name: pyautogui (Windows only)
+Version: 0.9.54
+License: BSD-3-Clause
+Copyright: Copyright (c) 2014, Al Sweigart
+           All rights reserved.
+URL: https://github.com/asweigart/pyautogui
+
+Name: pywinauto (Windows only)
+Version: 0.6.9
+License: BSD-3-Clause
+Copyright: Copyright (c) 2017, Mark Mc Mahon and Contributors
+           All rights reserved.
+URL: https://github.com/pywinauto/pywinauto
+
+Name: Playwright (optional; Start-BrowserDebug.ps1 can use an installed Playwright Chromium)
+Version: Not pinned by the kit (optional, existing installation)
+License: Apache-2.0
+Copyright: Portions Copyright (c) Microsoft Corporation.
+           Portions Copyright 2017 Google Inc.
+URL: https://github.com/microsoft/playwright-python
+
+Name: OpenSSH Server
+Version: Not pinned by the kit (supplied by Windows)
+License: Microsoft (in-box component)
+Copyright: Copyright (c) 1995 Tatu Ylonen <ylo@cs.hut.fi>, Espoo, Finland; All rights reserved.
+           © Microsoft 2026
+URL: https://learn.microsoft.com/en-us/windows-server/administration/openssh/openssh_overview
+
+Transitive runtime dependencies
+===============================
+
+These dependencies are locked for Windows x64 with CPython 3.12. Agent Control installs the exact versions and SHA-256 hashes in agent-control/requirements.lock; agent-control/requirements.txt lists the direct dependencies.
+
+Name: annotated-doc
+Version: 0.0.7
+License: MIT
+Copyright: Copyright (c) 2025 Sebastián Ramírez
+URL: https://github.com/fastapi/annotated-doc
+
+Name: annotated-types
+Version: 0.9.0
+License: MIT
+Copyright: Copyright (c) 2022 the contributors
+URL: https://github.com/annotated-types/annotated-types
+
+Name: attrs
+Version: 26.1.0
+License: MIT
+Copyright: Copyright (c) 2015 Hynek Schlawack and the attrs contributors
+URL: https://github.com/python-attrs/attrs
+
+Name: certifi
+Version: 2026.11.20
+License: MPL-2.0
+Copyright: No copyright line in the license file
+URL: https://github.com/certifi/python-certifi
+
+Name: cffi
+Version: 2.1.1
+License: MIT-0
+Copyright: No copyright line in the license file
+URL: https://github.com/python-cffi/cffi
+
+Name: click
+Version: 8.5.1
+License: BSD-3-Clause
+Copyright: Copyright 2014 Pallets
+URL: https://github.com/pallets/click/
+
+Name: comtypes
+Version: 1.5.1
+License: MIT
+Copyright: Copyright (c) 2006-2013, Thomas Heller.
+           Copyright (c) 2014, Comtypes Developers.
+URL: https://github.com/enthought/comtypes
+
+Name: cryptography
+Version: 51.0.1
+License: Apache-2.0 OR BSD-3-Clause
+Copyright: Copyright (c) Individual contributors.
+URL: https://github.com/pyca/cryptography/
+
+Name: h11
+Version: 0.16.0
+License: MIT
+Copyright: Copyright (c) 2016 Nathaniel J. Smith <njs@pobox.com> and other contributors
+URL: https://github.com/python-hyper/h11
+
+Name: httpcore
+Version: 1.0.9
+License: BSD-3-Clause
+Copyright: Copyright © 2020, [Encode OSS Ltd](https://www.encode.io/).
+URL: https://github.com/encode/httpcore
+
+Name: httpcore2
+Version: 2.18.4
+License: BSD-3-Clause
+Copyright: Copyright © 2026 to present Pydantic Services Inc. and individual contributors.
+           Copyright © 2020, [Encode OSS Ltd](https://www.encode.io/).
+URL: https://github.com/pydantic/httpx2
+
+Name: httpx2
+Version: 2.18.4
+License: BSD-3-Clause AND MIT
+Copyright: Copyright © 2026 to present Pydantic Services Inc. and individual contributors.
+           Copyright © 2019, [Encode OSS Ltd](https://www.encode.io/).
+URL: https://github.com/pydantic/httpx2
+
+Name: idna
+Version: 3.22
+License: BSD-3-Clause
+Copyright: Copyright (c) 2013-2026, Kim Davies and contributors.
+URL: https://github.com/kjd/idna
+
+Name: jsonschema
+Version: 4.26.0
+License: MIT
+Copyright: Copyright (c) 2013 Julian Berman
+URL: https://github.com/python-jsonschema/jsonschema
+
+Name: jsonschema-specifications
+Version: 2025.9.1
+License: MIT
+Copyright: Copyright (c) 2022 Julian Berman
+URL: https://github.com/python-jsonschema/jsonschema-specifications
+
+Name: mcp-types
+Version: 2.4.1
+License: MIT
+Copyright: Copyright (c) 2024 Anthropic, PBC
+URL: https://github.com/modelcontextprotocol/python-sdk
+
+Name: MouseInfo
+Version: 0.1.3
+License: GPL-3.0-or-later
+Copyright: No license file in the PyPI source distribution; upstream repository LICENSE.txt has no project-specific copyright line
+URL: https://github.com/asweigart/mouseinfo
+Notes: Required by PyAutoGUI. MouseInfo is GPL-3.0-or-later.
+Notes: MouseInfo is installed from PyPI on the user's machine at setup and is not distributed with the kit. It is licensed under GPL-3.0-or-later.
+
+Name: opentelemetry-api
+Version: 1.46.2
+License: Apache-2.0
+Copyright: No copyright line in the license file; source files state: Copyright The OpenTelemetry Authors
+URL: https://github.com/open-telemetry/opentelemetry-python
+
+Name: pycparser
+Version: 3.12
+License: BSD-3-Clause
+Copyright: Copyright (c) 2008-2027, Eli Bendersky
+URL: https://github.com/eliben/pycparser
+
+Name: pydantic_core
+Version: 2.50.5
+License: MIT
+Copyright: Copyright (c) 2022 Samuel Colvin
+URL: https://github.com/pydantic/pydantic
+
+Name: PyGetWindow
+Version: 0.0.9
+License: BSD-3-Clause
+Copyright: No license file in the PyPI source distribution; upstream repository LICENSE.txt states: Copyright (c) 2015, Al Sweigart
+URL: https://github.com/asweigart/pygetwindow
+Notes: The PyPI source distribution contains no license file; license details are from the upstream repository at https://github.com/asweigart/pygetwindow.
+
+Name: PyJWT
+Version: 2.15.1
+License: MIT
+Copyright: Copyright (c) 2015-2022 José Padilla
+URL: https://github.com/jpadilla/pyjwt
+
+Name: PyMsgBox
+Version: 2.0.1
+License: BSD-3-Clause
+Copyright: Copyright (c) 2014, Al Sweigart
+URL: https://github.com/asweigart/pymsgbox
+Notes: The shipped LICENSE.txt is BSD 3-Clause, but a PyPI classifier for this release says GPL-3.0-or-later.
+
+Name: pyperclip
+Version: 1.11.0
+License: BSD-3-Clause
+Copyright: Copyright (c) 2014, Al Sweigart
+URL: https://github.com/asweigart/pyperclip
+
+Name: PyRect
+Version: 0.2.0
+License: BSD-3-Clause
+Copyright: Copyright (c) 2018, Al Sweigart
+URL: https://github.com/asweigart/pyrect
+
+Name: PyScreeze
+Version: 1.0.1
+License: MIT
+Copyright: Copyright (c) 2014, Al Sweigart
+URL: https://github.com/asweigart/pyscreeze
+
+Name: python-multipart
+Version: 0.0.37
+License: Apache-2.0
+Copyright: No copyright line in the license file; source files state: Copyright 2012, Andrew Dunham
+URL: https://github.com/Kludex/python-multipart
+
+Name: pytweening
+Version: 1.2.0
+License: MIT
+Copyright: Copyright (c) 2014, Al Sweigart
+URL: https://github.com/asweigart/pytweening
+
+Name: pywin32
+Version: 312
+License: PSF-2.0
+Copyright: Copyright (c) 1994-2008, Mark Hammond
+           Copyright (c) 1996-2008, Greg Stein and Mark Hammond.
+URL: https://github.com/mhammond/pywin32
+Notes: Some bundled pywin32 components have separate licenses; see the licenses folder in the wheel.
+
+Name: referencing
+Version: 0.37.0
+License: MIT
+Copyright: Copyright (c) 2022 Julian Berman
+URL: https://github.com/python-jsonschema/referencing
+
+Name: rpds-py
+Version: 2026.12.2
+License: MIT
+Copyright: Copyright (c) 2023 Julian Berman
+URL: https://github.com/crate-py/rpds
+
+Name: six
+Version: 1.17.0
+License: MIT
+Copyright: Copyright (c) 2010-2024 Benjamin Peterson
+URL: https://github.com/benjaminp/six
+
+Name: sse-starlette
+Version: 5.0.1
+License: BSD-3-Clause
+Copyright: Copyright © 2020, [sysid](https://sysid.github.io/).
+URL: https://github.com/sysid/sse-starlette
+
+Name: truststore
+Version: 0.10.5
+License: MIT
+Copyright: Copyright (c) 2022 Seth Michael Larson
+URL: https://github.com/sethmlarson/truststore
+
+Name: typing-extensions
+Version: 4.16.0
+License: PSF-2.0
+Copyright: Copyright (c) 2001, 2002, 2003, 2004, 2005, 2006, 2007, 2008, 2009, 2010, 2011, 2012, 2013, 2014, 2015, 2016, 2017, 2018, 2019, 2020, 2021, 2022, 2023 Python Software Foundation; All Rights Reserved
+URL: https://github.com/python/typing_extensions
+
+Name: typing-inspection
+Version: 0.4.5
+License: MIT
+Copyright: Copyright (c) Pydantic Services Inc. 2025 to present
+URL: https://github.com/pydantic/typing-inspection
+
+Build-time only, not shipped
+============================
+
+Build-time only, not shipped: these tools are downloaded from PyPI into the agent-control virtual environment on the user's machine. They install and build the locked runtime packages and remain in that virtual environment; the kit does not distribute them.
+
+Name: packaging
+Version: 26.4
+License: Apache-2.0 OR BSD-2-Clause
+Copyright: Copyright (c) Donald Stufft and individual contributors.
+URL: https://github.com/pypa/packaging
+
+Name: pip
+Version: 26.3.1
+License: MIT
+Copyright: Copyright (c) 2008-present The pip developers (see AUTHORS.txt file)
+URL: https://github.com/pypa/pip
+
+Name: setuptools
+Version: 84.2.1
+License: MIT
+Copyright: No copyright line in the license file
+URL: https://github.com/pypa/setuptools
+
+Name: wheel
+Version: 0.48.0
+License: MIT
+Copyright: Copyright (c) 2012 Daniel Holth <dholth@fastmail.fm> and contributors
+URL: https://github.com/pypa/wheel
+
+Development tools (not shipped)
+===============================
+
+These are the packages from agent-control/requirements-dev.txt and their dependencies, resolved for the same target. They are used for development and testing and are not shipped with the kit. typing-extensions is also a runtime dependency.
+
+Name: colorama
+Version: 0.4.6
+License: BSD-3-Clause
+Copyright: Copyright (c) 2010 Jonathan Hartley
+URL: https://github.com/tartley/colorama
+
+Name: iniconfig
+Version: 2.3.1
+License: MIT
+Copyright: Copyright (c) 2010 - 2023 Holger Krekel and others
+URL: https://github.com/pytest-dev/iniconfig
+
+Name: packaging
+Version: 26.4
+License: Apache-2.0 OR BSD-2-Clause
+Copyright: Copyright (c) Donald Stufft and individual contributors.
+URL: https://github.com/pypa/packaging
+
+Name: pluggy
+Version: 1.7.0
+License: MIT
+Copyright: Copyright (c) 2015 holger krekel (rather uses bitbucket/hpk42)
+URL: https://github.com/pytest-dev/pluggy
+
+Name: Pygments
+Version: 2.21.1
+License: BSD-2-Clause
+Copyright: Copyright (c) 2006-2022 by the respective authors (see AUTHORS file).
+URL: https://github.com/pygments/pygments
+
+Name: pytest
+Version: 9.2.0
+License: MIT
+Copyright: Copyright (c) 2004 Holger Krekel and others
+URL: https://github.com/pytest-dev/pytest
+
+Name: pytest-asyncio
+Version: 1.5.0
+License: Apache-2.0
+Copyright: No copyright line in the license file
+URL: https://github.com/pytest-dev/pytest-asyncio
+
+Name: typing-extensions
+Version: 4.16.0
+License: PSF-2.0
+Copyright: Copyright (c) 2001, 2002, 2003, 2004, 2005, 2006, 2007, 2008, 2009, 2010, 2011, 2012, 2013, 2014, 2015, 2016, 2017, 2018, 2019, 2020, 2021, 2022, 2023 Python Software Foundation; All Rights Reserved
+URL: https://github.com/python/typing_extensions
+
+Build tools (not included in the kit)
+=====================================
+
+Name: genisoimage
+Version: Not pinned by the kit
+License: GPL-2.0
+Copyright: Copyright 1993 Yggdrasil Computing, Incorporated
+           Copyright (c) 1999,2000-2004 J. Schilling
+URL: https://packages.debian.org/sid/genisoimage
+
+Name: xorriso
+Version: Not pinned by the kit
+License: GPL-3.0-or-later
+Copyright: Copyright (C) 2023, Thomas Schmitt <scdbackup@gmx.net>, libburnia project.
+URL: https://www.gnu.org/software/xorriso/
+
+Name: 7-Zip
+Version: Not pinned by the kit
+License: LGPL-2.1-or-later (with unRAR restriction)
+Copyright: 7-Zip Copyright (C) 1999-2026 Igor Pavlov.
+URL: https://github.com/ip7z/7zip
+
+Name: oscdimg (Windows ADK)
+Version: Not pinned by the kit
+License: Microsoft ADK license
+Copyright: © Microsoft 2026
+URL: https://learn.microsoft.com/en-us/windows-hardware/get-started/adk-install
+
+Kit-owned assets
+================
+
+The following original assets are not third-party components.
+
+Name: Wallpapers macos-wave-light.png, macos-wave-dark.png
+Version: Not separately versioned (generated by this kit)
+License: Original work of this kit
+Copyright: Copyright (c) 2026 xBandaku
+URL: https://github.com/xBandaku/win11-macos-iso-kit
+Source: scripts/generate-assets.py
+
+Name: Sounds chime.wav, alert.wav, trash-empty.wav, shutter.wav
+Version: Not separately versioned (generated by this kit)
+License: Original work of this kit
+Copyright: Copyright (c) 2026 xBandaku
+URL: https://github.com/xBandaku/win11-macos-iso-kit
+Source: scripts/generate-assets.py
+
+Name: Desktop and folder icons
+Version: Not separately versioned (generated by this kit)
+License: Original work of this kit
+Copyright: Copyright (c) 2026 xBandaku
+URL: https://github.com/xBandaku/win11-macos-iso-kit
+Source: assets/icons/
+
+No Apple wallpapers, sounds, icons, or other Apple copyrighted assets are included.

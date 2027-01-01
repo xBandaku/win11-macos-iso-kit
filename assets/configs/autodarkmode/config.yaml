@@ -1,0 +1,20 @@
+# ArminOsaj.AutoDarkMode 11.x configuration (PascalCase keys)
+# Light/Dark 4K macOS-inspired wave wallpapers wired to C:\Win11MacOS\assets\wallpapers\
+AutoThemeSwitchingEnabled: true
+AppsSwitch:
+  Enabled: true
+SystemSwitch:
+  Enabled: true
+Location:
+  Enabled: false
+Sunrise: "07:00"
+Sunset: "20:00"
+WallpaperSwitch:
+  Enabled: true
+  Component:
+    TypeLight: Global
+    TypeDark: Global
+    Position: Fill
+    GlobalWallpaper:
+      Light: C:\Win11MacOS\assets\wallpapers\macos-wave-light.png
+      Dark: C:\Win11MacOS\assets\wallpapers\macos-wave-dark.png

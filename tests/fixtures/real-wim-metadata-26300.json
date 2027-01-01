@@ -1,0 +1,239 @@
+{
+  "source": "Microsoft Windows 11 client x64 en-us install.wim, build 26300.9457",
+  "sourceIso": "Windows11_Client_x64_en-us_26300_9457.iso",
+  "note": "WIM XML metadata only. No image file contents.",
+  "imageCount": 11,
+  "images": [
+    {
+      "index": 1,
+      "name": "Windows 11 Home",
+      "description": "Windows 11 Home",
+      "editionId": "Core",
+      "architecture": "9",
+      "installationType": "Client",
+      "productType": "WinNT",
+      "productSuite": "Terminal Server",
+      "systemRoot": "WINDOWS",
+      "version": "10.0.26300.9457",
+      "spLevel": "0",
+      "languages": [
+        "en-US"
+      ],
+      "defaultLanguage": "en-US",
+      "directoryCount": "34424",
+      "fileCount": "151120",
+      "totalBytes": "25730139683",
+      "flags": "Core"
+    },
+    {
+      "index": 2,
+      "name": "Windows 11 Home N",
+      "description": "Windows 11 Home N",
+      "editionId": "CoreN",
+      "architecture": "9",
+      "installationType": "Client",
+      "productType": "WinNT",
+      "productSuite": "Terminal Server",
+      "systemRoot": "WINDOWS",
+      "version": "10.0.26300.9457",
+      "spLevel": "0",
+      "languages": [
+        "en-US"
+      ],
+      "defaultLanguage": "en-US",
+      "directoryCount": "33468",
+      "fileCount": "144440",
+      "totalBytes": "25002017930",
+      "flags": "CoreN"
+    },
+    {
+      "index": 3,
+      "name": "Windows 11 Home Single Language",
+      "description": "Windows 11 Home Single Language",
+      "editionId": "CoreSingleLanguage",
+      "architecture": "9",
+      "installationType": "Client",
+      "productType": "WinNT",
+      "productSuite": "Terminal Server",
+      "systemRoot": "WINDOWS",
+      "version": "10.0.26300.9457",
+      "spLevel": "0",
+      "languages": [
+        "en-US"
+      ],
+      "defaultLanguage": "en-US",
+      "directoryCount": "34424",
+      "fileCount": "151121",
+      "totalBytes": "25726661488",
+      "flags": "CoreSingleLanguage"
+    },
+    {
+      "index": 4,
+      "name": "Windows 11 Education",
+      "description": "Windows 11 Education",
+      "editionId": "Education",
+      "architecture": "9",
+      "installationType": "Client",
+      "productType": "WinNT",
+      "productSuite": "Terminal Server",
+      "systemRoot": "WINDOWS",
+      "version": "10.0.26300.9457",
+      "spLevel": "0",
+      "languages": [
+        "en-US"
+      ],
+      "defaultLanguage": "en-US",
+      "directoryCount": "34635",
+      "fileCount": "153000",
+      "totalBytes": "26767384556",
+      "flags": "Education"
+    },
+    {
+      "index": 5,
+      "name": "Windows 11 Education N",
+      "description": "Windows 11 Education N",
+      "editionId": "EducationN",
+      "architecture": "9",
+      "installationType": "Client",
+      "productType": "WinNT",
+      "productSuite": "Terminal Server",
+      "systemRoot": "WINDOWS",
+      "version": "10.0.26300.9457",
+      "spLevel": "0",
+      "languages": [
+        "en-US"
+      ],
+      "defaultLanguage": "en-US",
+      "directoryCount": "33665",
+      "fileCount": "146347",
+      "totalBytes": "26016541654",
+      "flags": "EducationN"
+    },
+    {
+      "index": 6,
+      "name": "Windows 11 Pro",
+      "description": "Windows 11 Pro",
+      "editionId": "Professional",
+      "architecture": "9",
+      "installationType": "Client",
+      "productType": "WinNT",
+      "productSuite": "Terminal Server",
+      "systemRoot": "WINDOWS",
+      "version": "10.0.26300.9457",
+      "spLevel": "0",
+      "languages": [
+        "en-US"
+      ],
+      "defaultLanguage": "en-US",
+      "directoryCount": "34635",
+      "fileCount": "152999",
+      "totalBytes": "26770709765",
+      "flags": "Professional"
+    },
+    {
+      "index": 7,
+      "name": "Windows 11 Pro N",
+      "description": "Windows 11 Pro N",
+      "editionId": "ProfessionalN",
+      "architecture": "9",
+      "installationType": "Client",
+      "productType": "WinNT",
+      "productSuite": "Terminal Server",
+      "systemRoot": "WINDOWS",
+      "version": "10.0.26300.9457",
+      "spLevel": "0",
+      "languages": [
+        "en-US"
+      ],
+      "defaultLanguage": "en-US",
+      "directoryCount": "33665",
+      "fileCount": "146346",
+      "totalBytes": "26037976877",
+      "flags": "ProfessionalN"
+    },
+    {
+      "index": 8,
+      "name": "Windows 11 Pro Education",
+      "description": "Windows 11 Pro Education",
+      "editionId": "ProfessionalEducation",
+      "architecture": "9",
+      "installationType": "Client",
+      "productType": "WinNT",
+      "productSuite": "Terminal Server",
+      "systemRoot": "WINDOWS",
+      "version": "10.0.26300.9457",
+      "spLevel": "0",
+      "languages": [
+        "en-US"
+      ],
+      "defaultLanguage": "en-US",
+      "directoryCount": "34635",
+      "fileCount": "153002",
+      "totalBytes": "26767435194",
+      "flags": "ProfessionalEducation"
+    },
+    {
+      "index": 9,
+      "name": "Windows 11 Pro Education N",
+      "description": "Windows 11 Pro Education N",
+      "editionId": "ProfessionalEducationN",
+      "architecture": "9",
+      "installationType": "Client",
+      "productType": "WinNT",
+      "productSuite": "Terminal Server",
+      "systemRoot": "WINDOWS",
+      "version": "10.0.26300.9457",
+      "spLevel": "0",
+      "languages": [
+        "en-US"
+      ],
+      "defaultLanguage": "en-US",
+      "directoryCount": "33665",
+      "fileCount": "146348",
+      "totalBytes": "26016567423",
+      "flags": "ProfessionalEducationN"
+    },
+    {
+      "index": 10,
+      "name": "Windows 11 Pro for Workstations",
+      "description": "Windows 11 Pro for Workstations",
+      "editionId": "ProfessionalWorkstation",
+      "architecture": "9",
+      "installationType": "Client",
+      "productType": "WinNT",
+      "productSuite": "Terminal Server",
+      "systemRoot": "WINDOWS",
+      "version": "10.0.26300.9457",
+      "spLevel": "0",
+      "languages": [
+        "en-US"
+      ],
+      "defaultLanguage": "en-US",
+      "directoryCount": "34635",
+      "fileCount": "153004",
+      "totalBytes": "26767485832",
+      "flags": "ProfessionalWorkstation"
+    },
+    {
+      "index": 11,
+      "name": "Windows 11 Pro N for Workstations",
+      "description": "Windows 11 Pro N for Workstations",
+      "editionId": "ProfessionalWorkstationN",
+      "architecture": "9",
+      "installationType": "Client",
+      "productType": "WinNT",
+      "productSuite": "Terminal Server",
+      "systemRoot": "WINDOWS",
+      "version": "10.0.26300.9457",
+      "spLevel": "0",
+      "languages": [
+        "en-US"
+      ],
+      "defaultLanguage": "en-US",
+      "directoryCount": "33665",
+      "fileCount": "146349",
+      "totalBytes": "26016593192",
+      "flags": "ProfessionalWorkstationN"
+    }
+  ]
+}

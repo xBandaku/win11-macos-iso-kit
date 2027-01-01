@@ -1,0 +1,80 @@
+{
+  "$schema": "https://raw.githubusercontent.com/eythaann/Seelen-UI/master/gen/schemas/settings_schema.json",
+  "language": "en",
+  "seasonEvents": false,
+  "selectedThemes": [
+    "default"
+  ],
+  "iconPacks": [],
+  "byWidget": {
+    "@seelen/weg": {
+      "enabled": true,
+      "mode": "MinContent",
+      "position": "Bottom",
+      "hideMode": "OnOverlap",
+      "size": 46,
+      "zoomSize": 64,
+      "margin": 8,
+      "padding": 6,
+      "spaceBetweenItems": 6,
+      "borderRadius": 18,
+      "showWindowTitle": false,
+      "showEndTask": true,
+      "temporalItemsVisibility": "All",
+      "pinnedItemsVisibility": "Always"
+    },
+    "@seelen/fancy-toolbar": {
+      "enabled": true,
+      "position": "Top",
+      "height": 30,
+      "dynamicColor": true,
+      "hideMode": "Never",
+      "delayToShow": 100,
+      "delayToHide": 600,
+      "left": [
+        {
+          "id": "system-tray-menu",
+          "type": "text",
+          "template": ""
+        },
+        {
+          "id": "active-app-name",
+          "type": "activeWindowTitle"
+        }
+      ],
+      "center": [],
+      "right": [
+        {
+          "id": "media",
+          "type": "media"
+        },
+        {
+          "id": "network",
+          "type": "network"
+        },
+        {
+          "id": "bluetooth",
+          "type": "bluetooth"
+        },
+        {
+          "id": "battery",
+          "type": "battery"
+        },
+        {
+          "id": "datetime",
+          "type": "date",
+          "format": "ddd MMM D  h:mm A"
+        }
+      ]
+    },
+    "@seelen/window-manager": {
+      "enabled": false
+    },
+    "@seelen/wallpaper-manager": {
+      "enabled": false
+    }
+  },
+  "updater": {
+    "channel": "Release"
+  }
+}

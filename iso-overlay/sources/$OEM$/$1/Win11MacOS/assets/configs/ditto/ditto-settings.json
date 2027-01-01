@@ -1,0 +1,73 @@
+{
+  "description": "Ditto clipboard settings for the Windows 11 macOS-Edition kit. Apply to HKCU\\Software\\Ditto (Ditto reads settings from the registry unless run portable / from INI).",
+  "registryKey": "HKEY_CURRENT_USER\\Software\\Ditto",
+  "registryFile": "ditto.reg",
+  "sources": {
+    "tag": "sabrogden/Ditto 3.25.113.0",
+    "commit": "81a667c790f5a6c9b6b63f187eb75e79bf159670",
+    "files": [
+      "src/Options.h",
+      "src/Options.cpp",
+      "src/HotKeys.cpp",
+      "src/ClipboardViewer.cpp",
+      "src/Clip.cpp",
+      "src/DatabaseUtilities.cpp"
+    ]
+  },
+  "values": [
+    {
+      "name": "DittoHotKey",
+      "type": "REG_DWORD",
+      "data": 1366,
+      "note": "Alt+Shift+V. LOBYTE = VK (0x56 'V'), HIBYTE = HOTKEYF flags (HOTKEYF_ALT 0x04 | HOTKEYF_SHIFT 0x01 = 0x05). Default is 704 (Ctrl+`)."
+    },
+    {
+      "name": "CheckForMaxEntries",
+      "type": "REG_DWORD",
+      "data": 1,
+      "note": "Enable the max-saved-copies cap."
+    },
+    {
+      "name": "MaxEntries",
+      "type": "REG_DWORD",
+      "data": 500,
+      "note": "Cap saved copies at 500 (Ditto default is already 500)."
+    },
+    {
+      "name": "MaxClipSizeInBytes",
+      "type": "REG_DWORD",
+      "data": 10485760,
+      "note": "Skip clips larger than 10 MB (10485760 bytes). 0 = no limit."
+    },
+    {
+      "name": "CheckForExpiredEntries",
+      "type": "REG_DWORD",
+      "data": 1,
+      "note": "Enable expiry."
+    },
+    {
+      "name": "ExpiredEntries",
+      "type": "REG_DWORD",
+      "data": 30,
+      "note": "Expire clips after 30 days (unit: days)."
+    },
+    {
+      "name": "CopyAppExclude",
+      "type": "REG_SZ",
+      "data": "KeePass.exe;KeePassXC.exe;1Password.exe;Bitwarden.exe;Dashlane.exe;LastPass.exe;Proton Pass.exe;ProtonPass.exe;NordPass.exe;Enpass.exe;KeeperPasswordManager.exe",
+      "note": "Apps whose copies are not saved. Split on the CopyAppSeparator characters (default ';', Shared/Tokenizer.h), each token trimmed, lower-cased and wildcard-matched (*, ?) against the source process file name including .exe (src/ClipboardViewer.cpp lines 320, 347-359; src/Misc.cpp line 1027). Spaces inside a name are kept, so Proton Pass desktop ('Proton Pass.exe') needs the spaced entry; 'ProtonPass.exe' is kept for any build that uses that name. Keeper desktop is 'KeeperPasswordManager.exe'."
+    }
+  ],
+  "clipboardPrivacyFormats": {
+    "honoredByDitto": [
+      "Clipboard Viewer Ignore"
+    ],
+    "notCheckedByDitto": [
+      "ExcludeClipboardContentFromMonitorProcessing",
+      "CanIncludeInClipboardHistory",
+      "CanUploadToCloudClipboard"
+    ],
+    "optionToToggle": null,
+    "note": "Ditto 3.25.113.0 registers and checks only the 'Clipboard Viewer Ignore' clipboard format (src/CP_Main.cpp, src/Clip.cpp, src/ClipboardViewer.cpp). There is no setting that enables or disables this check; it is always on. Apps that mark secrets only with the Windows 'ExcludeClipboardContentFromMonitorProcessing' format are NOT skipped by Ditto, so the CopyAppExclude list is the protection for password managers."
+  }
+}

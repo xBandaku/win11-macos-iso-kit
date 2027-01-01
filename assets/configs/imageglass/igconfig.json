@@ -1,0 +1,113 @@
+{
+  "_Metadata": {
+    "Description": "ImageGlass Configuration File",
+    "Version": 10.0
+  },
+  "DarkTheme": "Kobe",
+  "LightTheme": "Kobe-Light",
+  "ShowToolbar": true,
+  "ToolbarButtons": [
+    {
+      "Id": "Btn_ViewPreviousImage",
+      "Image": "ViewPreviousImage",
+      "Text": "Menu_MnuViewPrevious",
+      "ShowText": false,
+      "Alignment": "Left",
+      "OnClick": {
+        "Hotkeys": [],
+        "Executable": "IG_ViewPrevious",
+        "Argument": "",
+        "NextAction": null
+      }
+    },
+    {
+      "Id": "Btn_ViewNextImage",
+      "Image": "ViewNextImage",
+      "Text": "Menu_MnuViewNext",
+      "ShowText": false,
+      "Alignment": "Left",
+      "OnClick": {
+        "Hotkeys": [],
+        "Executable": "IG_ViewNext",
+        "Argument": "",
+        "NextAction": null
+      }
+    },
+    {
+      "Id": "SEPARATOR"
+    },
+    {
+      "Id": "Btn_ZoomOut",
+      "Image": "ZoomOut",
+      "Text": "Menu_MnuZoomOut",
+      "ShowText": false,
+      "Alignment": "Left",
+      "OnClick": {
+        "Hotkeys": [],
+        "Executable": "IG_ZoomOut",
+        "Argument": "",
+        "NextAction": null
+      }
+    },
+    {
+      "Id": "Btn_ZoomIn",
+      "Image": "ZoomIn",
+      "Text": "Menu_MnuZoomIn",
+      "ShowText": false,
+      "Alignment": "Left",
+      "OnClick": {
+        "Hotkeys": [],
+        "Executable": "IG_ZoomIn",
+        "Argument": "",
+        "NextAction": null
+      }
+    },
+    {
+      "Id": "Btn_AutoZoom",
+      "Image": "AutoZoom",
+      "Text": "Menu_MnuAutoZoom",
+      "ShowText": false,
+      "ConfigBinding": "ZoomMode",
+      "ConfigBindingValue": "AutoZoom",
+      "Alignment": "Left",
+      "OnClick": {
+        "Hotkeys": [],
+        "Executable": "IG_SetZoomMode",
+        "Argument": "AutoZoom",
+        "NextAction": null
+      }
+    },
+    {
+      "Id": "SEPARATOR"
+    },
+    {
+      "Id": "Btn_RotateLeft",
+      "Image": "RotateLeft",
+      "Text": "Menu_MnuRotateLeft",
+      "ShowText": false,
+      "Alignment": "Left",
+      "OnClick": {
+        "Hotkeys": [],
+        "Executable": "IG_Rotate",
+        "Argument": "Left",
+        "NextAction": null
+      }
+    },
+    {
+      "Id": "Btn_RotateRight",
+      "Image": "RotateRight",
+      "Text": "Menu_MnuRotateRight",
+      "ShowText": false,
+      "Alignment": "Left",
+      "OnClick": {
+        "Hotkeys": [],
+        "Executable": "IG_Rotate",
+        "Argument": "Right",
+        "NextAction": null
+      }
+    }
+  ],
+  "ZoomMode": "AutoZoom",
+  "ShowGallery": false,
+  "BackgroundColor": "#00000000"
+}

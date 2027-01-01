@@ -1,0 +1,298 @@
+#Requires -Version 5.1
+<#
+.SYNOPSIS
+    Installs and hardens Windows OpenSSH Server (key-only authentication, Private-only TCP 22 rule).
+    Ordered so every interruption point leaves sshd Disabled and OpenSSH-Server-In-TCP off until
+    hardening and sshd -t validation succeed. Supports -Reconcile for elevated boot/logon recovery.
+#>
+[CmdletBinding()]
+param(
+    [switch]$Reconcile,
+    [string]$TargetUser = '',
+    [int]$TimeoutSec = 180
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+$kitRoot = 'C:\Win11MacOS'
+$scriptsDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+Import-Module (Join-Path $scriptsDir 'lib\Common.psm1') -Force
+Initialize-WinMacOSDirectories
+
+$logName = 'openssh.log'
+$capName = 'OpenSSH.Server~~~~0.0.1.0'
+
+$openSshEnabled = $true
+try {
+    $kitCfg = Get-KitConfig
+    if ($null -ne $kitCfg -and $kitCfg.PSObject.Properties['openSsh'] -and $null -ne $kitCfg.openSsh -and
+        $kitCfg.openSsh.PSObject.Properties['enabled'] -and $null -ne $kitCfg.openSsh.enabled) {
+        $openSshEnabled = [bool]$kitCfg.openSsh.enabled
+    }
+} catch {
+    $openSshEnabled = $true
+}
+if (-not $openSshEnabled) {
+    Write-WinMacOSLog -Message 'OpenSSH Server skipped (openSsh.enabled is false in kit.json).' -LogName $logName
+    if ($Reconcile) {
+        Unregister-WinMacOSOpenSshReconcileTask -LogName $logName
+    }
+    exit 0
+}
+
+function Resolve-OpenSshTargetUser {
+    param([string]$Requested)
+    if ($Requested -and ($Requested -ine 'SYSTEM') -and ($Requested -notlike '*$') -and ($Requested -match '^[A-Za-z0-9._\-\\]+$')) {
+        return $Requested
+    }
+    try {
+        $snap = Read-BackupState
+        if ($snap -and $snap.PSObject.Properties['openSsh'] -and $snap.openSsh -and
+            $snap.openSsh.PSObject.Properties['targetUser'] -and $snap.openSsh.targetUser) {
+            $saved = [string]$snap.openSsh.targetUser
+            if (($saved -ine 'SYSTEM') -and ($saved -notlike '*$') -and ($saved -match '^[A-Za-z0-9._\-\\]+$')) {
+                return $saved
+            }
+        }
+    } catch {}
+    if ($env:USERNAME -and ($env:USERNAME -ine 'SYSTEM') -and ($env:USERNAME -notlike '*$')) {
+        return $env:USERNAME
+    }
+    return ''
+}
+
+if ($Reconcile) {
+    Write-WinMacOSLog -Message '=== Enable-OpenSSH -Reconcile starting ===' -LogName $logName
+    if (Test-WinMacOSOpenSshHardened -KitRoot $kitRoot) {
+        Write-WinMacOSLog -Message 'OpenSSH hardening marker already confirmed; removing reconcile task.' -LogName $logName
+        Unregister-WinMacOSOpenSshReconcileTask -LogName $logName
+        exit 0
+    }
+
+    $capNow = Get-WindowsCapability -Online -Name $capName -ErrorAction SilentlyContinue
+    $svcNow = Get-Service -Name sshd -ErrorAction SilentlyContinue
+    $fwNow = Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue
+    $presentUnhardened = (($null -ne $capNow) -and ($capNow.State -eq 'Installed')) -or ($null -ne $svcNow) -or ($null -ne $fwNow)
+    if ($presentUnhardened) {
+        Write-WinMacOSLog -Message 'OpenSSH capability/service/rule present without hardening marker; enforcing containment before re-running hardening.' -Level 'WARN' -LogName $logName
+        Invoke-WinMacOSOpenSshContainment -KitRoot $kitRoot -LogName $logName -ErrorAction Stop
+    }
+
+    $resolvedUser = Resolve-OpenSshTargetUser -Requested $TargetUser
+    $psExe = Join-Path $PSHOME 'powershell.exe'
+    if (-not (Test-Path -LiteralPath $psExe)) {
+        $psExe = (Get-Process -Id $PID).Path
+    }
+    $childArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $MyInvocation.MyCommand.Path)
+    if ($resolvedUser) {
+        $childArgs += @('-TargetUser', $resolvedUser)
+    }
+
+    $reconcileProc = Start-Process -FilePath $psExe -ArgumentList $childArgs -PassThru -WindowStyle Hidden -ErrorAction Stop
+    try {
+        $finished = $reconcileProc.WaitForExit($TimeoutSec * 1000)
+        if (-not $finished) {
+            # Kill ONLY the script PID; never TrustedInstaller or DISM.
+            try { $reconcileProc.Kill() } catch {}
+            Write-WinMacOSLog -Message ("Reconcile run timed out after " + $TimeoutSec + "s; killed script PID " + $reconcileProc.Id + ' and re-applying containment.') -Level 'WARN' -LogName $logName
+            Invoke-WinMacOSOpenSshContainment -KitRoot $kitRoot -LogName $logName -ErrorAction Stop
+            exit 1
+        }
+        if ($reconcileProc.ExitCode -ne 0) {
+            Write-WinMacOSLog -Message ("Reconcile run exited with code " + $reconcileProc.ExitCode + '; re-applying containment.') -Level 'WARN' -LogName $logName
+            Invoke-WinMacOSOpenSshContainment -KitRoot $kitRoot -LogName $logName -ErrorAction Stop
+            exit $reconcileProc.ExitCode
+        }
+    } finally {
+        try { $reconcileProc.Dispose() } catch {}
+    }
+
+    if (Test-WinMacOSOpenSshHardened -KitRoot $kitRoot) {
+        Unregister-WinMacOSOpenSshReconcileTask -LogName $logName
+        Write-WinMacOSLog -Message '=== Enable-OpenSSH -Reconcile completed (hardening confirmed) ===' -LogName $logName
+        exit 0
+    } else {
+        Invoke-WinMacOSOpenSshContainment -KitRoot $kitRoot -LogName $logName -ErrorAction Stop
+        Write-WinMacOSLog -Message 'Reconcile child exited 0 without hardening marker; kept contained.' -Level 'ERROR' -LogName $logName
+        exit 1
+    }
+}
+
+Write-WinMacOSLog -Message '=== Enable-OpenSSH starting ===' -LogName $logName
+
+$currentUser = Resolve-OpenSshTargetUser -Requested $TargetUser
+if (-not $currentUser) {
+    throw 'Could not determine a non-SYSTEM target user for OpenSSH AllowUsers.'
+}
+
+# Step 1: Snapshot prior OpenSSH capability, service, and firewall state BEFORE changing anything.
+$cap = Get-WindowsCapability -Online -Name $capName -ErrorAction SilentlyContinue
+$wasInstalled = ($cap -and $cap.State -eq 'Installed')
+
+$priorStartup = $null
+$priorServicePresent = $false
+$svcBefore = Get-Service -Name sshd -ErrorAction SilentlyContinue
+if ($svcBefore) {
+    $priorServicePresent = $true
+    $priorStartup = [string]$svcBefore.StartType
+}
+
+$fwBefore = Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue
+$fwExisted = [bool]$fwBefore
+$fwEnabledBefore = $null
+$fwProfileBefore = $null
+if ($fwBefore) {
+    $fwEnabledBefore = [string]$fwBefore.Enabled
+    $fwProfileBefore = [string]$fwBefore.Profile
+}
+
+$state = Read-BackupState
+if (-not $state) {
+    $state = [PSCustomObject]@{
+        schemaVersion = 1
+        timestamp     = (Get-Date).ToUniversalTime().ToString('o')
+    }
+}
+$alreadySnapshotted = $state.PSObject.Properties['openSsh'] -and $null -ne $state.openSsh
+if (-not $alreadySnapshotted) {
+    $sshSnap = [PSCustomObject]@{
+        capabilityWasInstalled = [bool]$wasInstalled
+        servicePresent         = $priorServicePresent
+        startupType            = $priorStartup
+        firewallRuleExisted    = $fwExisted
+        firewallRuleEnabled    = $fwEnabledBefore
+        firewallRuleProfile    = $fwProfileBefore
+        sshdConfigBackup       = 'C:\Win11MacOS\backup\sshd_config.orig'
+        targetUser             = $currentUser
+    }
+    $state | Add-Member -NotePropertyName 'openSsh' -NotePropertyValue $sshSnap -Force
+    Save-BackupState -State $state
+    Write-WinMacOSLog -Message 'Saved prior OpenSSH service and firewall state into backup\state.json.' -LogName $logName
+} else {
+    if (-not $state.openSsh.PSObject.Properties['targetUser'] -or -not $state.openSsh.targetUser) {
+        $state.openSsh | Add-Member -NotePropertyName 'targetUser' -NotePropertyValue $currentUser -Force
+        Save-BackupState -State $state
+    }
+    Write-WinMacOSLog -Message 'Existing OpenSSH snapshot preserved.' -LogName $logName
+}
+
+# Step 2: Install the OpenSSH Server capability if absent.
+if (-not $wasInstalled) {
+    Write-WinMacOSLog -Message "Installing Windows capability $capName..." -LogName $logName
+    Add-WindowsCapability -Online -Name $capName | Out-Null
+} else {
+    Write-WinMacOSLog -Message "$capName is already installed." -LogName $logName
+}
+
+# Step 3: IMMEDIATELY disable OpenSSH-Server-In-TCP (Private-only if kit-added) and set sshd to Disabled and stop it.
+Invoke-WinMacOSOpenSshContainment -KitRoot $kitRoot -LogName $logName -ErrorAction Stop
+
+# Step 4: Prepare %ProgramData%\ssh, generate host keys offline if absent, write hardened sshd_config, and run sshd -t.
+$sshDir = Join-Path $env:ProgramData 'ssh'
+$sshdConfig = Join-Path $sshDir 'sshd_config'
+$backupSshd = 'C:\Win11MacOS\backup\sshd_config.orig'
+$defaultSshdConfig = Join-Path $env:SystemRoot 'System32\OpenSSH\sshd_config_default'
+
+if (-not (Test-Path -LiteralPath $sshDir)) {
+    New-Item -ItemType Directory -Path $sshDir -Force | Out-Null
+}
+
+if ((Test-Path -LiteralPath $sshdConfig) -and -not (Test-Path -LiteralPath $backupSshd)) {
+    Copy-Item -LiteralPath $sshdConfig -Destination $backupSshd -Force
+    Write-WinMacOSLog -Message "Backed up original sshd_config to $backupSshd" -LogName $logName
+} elseif ((Test-Path -LiteralPath $defaultSshdConfig) -and -not (Test-Path -LiteralPath $backupSshd)) {
+    Copy-Item -LiteralPath $defaultSshdConfig -Destination $backupSshd -Force
+    Write-WinMacOSLog -Message "Backed up default sshd_config to $backupSshd" -LogName $logName
+}
+
+# Generate host keys offline (without starting sshd or opening port 22).
+$existingHostKeys = @(Get-ChildItem -LiteralPath $sshDir -Filter 'ssh_host_*_key' -File -ErrorAction SilentlyContinue)
+$sshKeygenExe = Join-Path $env:SystemRoot 'System32\OpenSSH\ssh-keygen.exe'
+if (($existingHostKeys.Count -eq 0) -and (Test-Path -LiteralPath $sshKeygenExe)) {
+    $kgProc = Start-Process -FilePath $sshKeygenExe -ArgumentList '-A' -NoNewWindow -Wait -PassThru
+    if ($kgProc.ExitCode -ne 0) {
+        Write-WinMacOSLog -Message "ssh-keygen -A exited with code $($kgProc.ExitCode)." -Level 'WARN' -LogName $logName
+    }
+}
+
+$hardenedConfig = @"
+# Hardened OpenSSH Server configuration (Win11 macOS-Edition)
+# Admin users: place your public key in %ProgramData%\ssh\administrators_authorized_keys
+# with ACL restricted to Administrators and SYSTEM.
+Port 22
+PubkeyAuthentication yes
+PasswordAuthentication no
+PermitEmptyPasswords no
+KbdInteractiveAuthentication no
+PermitRootLogin no
+AllowUsers $currentUser
+AuthorizedKeysFile .ssh/authorized_keys
+Subsystem sftp sftp-server.exe
+
+Match Group administrators
+       AuthorizedKeysFile __PROGRAMDATA__/ssh/administrators_authorized_keys
+"@
+
+Write-WinMacOSAtomicText -Path $sshdConfig -Content $hardenedConfig -ErrorAction Stop
+
+# Validate hardened config with sshd -t BEFORE enabling service or firewall rule.
+$sshdExe = Join-Path $env:SystemRoot 'System32\OpenSSH\sshd.exe'
+if (-not (Test-Path -LiteralPath $sshdExe)) {
+    Write-WinMacOSLog -Message "sshd.exe not found at $sshdExe; keeping sshd Disabled and firewall rule off." -Level 'ERROR' -LogName $logName
+    Invoke-WinMacOSOpenSshContainment -KitRoot $kitRoot -LogName $logName -ErrorAction Stop
+    throw 'sshd.exe not found; cannot validate sshd_config'
+}
+$testProc = Start-Process -FilePath $sshdExe -ArgumentList @('-t', '-f', $sshdConfig) -NoNewWindow -Wait -PassThru
+if ($testProc.ExitCode -ne 0) {
+    Write-WinMacOSLog -Message 'sshd -t validation failed; keeping sshd Disabled and firewall rule off.' -Level 'ERROR' -LogName $logName
+    if (Test-Path -LiteralPath $backupSshd) {
+        Copy-Item -LiteralPath $backupSshd -Destination $sshdConfig -Force
+    }
+    Invoke-WinMacOSOpenSshContainment -KitRoot $kitRoot -LogName $logName -ErrorAction Stop
+    throw 'sshd_config validation failed'
+}
+
+# Step 5: Set administrators_authorized_keys ACL per Microsoft documentation (Administrators and SYSTEM only).
+$adminAuthKeys = Join-Path $sshDir 'administrators_authorized_keys'
+Assert-WinMacOSNoReparsePoint -Path $sshDir -ErrorAction Stop
+if (-not (Test-Path -LiteralPath $adminAuthKeys)) {
+    Write-WinMacOSAtomicText -Path $adminAuthKeys -Content '' -ErrorAction Stop
+} else {
+    Assert-WinMacOSNoReparsePoint -Path $adminAuthKeys -ErrorAction Stop
+}
+$authAcl = New-Object System.Security.AccessControl.FileSecurity
+$authAcl.SetAccessRuleProtection($true, $false)
+$adminSid = New-Object System.Security.Principal.SecurityIdentifier([System.Security.Principal.WellKnownSidType]::BuiltinAdministratorsSid, $null)
+$systemSid = New-Object System.Security.Principal.SecurityIdentifier([System.Security.Principal.WellKnownSidType]::LocalSystemSid, $null)
+$authAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($adminSid, 'FullControl', 'Allow')))
+$authAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($systemSid, 'FullControl', 'Allow')))
+Set-Acl -LiteralPath $adminAuthKeys -AclObject $authAcl -ErrorAction Stop
+Write-WinMacOSLog -Message 'Set administrators_authorized_keys ACL to Administrators and SYSTEM only (inheritance disabled).' -LogName $logName
+
+# Step 6: Only after hardening and ACLs succeed, enable the Private-only rule, set sshd to Automatic, and start it.
+$fwRule = Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue
+if (-not $fwRule) {
+    New-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' `
+        -DisplayName 'OpenSSH SSH Server (sshd)' `
+        -Enabled True `
+        -Direction Inbound `
+        -Protocol TCP `
+        -Action Allow `
+        -LocalPort 22 `
+        -Profile Private | Out-Null
+    Write-WinMacOSLog -Message 'Created narrow firewall rule OpenSSH-Server-In-TCP (TCP 22, Private only).' -LogName $logName
+} else {
+    Set-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -Profile Private -Enabled True -ErrorAction Stop
+    Write-WinMacOSLog -Message 'Enabled firewall rule OpenSSH-Server-In-TCP with Private-only scope.' -LogName $logName
+}
+
+Set-Service -Name sshd -StartupType Automatic -ErrorAction Stop
+Start-Service -Name sshd -ErrorAction Stop
+
+# Step 7: Write hardening-confirmed marker through safe handle-based write and remove any reconcile task.
+$markerContent = "status=hardened`nconfirmed-at=" + (Get-Date).ToUniversalTime().ToString('o') + "`nuser=" + $currentUser + "`n"
+Write-WinMacOSHandleRelativeText -Directory $kitRoot -CreateChildDirectory 'state' -FileName 'openssh-hardened.marker' -Content $markerContent -ErrorAction Stop
+Unregister-WinMacOSOpenSshReconcileTask -LogName $logName
+
+Write-WinMacOSLog -Message '=== Enable-OpenSSH completed ===' -LogName $logName

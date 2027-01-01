@@ -1,0 +1,15 @@
+{
+  "IndexSearchEngine": "Everything",
+  "PathEnumerationEngine": "Everything",
+  "EverythingSortOption": 1,
+  "EverythingInstalledPath": "",
+  "MaxResult": 100,
+  "QuickAccessLinks": [],
+  "IndexSearchExcludedSubdirectoryPaths": [],
+  "ShowAccessDeniedMessage": false,
+  "ShowIndexPathInSubtitle": true,
+  "EnableFileContentSearch": false,
+  "UseLocationAsWorkingDir": true,
+  "DefaultOpenFolderInFileManager": true,
+  "ShellContextMenu": true
+}

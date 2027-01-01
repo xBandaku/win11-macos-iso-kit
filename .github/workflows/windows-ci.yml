@@ -1,0 +1,661 @@
+name: Windows CI
+
+on:
+  push:
+    branches:
+      - v1.2-dev
+  pull_request:
+    branches:
+      - v1.2-dev
+  workflow_dispatch:
+    inputs:
+      download_eval_iso:
+        description: "Ignored. The pinned Win11 Enterprise Eval ISO is downloaded on push, pull_request, and dispatch."
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  windows-fast:
+    name: Windows CI (lint, synthetic, round-trip, windows_vm)
+    runs-on: windows-latest
+    # Measured: checkout+setup ~30s, guard+lint ~5s, ADK ~80s, synthetic ~30s,
+    # official Python 3.12.10 ~30s, round-trip ~3-5m, pytest elevated+unelevated ~1m,
+    # license+report ~10s (~7-9m total). 25m gives ~3x headroom.
+    timeout-minutes: 25
+    env:
+      PYTHON_OFFICIAL_URL: "https://www.python.org/ftp/python/3.12.10/python-3.12.10-amd64.exe"
+      PYTHON_OFFICIAL_SHA256: "67B5635E80EA51072B87941312D00EC8927C4DB9BA18938F7AD2D27B328B95FB"
+
+    steps:
+      - name: Checkout repository
+        id: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python
+        id: setup_python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install pytest
+        id: pytest
+        shell: powershell
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pytest
+
+      - name: Guard against tracked or staged Windows image files
+        id: guard
+        shell: powershell
+        run: |
+          $rdir = Join-Path $env:RUNNER_TEMP 'qa-report-windows-fast'
+          "REPORT_DIR=$rdir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          $env:REPORT_DIR = $rdir
+          New-Item -ItemType Directory -Force -Path "$env:REPORT_DIR" | Out-Null
+          python tests/ci/check-no-windows-images.py --json-out "$env:REPORT_DIR\guard.json"
+
+      - name: Windows PowerShell 5.1 AST parse and PSScriptAnalyzer gate
+        id: ps_lint
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not (Get-Module -ListAvailable -Name PSScriptAnalyzer)) {
+            Install-Module -Name PSScriptAnalyzer -Scope CurrentUser -Force -SkipPublisherCheck
+          }
+          Import-Module PSScriptAnalyzer -ErrorAction Stop
+          if ($PSVersionTable.PSEdition -ne 'Desktop' -or $PSVersionTable.PSVersion.Major -ne 5) {
+            throw "Kit scripts must be parsed by Windows PowerShell 5.1; this host is $($PSVersionTable.PSEdition) $($PSVersionTable.PSVersion)"
+          }
+          $files = Get-ChildItem -Path scripts, iso-overlay, tests/ci -Include '*.ps1', '*.psm1' -Recurse -File
+          $kitFiles = Get-ChildItem -Path scripts, iso-overlay -Include '*.ps1', '*.psm1' -Recurse -File
+          foreach ($f in $files) {
+            $tokens = $null; $errs = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$tokens, [ref]$errs)
+            if ($errs.Count -gt 0) {
+              throw "PS 5.1 parse error in $($f.FullName): $($errs -join '; ')"
+            }
+          }
+          Write-Output "PS 5.1 AST parse OK ($($files.Count) files) on $($PSVersionTable.PSEdition) $($PSVersionTable.PSVersion)"
+          $bad = @('if','foreach','switch','while','for','do','try','trap','function','filter','workflow','param','begin','process','end','clean','dynamicparam','else','elseif','catch','finally','until')
+          $compatHits = New-Object System.Collections.Generic.List[string]
+          foreach ($f in $kitFiles) {
+            $tokens = $null; $errs = $null
+            $ast = [System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$tokens, [ref]$errs)
+            foreach ($c in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true)) {
+              $name = $c.GetCommandName()
+              if ($name -and $bad -contains $name.ToLowerInvariant()) {
+                $compatHits.Add("$($f.FullName):$($c.Extent.StartLineNumber): statement keyword '$name' used as a command (PS 7-only expression syntax)")
+              }
+            }
+            foreach ($tok in $tokens) {
+              if ($tok.Kind -in @('QuestionMark','QuestionQuestion','QuestionDot','AndAnd','OrOr') -or $tok.Text -eq '-Parallel') {
+                $compatHits.Add("$($f.FullName):$($tok.Extent.StartLineNumber): PS 7-only token $($tok.Kind) $($tok.Text)")
+              }
+            }
+          }
+          $syntaxSettings = @{
+            IncludeRules = @('PSUseCompatibleSyntax')
+            Rules = @{ PSUseCompatibleSyntax = @{ Enable = $true; TargetVersions = @('5.1') } }
+          }
+          foreach ($f in $kitFiles) {
+            foreach ($finding in @(Invoke-ScriptAnalyzer -Path $f.FullName -Settings $syntaxSettings)) {
+              $compatHits.Add("$($f.FullName):$($finding.Line): $($finding.RuleName): $($finding.Message)")
+            }
+          }
+          if ($compatHits.Count -gt 0) {
+            $compatHits | ForEach-Object { Write-Output $_ }
+            throw "Windows PowerShell 5.1 compatibility gate failed with $($compatHits.Count) finding(s)"
+          }
+          Write-Output "Windows PowerShell 5.1 compatibility gate: PASS ($($kitFiles.Count) kit files)"
+          $findings = @(foreach ($p in 'scripts', 'iso-overlay', 'tests/ci') { Invoke-ScriptAnalyzer -Path $p -Recurse -Severity Error })
+          if ($findings.Count -gt 0) {
+            $findings | Format-Table ScriptPath, Line, RuleName, Message -AutoSize
+            throw "PSScriptAnalyzer found $($findings.Count) Error(s)"
+          }
+          Write-Output "PSScriptAnalyzer Error gate: PASS (0 errors)"
+
+      - name: Install Windows ADK Deployment Tools (oscdimg.exe)
+        id: adk
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $oscdimg = Get-Command oscdimg.exe -ErrorAction SilentlyContinue
+          if (-not $oscdimg) {
+            $adkUrl = 'https://go.microsoft.com/fwlink/?linkid=2271337'
+            $adkExe = Join-Path $env:RUNNER_TEMP 'adksetup.exe'
+            Invoke-WebRequest -Uri $adkUrl -OutFile $adkExe -UseBasicParsing
+            Start-Process -FilePath $adkExe -ArgumentList '/quiet', '/norestart', '/features', 'OptionId.DeploymentTools' -Wait
+            Remove-Item -LiteralPath $adkExe -Force -ErrorAction SilentlyContinue
+          }
+          $cand = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\Assessment and Deployment Kit\Deployment Tools\amd64\Oscdimg\oscdimg.exe'
+          if (-not (Test-Path -LiteralPath $cand)) {
+            throw "oscdimg.exe not found after ADK Deployment Tools install: $cand"
+          }
+          Write-Output "Found oscdimg.exe: $cand"
+
+      - name: Build synthetic oscdimg fixture (extra fast case)
+        id: oscdimg_synthetic
+        shell: powershell
+        run: |
+          & .\tests\ci\Test-WindowsOscdimgBuild.ps1 -RepoRoot (Get-Location).Path -CaseLabel synthetic -JsonOut "$env:REPORT_DIR\oscdimg-synthetic.json"
+
+      - name: Install official Python 3.12.10 machine-wide (python.org)
+        id: official_python
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.guard.outcome == 'success' }}
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = Join-Path $env:RUNNER_TEMP 'python-3.12.10-amd64.exe'
+          try {
+            & curl.exe --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --retry 3 --retry-delay 5 --connect-timeout 30 --output $installer $env:PYTHON_OFFICIAL_URL
+            if ($LASTEXITCODE -ne 0) {
+              throw "Failed to download official Python 3.12.10 installer (curl exit $LASTEXITCODE)"
+            }
+            $actual = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToUpperInvariant()
+            if ($actual -ne $env:PYTHON_OFFICIAL_SHA256) {
+              throw "Python 3.12.10 SHA-256 mismatch: expected $env:PYTHON_OFFICIAL_SHA256 got $actual"
+            }
+            Write-Output "Python 3.12.10 SHA-256 verified: $actual"
+            $sig = Get-AuthenticodeSignature -LiteralPath $installer
+            if ($sig.Status -ne 'Valid') {
+              throw "Python 3.12.10 Authenticode signature is not Valid: $($sig.Status)"
+            }
+            $subj = [string]$sig.SignerCertificate.Subject
+            if ($subj -notlike '*CN=Python Software Foundation*') {
+              throw "Unexpected Python 3.12.10 Authenticode signer: $subj"
+            }
+            Write-Output "Python 3.12.10 Authenticode verified: $subj"
+
+            # Make the runner look like a clean user machine before installing official Python 3.12.10:
+            # uninstall any pre-existing Python 3.12.10 bundle and remove toolcache PythonCore\3.12 registry keys.
+            $uninstallProc = Start-Process -FilePath $installer -ArgumentList '/uninstall', '/quiet' -Wait -PassThru
+            Write-Output "Pre-install bundle uninstall exit code: $($uninstallProc.ExitCode)"
+            foreach ($regPath in @(
+              'HKLM:\SOFTWARE\Python\PythonCore\3.12',
+              'HKLM:\SOFTWARE\WOW6432Node\Python\PythonCore\3.12',
+              'HKCU:\SOFTWARE\Python\PythonCore\3.12'
+            )) {
+              if (Test-Path -LiteralPath $regPath) {
+                Remove-Item -LiteralPath $regPath -Recurse -Force
+                Write-Output "Removed pre-existing registry key: $regPath"
+              }
+            }
+            foreach ($uninstRoot in @(
+              'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
+              'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*',
+              'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*'
+            )) {
+              foreach ($item in @(Get-ItemProperty -Path $uninstRoot -ErrorAction SilentlyContinue)) {
+                if ([string]$item.DisplayName -like 'Python 3.12*' -and ([string]$item.InstallLocation -like '*hostedtoolcache*' -or [string]$item.UninstallString -like '*hostedtoolcache*')) {
+                  Remove-Item -LiteralPath $item.PSPath -Recurse -Force -ErrorAction SilentlyContinue
+                  Write-Output "Removed toolcache Uninstall key: $($item.DisplayName)"
+                }
+              }
+            }
+
+            $targetDir = 'C:\Program Files\Python312'
+            # Windows PowerShell 5.1 joins -ArgumentList array elements with spaces and does not
+            # quote them, so "TargetDir=C:\Program Files\Python312" would reach the installer as
+            # TargetDir=C:\Program. Pass one argument string with TargetDir quoted.
+            $installArgs = '/quiet InstallAllUsers=1 PrependPath=0 Include_launcher=0 Include_test=0 TargetDir="' + $targetDir + '"'
+            Write-Output "Python 3.12.10 installer arguments: $installArgs"
+            $proc = Start-Process -FilePath $installer -ArgumentList $installArgs -Wait -PassThru
+            if ($proc.ExitCode -ne 0) {
+              throw "Python 3.12.10 installer failed (exit=$($proc.ExitCode))"
+            }
+            $installKey = Get-Item -LiteralPath 'HKLM:\SOFTWARE\Python\PythonCore\3.12\InstallPath' -ErrorAction Stop
+            $regExe = [string]$installKey.GetValue('ExecutablePath', '')
+            $regDir = [string]$installKey.GetValue('', '')
+            if (-not $regDir -and $regExe) { $regDir = Split-Path -Parent $regExe }
+            if (-not $regDir) {
+              throw "HKLM Python 3.12 InstallPath has neither a default value nor ExecutablePath"
+            }
+            $regDirFull = [System.IO.Path]::GetFullPath($regDir).TrimEnd('\')
+            $targetFull = [System.IO.Path]::GetFullPath($targetDir).TrimEnd('\')
+            if (-not [string]::Equals($regDirFull, $targetFull, [System.StringComparison]::OrdinalIgnoreCase)) {
+              throw "HKLM Python 3.12 InstallPath did not point to $targetFull (got: $regDirFull; ExecutablePath: $regExe)"
+            }
+            if (-not $regExe) { $regExe = Join-Path $targetFull 'python.exe' }
+            $regExeDir = [System.IO.Path]::GetFullPath((Split-Path -Parent $regExe)).TrimEnd('\')
+            if (-not [string]::Equals($regExeDir, $targetFull, [System.StringComparison]::OrdinalIgnoreCase)) {
+              throw "HKLM Python 3.12 ExecutablePath is not under $targetFull (got: $regExe)"
+            }
+            if (-not (Test-Path -LiteralPath $regExe)) {
+              throw "Registered Python executable not found: $regExe"
+            }
+            $exeSig = Get-AuthenticodeSignature -LiteralPath $regExe
+            if ($exeSig.Status -ne 'Valid' -or [string]$exeSig.SignerCertificate.Subject -notlike '*CN=Python Software Foundation*') {
+              throw "Installed python.exe signature invalid: status=$($exeSig.Status) signer=$($exeSig.SignerCertificate.Subject)"
+            }
+            Write-Output "Official machine-wide Python 3.12.10 registered and verified at: $regExe"
+
+            # Create a world-traversable pytest venv under C:\ProgramData from the official machine-wide Python
+            # and strip hostedtoolcache Python from PATH for all later steps.
+            $qaVenv = Join-Path $env:ProgramData 'qa-pytest-venv'
+            if (Test-Path -LiteralPath $qaVenv) { Remove-Item -LiteralPath $qaVenv -Recurse -Force }
+            & $regExe -m venv $qaVenv
+            if ($LASTEXITCODE -ne 0) { throw "Failed to create QA pytest venv (exit=$LASTEXITCODE)" }
+            $qaPy = Join-Path $qaVenv 'Scripts\python.exe'
+            & $qaPy -m pip install --quiet pytest
+            if ($LASTEXITCODE -ne 0) { throw "Failed to install pytest into QA venv (exit=$LASTEXITCODE)" }
+            "QA_PYTHON=$qaPy" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            $cleanPath = (@($env:PATH -split ';') | Where-Object { $_ -and ($_ -notlike '*hostedtoolcache*Python*') }) -join ';'
+            "PATH=$cleanPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          }
+          finally {
+            Remove-Item -LiteralPath $installer -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Real install and uninstall round-trip (Windows PowerShell 5.1)
+        id: roundtrip
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.guard.outcome == 'success' && steps.official_python.outcome == 'success' }}
+        shell: powershell
+        run: |
+          & .\tests\ci\Test-WindowsInstallUninstallRoundtrip.ps1 `
+            -RepoRoot (Get-Location).Path `
+            -JsonOut "$env:REPORT_DIR\roundtrip.json"
+
+      - name: Run tests/windows_vm elevated (Admin / High integrity)
+        id: pytest_elevated
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.guard.outcome == 'success' && steps.setup_python.outcome == 'success' && steps.pytest.outcome == 'success' }}
+        shell: powershell
+        run: |
+          $py = $env:QA_PYTHON
+          if (-not $py -or -not (Test-Path -LiteralPath $py -PathType Leaf)) {
+            throw "QA_PYTHON is not set or not on disk (got: '$py'). The official Python 3.12.10 step must succeed first; refusing to fall back to PATH python."
+          }
+          if ($py -like '*\WindowsApps\*' -or $py -like '*\hostedtoolcache\*') {
+            throw "QA_PYTHON points to a disallowed interpreter: $py"
+          }
+          Write-Output "Using QA_PYTHON: $py"
+          & $py -m pytest -q -rs tests/windows_vm
+
+      - name: Run tests/windows_vm unelevated (Standard user / Medium integrity)
+        id: pytest_unelevated
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.guard.outcome == 'success' && steps.setup_python.outcome == 'success' && steps.pytest.outcome == 'success' }}
+        shell: powershell
+        run: |
+          $py = $env:QA_PYTHON
+          if (-not $py -or -not (Test-Path -LiteralPath $py -PathType Leaf)) {
+            throw "QA_PYTHON is not set or not on disk (got: '$py'). The official Python 3.12.10 step must succeed first; refusing to fall back to PATH python."
+          }
+          if ($py -like '*\WindowsApps\*' -or $py -like '*\hostedtoolcache\*') {
+            throw "QA_PYTHON points to a disallowed interpreter: $py"
+          }
+          Write-Output "Using QA_PYTHON: $py"
+          & .\tests\ci\Invoke-UnelevatedPytest.ps1 `
+            -RepoRoot (Get-Location).Path `
+            -PythonExe $py `
+            -TestPath 'tests/windows_vm'
+
+      - name: Run third-party license inventory check
+        id: license_check
+        if: always()
+        shell: powershell
+        run: |
+          $py = $env:QA_PYTHON
+          if (-not $py -or -not (Test-Path -LiteralPath $py -PathType Leaf)) {
+            throw "QA_PYTHON is not set or not on disk (got: '$py'). The official Python 3.12.10 step must succeed first; refusing to fall back to PATH python."
+          }
+          if ($py -like '*\WindowsApps\*' -or $py -like '*\hostedtoolcache\*') {
+            throw "QA_PYTHON points to a disallowed interpreter: $py"
+          }
+          Write-Output "Using QA_PYTHON: $py"
+          & $py tests/ci/check-license-inventory.py --json-out "$env:REPORT_DIR\license.json"
+
+      - name: Generate per-build report and enforce no-image guard
+        id: windows-fast-report
+        if: always()
+        shell: powershell
+        env:
+          OUTCOME_GUARD: ${{ steps.guard.outcome }}
+          OUTCOME_PS_LINT: ${{ steps.ps_lint.outcome }}
+          OUTCOME_ADK: ${{ steps.adk.outcome }}
+          OUTCOME_OSCDIMG_SYNTHETIC: ${{ steps.oscdimg_synthetic.outcome }}
+          OUTCOME_OFFICIAL_PYTHON: ${{ steps.official_python.outcome }}
+          OUTCOME_ROUNDTRIP: ${{ steps.roundtrip.outcome }}
+          OUTCOME_PYTEST_ELEVATED: ${{ steps.pytest_elevated.outcome }}
+          OUTCOME_PYTEST_UNELEVATED: ${{ steps.pytest_unelevated.outcome }}
+          OUTCOME_LICENSE: ${{ steps.license_check.outcome }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not $env:REPORT_DIR) {
+            $env:REPORT_DIR = Join-Path $env:RUNNER_TEMP 'qa-report-windows-fast'
+          }
+          New-Item -ItemType Directory -Force -Path "$env:REPORT_DIR" | Out-Null
+          $requiredSteps = [ordered]@{
+            'guard'             = $env:OUTCOME_GUARD
+            'ps_lint'           = $env:OUTCOME_PS_LINT
+            'adk'               = $env:OUTCOME_ADK
+            'oscdimg_synthetic' = $env:OUTCOME_OSCDIMG_SYNTHETIC
+            'official_python'   = $env:OUTCOME_OFFICIAL_PYTHON
+            'roundtrip'         = $env:OUTCOME_ROUNDTRIP
+            'pytest_elevated'   = $env:OUTCOME_PYTEST_ELEVATED
+            'pytest_unelevated' = $env:OUTCOME_PYTEST_UNELEVATED
+            'license_check'     = $env:OUTCOME_LICENSE
+          }
+          $failedSteps = @()
+          foreach ($k in $requiredSteps.Keys) {
+            $v = $requiredSteps[$k]
+            if ($v -ne 'success') {
+              $failedSteps += "${k}=${v}"
+            }
+          }
+          $stepSummary = @{
+            suite  = 'windows-fast-steps'
+            status = if ($failedSteps.Count -gt 0) { 'fail' } else { 'pass' }
+            reason = if ($failedSteps.Count -eq 0) { 'all required steps succeeded' } else { 'failed or skipped steps: ' + ($failedSteps -join ', ') }
+            steps  = $requiredSteps
+          }
+          $stepJson = $stepSummary | ConvertTo-Json -Depth 4
+          [System.IO.File]::WriteAllText("$env:REPORT_DIR\ci-steps.json", $stepJson, (New-Object System.Text.UTF8Encoding($false)))
+          $py = $env:QA_PYTHON
+          if (-not $py -or -not (Test-Path -LiteralPath $py -PathType Leaf)) {
+            throw "QA_PYTHON is not set or not on disk (got: '$py'). The official Python 3.12.10 step must succeed first; refusing to fall back to PATH python."
+          }
+          if ($py -like '*\WindowsApps\*' -or $py -like '*\hostedtoolcache\*') {
+            throw "QA_PYTHON points to a disallowed interpreter: $py"
+          }
+          Write-Output "Using QA_PYTHON: $py"
+          & $py tests/ci/make-report.py `
+            --output-dir "$env:REPORT_DIR" `
+            --engine oscdimg `
+            --suite-json "$env:REPORT_DIR\ci-steps.json" `
+            --suite-json "$env:REPORT_DIR\guard.json" `
+            --suite-json "$env:REPORT_DIR\oscdimg-synthetic.json" `
+            --suite-json "$env:REPORT_DIR\roundtrip.json" `
+            --suite-json "$env:REPORT_DIR\license.json"
+          $reportExit = $LASTEXITCODE
+          & $py tests/ci/check-no-windows-images.py --dir "$env:REPORT_DIR" --dir (Join-Path (Get-Location).Path "logs")
+          $guardExit = $LASTEXITCODE
+          if ($guardExit -ne 0) { exit $guardExit }
+          if ($failedSteps.Count -gt 0 -or $reportExit -ne 0) {
+            Write-Error ("windows-fast-report: FAIL (" + ($failedSteps -join ', ') + ")")
+            exit 1
+          }
+
+      - name: Upload fast QA report artifact (never images)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-ci-report-fast
+          path: |
+            ${{ runner.temp }}/qa-report-windows-fast
+            logs/wim-dump-*.json
+          retention-days: 14
+
+  windows-eval-iso:
+    name: Windows CI (real eval ISO oscdimg builds)
+    runs-on: windows-latest
+    # Measured after 4MB buffered SHA-256 fix: checkout+setup ~25s, ADK ~80s,
+    # eval ISO download+verify ~5m, 3 real-eval oscdimg builds (~3.5m each +
+    # ~10m trim export/verify) = ~22-25m total. 45m gives ~2x headroom.
+    timeout-minutes: 45
+    env:
+      EVAL_ISO_URL: "https://go.microsoft.com/fwlink/?LinkId=2382600&clcid=0x409&culture=en-us&country=us"
+      EVAL_ISO_SHA256: "BC3F24086EBADC94489066B5AD78089E2CF5C3491E90E790BB81A2B199C10E38"
+
+    steps:
+      - name: Checkout repository
+        id: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python
+        id: setup_python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Guard against tracked or staged Windows image files
+        id: guard
+        shell: powershell
+        run: |
+          $rdir = Join-Path $env:RUNNER_TEMP 'qa-report-windows-eval'
+          "REPORT_DIR=$rdir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          $env:REPORT_DIR = $rdir
+          New-Item -ItemType Directory -Force -Path "$env:REPORT_DIR" | Out-Null
+          python tests/ci/check-no-windows-images.py --json-out "$env:REPORT_DIR\guard.json"
+
+      - name: Install Windows ADK Deployment Tools (oscdimg.exe)
+        id: adk
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $oscdimg = Get-Command oscdimg.exe -ErrorAction SilentlyContinue
+          if (-not $oscdimg) {
+            $adkUrl = 'https://go.microsoft.com/fwlink/?linkid=2271337'
+            $adkExe = Join-Path $env:RUNNER_TEMP 'adksetup.exe'
+            Invoke-WebRequest -Uri $adkUrl -OutFile $adkExe -UseBasicParsing
+            Start-Process -FilePath $adkExe -ArgumentList '/quiet', '/norestart', '/features', 'OptionId.DeploymentTools' -Wait
+            Remove-Item -LiteralPath $adkExe -Force -ErrorAction SilentlyContinue
+          }
+          $cand = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\Assessment and Deployment Kit\Deployment Tools\amd64\Oscdimg\oscdimg.exe'
+          if (-not (Test-Path -LiteralPath $cand)) {
+            throw "oscdimg.exe not found after ADK Deployment Tools install: $cand"
+          }
+          Write-Output "Found oscdimg.exe: $cand"
+
+      - name: Download and verify Win11 Enterprise Eval ISO
+        id: eval_iso
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $isoDir = Join-Path $env:RUNNER_TEMP 'iso-work'
+          New-Item -ItemType Directory -Force -Path $isoDir | Out-Null
+          $isoPath = Join-Path $isoDir 'eval.iso'
+          $coverage = Join-Path $env:REPORT_DIR 'real-image-coverage.json'
+
+          function Write-Coverage([string]$Status, [string]$Reason) {
+            $obj = @{
+              suite = 'real-image-coverage'
+              status = $Status
+              reason = $Reason
+              label = 'real-eval-iso'
+            }
+            $text = $obj | ConvertTo-Json -Depth 4
+            [System.IO.File]::WriteAllText($coverage, $text, (New-Object System.Text.UTF8Encoding($false)))
+          }
+
+          function Write-Summary([string]$Text) {
+            if ($env:GITHUB_STEP_SUMMARY) {
+              Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value $Text
+            }
+          }
+
+          function Set-CoverageSkipped([string]$Message) {
+            Write-Output "::warning::$Message"
+            Write-Summary "## Real-image coverage: SKIPPED"
+            Write-Summary ""
+            Write-Summary $Message
+            Write-Coverage 'skipped' $Message
+            "REAL_IMAGE_COVERAGE=skipped" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          }
+
+          function Get-FastSha256Upper([string]$FilePath) {
+            $sha = [System.Security.Cryptography.SHA256]::Create()
+            $stream = [System.IO.File]::Open($FilePath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+            try {
+              $buf = New-Object byte[] (4 * 1024 * 1024)
+              while (($read = $stream.Read($buf, 0, $buf.Length)) -gt 0) {
+                [void]$sha.TransformBlock($buf, 0, $read, $null, 0)
+              }
+              [void]$sha.TransformFinalBlock($buf, 0, 0)
+              return ([System.BitConverter]::ToString($sha.Hash).Replace('-', '').ToUpperInvariant())
+            }
+            finally {
+              $stream.Dispose()
+              $sha.Dispose()
+            }
+          }
+
+          $drive = Get-PSDrive -Name ([IO.Path]::GetPathRoot($isoDir).Substring(0, 1))
+          $freeGb = [math]::Round($drive.Free / 1GB, 1)
+          Write-Output "Free space on $($drive.Name): $freeGb GB"
+          if ($drive.Free -lt 35GB) {
+            Set-CoverageSkipped "Eval ISO download unavailable: only $freeGb GB free, need at least 35 GB. Real-image coverage SKIPPED."
+            exit 0
+          }
+
+          $final = & curl.exe --fail --silent --show-error --head --location --proto '=https' --proto-redir '=https' --connect-timeout 30 --max-time 60 --output NUL --write-out '%{url_effective}' $env:EVAL_ISO_URL
+          if ($LASTEXITCODE -ne 0) {
+            Set-CoverageSkipped "Eval ISO download unavailable: fwlink request failed (curl exit $LASTEXITCODE). Real-image coverage SKIPPED."
+            exit 0
+          }
+          if ($final -notlike 'https://software-static.download.prss.microsoft.com/*') {
+            throw "Unexpected Microsoft redirect URL: $final"
+          }
+
+          & curl.exe --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --retry 5 --retry-delay 15 --retry-all-errors --continue-at - --connect-timeout 30 --output $isoPath $final
+          if ($LASTEXITCODE -ne 0) {
+            Remove-Item -LiteralPath $isoPath -Force -ErrorAction SilentlyContinue
+            Set-CoverageSkipped "Eval ISO download unavailable: download failed (curl exit $LASTEXITCODE). Real-image coverage SKIPPED."
+            exit 0
+          }
+
+          $actual = Get-FastSha256Upper $isoPath
+          if ($actual -ne $env:EVAL_ISO_SHA256) {
+            Remove-Item -LiteralPath $isoPath -Force -ErrorAction SilentlyContinue
+            throw "Eval ISO SHA-256 mismatch: expected $env:EVAL_ISO_SHA256 got $actual"
+          }
+          Write-Output "Eval ISO SHA-256 verified: $actual"
+
+          $mounted = $false
+          try {
+            $disk = Mount-DiskImage -ImagePath $isoPath -PassThru
+            $mounted = $true
+            $letter = ($disk | Get-Volume).DriveLetter
+            $wim = "$letter" + ':\sources\install.wim'
+            if (-not (Test-Path -LiteralPath $wim)) {
+              $wim = "$letter" + ':\sources\install.esd'
+            }
+            $images = @(Get-WindowsImage -ImagePath $wim)
+            $names = @($images | ForEach-Object { [string]$_.ImageName })
+            Write-Output ("Eval image names: " + ($names -join ' | '))
+            $chosen = @($images | Where-Object { [string]$_.ImageName -eq 'Windows 11 Enterprise Evaluation' })
+            if ($chosen.Count -eq 0) {
+              $chosen = @($images | Where-Object { ([string]$_.ImageName -like '*Enterprise*') -and ([string]$_.ImageName -like '*Evaluation*') })
+            }
+            if ($chosen.Count -eq 0) {
+              throw "No Enterprise Evaluation image found. Images: $($names -join ' | ')"
+            }
+            $edition = [string]$chosen[0].ImageName
+            Write-Output "Selected edition by name: $edition"
+            "INPUT_ISO=$isoPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            "EDITION_ARG=$edition" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            "REAL_IMAGE_COVERAGE=available" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            Write-Coverage 'pass' "Real eval ISO verified and edition selected by name: $edition"
+          }
+          finally {
+            if ($mounted) {
+              Dismount-DiskImage -ImagePath $isoPath | Out-Null
+            }
+          }
+
+      - name: Build with oscdimg against the real eval ISO (standard, -Edition, -TrimEditions, -DriversPath)
+        id: oscdimg_build
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.guard.outcome == 'success' && steps.adk.outcome == 'success' && steps.eval_iso.outcome == 'success' && env.REAL_IMAGE_COVERAGE == 'available' }}
+        shell: powershell
+        run: |
+          if (-not $env:INPUT_ISO -or -not (Test-Path -LiteralPath $env:INPUT_ISO)) {
+            throw 'Real eval ISO path is missing; refusing to fall back to the synthetic fixture'
+          }
+          if (-not $env:EDITION_ARG) {
+            throw 'Edition name was not read from the eval image'
+          }
+          & .\tests\ci\Test-WindowsOscdimgBuild.ps1 -RepoRoot (Get-Location).Path -InputIso $env:INPUT_ISO -Edition $env:EDITION_ARG -CaseLabel real-eval-iso -JsonOut "$env:REPORT_DIR\oscdimg.json"
+
+      - name: Generate per-build report and enforce no-image guard
+        id: windows-eval-report
+        if: always()
+        shell: powershell
+        env:
+          OUTCOME_GUARD: ${{ steps.guard.outcome }}
+          OUTCOME_ADK: ${{ steps.adk.outcome }}
+          OUTCOME_EVAL_ISO: ${{ steps.eval_iso.outcome }}
+          OUTCOME_OSCDIMG_BUILD: ${{ steps.oscdimg_build.outcome }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not $env:REPORT_DIR) {
+            $env:REPORT_DIR = Join-Path $env:RUNNER_TEMP 'qa-report-windows-eval'
+          }
+          New-Item -ItemType Directory -Force -Path "$env:REPORT_DIR" | Out-Null
+          $requiredSteps = [ordered]@{
+            'guard'         = $env:OUTCOME_GUARD
+            'adk'           = $env:OUTCOME_ADK
+            'eval_iso'      = $env:OUTCOME_EVAL_ISO
+            'oscdimg_build' = $env:OUTCOME_OSCDIMG_BUILD
+          }
+          $failedSteps = @()
+          foreach ($k in $requiredSteps.Keys) {
+            $v = $requiredSteps[$k]
+            if ($v -ne 'success') {
+              $failedSteps += "${k}=${v}"
+            }
+          }
+          $coveragePath = Join-Path $env:REPORT_DIR 'real-image-coverage.json'
+          $realSkipped = ($env:REAL_IMAGE_COVERAGE -eq 'skipped')
+          if ($realSkipped) {
+            $failedSteps = @($failedSteps | Where-Object { $_ -ne 'oscdimg_build=skipped' })
+            if (-not (Test-Path -LiteralPath $coveragePath)) {
+              $skipObj = @{
+                suite = 'real-image-coverage'
+                status = 'skipped'
+                reason = 'Real eval ISO was not available, so real-image oscdimg coverage was skipped'
+                label = 'real-eval-iso'
+              }
+              $skipText = $skipObj | ConvertTo-Json -Depth 4
+              [System.IO.File]::WriteAllText($coveragePath, $skipText, (New-Object System.Text.UTF8Encoding($false)))
+            }
+          }
+          $stepSummary = @{
+            suite  = 'windows-eval-steps'
+            status = if ($failedSteps.Count -gt 0) { 'fail' } elseif ($realSkipped) { 'skipped' } else { 'pass' }
+            reason = if ($failedSteps.Count -eq 0) { 'all required steps succeeded' } else { 'failed or skipped steps: ' + ($failedSteps -join ', ') }
+            steps  = $requiredSteps
+          }
+          $stepJson = $stepSummary | ConvertTo-Json -Depth 4
+          [System.IO.File]::WriteAllText("$env:REPORT_DIR\ci-steps.json", $stepJson, (New-Object System.Text.UTF8Encoding($false)))
+          python tests/ci/make-report.py `
+            --output-dir "$env:REPORT_DIR" `
+            --engine oscdimg `
+            --suite-json "$env:REPORT_DIR\ci-steps.json" `
+            --suite-json "$env:REPORT_DIR\guard.json" `
+            --suite-json "$env:REPORT_DIR\oscdimg.json" `
+            --suite-json "$env:REPORT_DIR\real-image-coverage.json"
+          $reportExit = $LASTEXITCODE
+          python tests/ci/check-no-windows-images.py --dir "$env:REPORT_DIR" --dir (Join-Path (Get-Location).Path "logs")
+          $guardExit = $LASTEXITCODE
+          if ($guardExit -ne 0) { exit $guardExit }
+          if ($realSkipped) {
+            Write-Output 'windows-eval-report: real-image coverage SKIPPED; overall status is not PASS'
+            if ($env:GITHUB_STEP_SUMMARY) {
+              Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value 'windows-eval-report: real-image coverage SKIPPED; overall status is not PASS'
+            }
+          }
+          if ($failedSteps.Count -gt 0 -or $reportExit -ne 0 -or $realSkipped) {
+            Write-Error ("windows-eval-report: FAIL (" + ($failedSteps -join ', ') + ")")
+            exit 1
+          }
+
+      - name: Clean up any temporary Windows images
+        if: always()
+        shell: powershell
+        run: |
+          $isoDir = Join-Path $env:RUNNER_TEMP 'iso-work'
+          if (Test-Path -LiteralPath $isoDir) {
+            Remove-Item -LiteralPath $isoDir -Recurse -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Upload eval QA report artifact (never images)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-ci-report-eval
+          path: |
+            ${{ runner.temp }}/qa-report-windows-eval
+            logs/wim-dump-*.json
+          retention-days: 14
