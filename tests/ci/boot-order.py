@@ -25,12 +25,15 @@ def qemu_storage_args(
     disk: str,
     install_iso: str,
     answer_iso: str | None = None,
+    install_format: str = "raw",
 ) -> list[str]:
     """Return QEMU arguments that boot the disk before the install CD."""
+    if install_format not in ("raw", "qcow2"):
+        raise ValueError("unsupported installation media format: " + install_format)
     args = [
         "-drive", f"file={disk},format=qcow2,if=none,id=disk0,file.locking=off",
         "-device", "ide-hd,drive=disk0,bus=ide.0,bootindex=0",
-        "-drive", f"file={install_iso},format=raw,if=none,id=installcd,readonly=on",
+        "-drive", f"file={install_iso},format={install_format},if=none,id=installcd,readonly=on",
         "-device", "ide-cd,drive=installcd,bus=ide.2,bootindex=1",
     ]
     if answer_iso:
@@ -107,9 +110,10 @@ def main() -> int:
     p.add_argument("--disk", required=True)
     p.add_argument("--install-iso", required=True)
     p.add_argument("--answer-iso", default="")
+    p.add_argument("--install-format", choices=["raw", "qcow2"], default="raw")
     args = ap.parse_args()
     if args.cmd == "args":
-        out = qemu_storage_args(args.disk, args.install_iso, args.answer_iso or None)
+        out = qemu_storage_args(args.disk, args.install_iso, args.answer_iso or None, args.install_format)
         sys.stdout.write("\0".join(out) + "\0")
     return 0
 

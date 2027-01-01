@@ -539,7 +539,33 @@ write_checksums() {
   log "Wrote ${CHECKSUMS_REL} ($(wc -l < "${out}" | tr -d ' ') files)"
 }
 
+# CI completion hooks are generated only in temporary VM test media.
+assert_no_ci_completion_hook() {
+  local f abs ci_marker_a ci_marker_b
+  ci_marker_a='WINMACOS_CI_ONLY_'
+  ci_marker_a="${ci_marker_a}COMPLETION_HOOK_V1"
+  ci_marker_b='WinMacOS-CI-'
+  ci_marker_b="${ci_marker_b}Completion"
+  while IFS= read -r f; do
+    [[ -n "$f" ]] || continue
+    abs="${KIT_ROOT}/$f"
+    case "$f" in
+      iso-overlay/*|assets/*|driver-app/*|scripts/*)
+          if grep -aqF -e "$ci_marker_a" -e "$ci_marker_b" -- "$abs"; then
+          die "CI-only completion hook found in release payload or builder: $f"
+        fi
+        ;;
+    esac
+    case "$(basename -- "$f")" in
+      "${ci_marker_b}.ps1"|ci-completion.py)
+        [[ "$f" == tests/ci/* ]] || die "CI-only completion file outside tests/ci: $f"
+        ;;
+    esac
+  done < <(list_kit_files "$KIT_ROOT")
+}
+
 build_zip() {
+  assert_no_ci_completion_hook
   command -v zip >/dev/null 2>&1 || die "zip is not installed (apt-get install zip)"
   STAGE="$(mktemp -d "${TMPDIR:-/tmp}/win11macos-package.XXXXXX")"
   OWNED_STAGE="$STAGE"

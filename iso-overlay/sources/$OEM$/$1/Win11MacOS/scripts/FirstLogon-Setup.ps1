@@ -84,58 +84,113 @@ function Write-WinMacOSEarlyFailureMarker {
     }
 }
 
-Import-Module (Join-Path $scriptsDir 'lib\Common.psm1') -Force
-# Do not reapply the kit after an uninstall. An explicit -Force run is the only way to reapply it.
-$uninstalledMarker = Join-Path $stateDir 'first-logon.uninstalled'
-if (Test-WinMacOSFirstLogonUninstalled -KitRoot $kitRoot) {
-    if ($Force) {
-        if (-not (Remove-WinMacOSSafeItem -Path $uninstalledMarker -Root @($kitRoot) -FileOnly -LogName 'first-logon.log' -ErrorAction Stop)) {
-            throw "Could not remove the uninstall marker: $uninstalledMarker"
+function Assert-WinMacOSFirstLogonCanContinue {
+    param(
+        [string]$Step = 'setup',
+        [switch]$KeepLock
+    )
+    $canContinue = [bool](Test-WinMacOSFirstLogonContinue -KitRoot $kitRoot -KeepLock:$KeepLock -ErrorAction Stop)
+    if (-not $canContinue) {
+        Write-Host "FirstLogon-Setup stopped before: $Step"
+        $stopCode = 0
+        # Do not abandon an OpenSSH installer that has not yet been verified.
+        if ((Test-Path variable:script:openSshProc) -and ($null -ne $script:openSshProc)) {
+            $pendingSsh = $script:openSshProc
+            $script:openSshProc = $null
+            try {
+                if (-not $pendingSsh.HasExited) {
+                    $pendingSsh.Kill()
+                    [void]$pendingSsh.WaitForExit(5000)
+                }
+                if (-not (Test-WinMacOSOpenSshHardened -KitRoot $kitRoot)) {
+                    Invoke-WinMacOSOpenSshContainment -KitRoot $kitRoot -LogName 'first-logon.log' -ErrorAction Stop
+                }
+            } catch {
+                Write-Host "Could not safely stop background OpenSSH setup: $($_.Exception.Message)"
+                $stopCode = 1
+            } finally {
+                try { $pendingSsh.Dispose() } catch {}
+            }
         }
-    } else {
-        Write-WinMacOSLog -Message 'The kit was uninstalled; FirstLogon-Setup will not reapply it (use -Force to reapply).' -LogName 'first-logon.log'
-        Unregister-WinMacOSFirstLogonResumeTask -LogName 'first-logon.log'
-        exit 0
+        Exit-WinMacOSFirstLogonMutex -All
+        exit $stopCode
     }
 }
 
-Initialize-WinMacOSDirectories
+Import-Module (Join-Path $scriptsDir 'lib\Common.psm1') -Force
+# Remove temporary winget tasks left behind if an earlier first-logon run was interrupted.
 try {
+    $removedWingetTasks = [int](Remove-WinMacOSLeftoverWingetTasks -ErrorAction Stop)
+    if ($removedWingetTasks -gt 0) {
+        Write-Host "Removed $removedWingetTasks leftover limited winget installation task(s)."
+    }
+} catch {
+    Write-Host "WARN: Could not remove leftover limited winget installation tasks: $($_.Exception.Message)"
+}
+
+# Do not reapply the kit after an uninstall. An explicit -Force run is the only way to reapply it.
+if (-not (Test-WinMacOSFirstLogonContinue -KitRoot $kitRoot -ClearForForce:$Force -ErrorAction Stop)) {
+    exit 0
+}
+
+if (-not (Initialize-WinMacOSFirstLogonDirectories -KitRoot $kitRoot -ErrorAction Stop)) { exit 0 }
+try {
+    Assert-WinMacOSFirstLogonCanContinue -Step 'securing kit scripts' -KeepLock
     Protect-WinMacOSScriptsDirectory -ErrorAction Stop
 } catch {
-    Write-WinMacOSLog -Message "Could not secure the kit scripts directory; stopping setup: $_" -Level 'ERROR' -LogName 'first-logon.log'
-    try {
-        Write-WinMacOSEarlyFailureMarker -Content "status=failed`nfailed-at=$((Get-Date).ToUniversalTime().ToString('o'))`nerror=ACL lock failed: $($_.Exception.Message)"
-    } catch {
-        Write-WinMacOSLog -Message "Could not record first-logon.failed safely: $($_.Exception.Message)" -Level 'ERROR' -LogName 'first-logon.log'
+    $aclError = $_
+    if (Test-WinMacOSFirstLogonUninstalled -KitRoot $kitRoot) {
+        Write-Host "FirstLogon-Setup stopped after the kit was uninstalled: $($aclError.Exception.Message)"
+    } else {
+        Write-WinMacOSLog -Message "Could not secure the kit scripts directory; stopping setup: $_" -Level 'ERROR' -LogName 'first-logon.log'
+        try {
+            Write-WinMacOSEarlyFailureMarker -Content "status=failed`nfailed-at=$((Get-Date).ToUniversalTime().ToString('o'))`nerror=ACL lock failed: $($_.Exception.Message)"
+        } catch {
+            Write-WinMacOSLog -Message "Could not record first-logon.failed safely: $($_.Exception.Message)" -Level 'ERROR' -LogName 'first-logon.log'
+        }
     }
-    throw
+    throw $aclError
+} finally {
+    Exit-WinMacOSFirstLogonMutex -All
 }
 try {
+    Assert-WinMacOSFirstLogonCanContinue -Step 'securing kit directories' -KeepLock
     Protect-WinMacOSKitAcl -LogName 'first-logon.log'
 } catch {
-    Write-WinMacOSLog -Message "Could not lock the kit directories; stopping setup: $_" -Level 'ERROR' -LogName 'first-logon.log'
-    try {
-        Write-WinMacOSEarlyFailureMarker -Content "status=failed`nfailed-at=$((Get-Date).ToUniversalTime().ToString('o'))`nerror=ACL lock failed: $($_.Exception.Message)"
-    } catch {
-        Write-WinMacOSLog -Message "Could not record first-logon.failed safely: $($_.Exception.Message)" -Level 'ERROR' -LogName 'first-logon.log'
+    $aclError = $_
+    if (Test-WinMacOSFirstLogonUninstalled -KitRoot $kitRoot) {
+        Write-Host "FirstLogon-Setup stopped after the kit was uninstalled: $($aclError.Exception.Message)"
+    } else {
+        Write-WinMacOSLog -Message "Could not lock the kit directories; stopping setup: $_" -Level 'ERROR' -LogName 'first-logon.log'
+        try {
+            Write-WinMacOSEarlyFailureMarker -Content "status=failed`nfailed-at=$((Get-Date).ToUniversalTime().ToString('o'))`nerror=ACL lock failed: $($_.Exception.Message)"
+        } catch {
+            Write-WinMacOSLog -Message "Could not record first-logon.failed safely: $($_.Exception.Message)" -Level 'ERROR' -LogName 'first-logon.log'
+        }
     }
-    throw
+    throw $aclError
+} finally {
+    Exit-WinMacOSFirstLogonMutex -All
 }
 
+Assert-WinMacOSFirstLogonCanContinue -Step 'starting first-logon' -KeepLock
 if ((Test-Path -LiteralPath $doneMarker) -and -not $Force) {
     Write-WinMacOSLog -Message 'FirstLogon-Setup already completed (use -Force to re-run).' -LogName 'first-logon.log'
+    Exit-WinMacOSFirstLogonMutex -All
     exit 0
 }
 
 $transcriptPath = Join-Path $kitRoot 'logs\first-logon-transcript.log'
 try { Start-Transcript -Path $transcriptPath -Append | Out-Null } catch {}
+Exit-WinMacOSFirstLogonMutex
 
 try {
+    Assert-WinMacOSFirstLogonCanContinue -Step 'recording first-logon state' -KeepLock
     if ((-not $Force) -and (Test-Path -LiteralPath $doneMarker)) {
         Write-WinMacOSLog -Message 'first-logon.done already exists; clearing resume state and exiting cleanly.' -LogName 'first-logon.log'
         if (Test-Path -LiteralPath $inProgressMarker) { Remove-Item -LiteralPath $inProgressMarker -Force -ErrorAction SilentlyContinue }
         Unregister-WinMacOSFirstLogonResumeTask -LogName 'first-logon.log'
+        Exit-WinMacOSFirstLogonMutex
         return
     }
 
@@ -171,15 +226,18 @@ try {
         targetUser     = [string]$env:USERNAME
     } | ConvertTo-Json -Compress
     Write-WinMacOSAtomicText -Path $inProgressMarker -Content $inProgressJson -ErrorAction Stop
+    Assert-WinMacOSFirstLogonCanContinue -Step 'registering the FirstLogon resume task'
     try {
         Register-WinMacOSFirstLogonResumeTask -KitRoot $kitRoot -TargetUser ([string]$env:USERNAME) -LogName 'first-logon.log' -ErrorAction Stop
     } catch {
         Write-WinMacOSLog -Message ("Could not register FirstLogon resume task (continuing): $($_.Exception.Message)") -Level 'WARN' -LogName 'first-logon.log'
     }
+    Exit-WinMacOSFirstLogonMutex
 
     Write-WinMacOSLog -Message ("=== Win11 macOS-Edition FirstLogon-Setup starting (attempt $resumeAttempt/$maxResumeAttempts) ===") -LogName 'first-logon.log'
     $kitConfig = Get-KitConfig
 
+    Assert-WinMacOSFirstLogonCanContinue -Step 'machine staging'
     # 1. OEM-key resilient staging fallback (SetupComplete.cmd may be skipped on OEM keys)
     if (-not (Test-Path -LiteralPath $stagedFlag)) {
         Write-WinMacOSLog -Message 'staged.flag absent; running machine-level safe debloat fallback.' -LogName 'first-logon.log'
@@ -187,6 +245,7 @@ try {
         Write-WinMacOSAtomicText -Path $stagedFlag -Content "staged-by-firstlogon=$((Get-Date).ToUniversalTime().ToString('o'))" -ErrorAction Stop
     }
 
+    Assert-WinMacOSFirstLogonCanContinue -Step 'waiting for winget'
     # 2. Wait for winget (up to 30 retries x 10s)
     $wingetReady = $false
     for ($i = 1; $i -le 30; $i++) {
@@ -222,6 +281,7 @@ try {
     }
 
     if ($wingetReady) {
+        Assert-WinMacOSFirstLogonCanContinue -Step 'App Installer upgrade'
         # Upgrade outdated inbox App Installer (< 1.10, e.g. v1.6.10121 on Win11 Eval ISO)
         # whose rotated CDN certificate pin fails every install with 0x8A15005E (APPINSTALLER_CLI_ERROR_PINNED_CERTIFICATE_MISMATCH).
         try {
@@ -356,9 +416,11 @@ try {
             Write-WinMacOSLog -Message "Could not check/update App Installer version: $_" -Level 'WARN' -LogName 'first-logon.log'
         }
 
+        Assert-WinMacOSFirstLogonCanContinue -Step 'runtime installation'
         # Agent-ready runtimes first
         $runtimePackages = @(Get-WinMacOSPinnedPackages -Group Runtime)
         foreach ($pkg in $runtimePackages) {
+            Assert-WinMacOSFirstLogonCanContinue -Step 'installing an application'
             try {
                 $res = Install-PinnedWingetPackage -PackageId $pkg -LogName 'first-logon.log'
                 if ($null -eq $res) { throw "Install-PinnedWingetPackage returned null for $pkg" }
@@ -396,9 +458,11 @@ try {
         Update-SessionPath | Out-Null
         Write-WinMacOSLog -Message 'Refreshed session PATH after runtime installs.' -LogName 'first-logon.log'
 
+        Assert-WinMacOSFirstLogonCanContinue -Step 'desktop application installation'
         # Core macOS UX + final additions (all official pinned winget IDs)
         $uxPackages = @(Get-WinMacOSPinnedPackages -Group Desktop)
         foreach ($pkg in $uxPackages) {
+            Assert-WinMacOSFirstLogonCanContinue -Step 'installing an application'
             try {
                 $res = Install-PinnedWingetPackage -PackageId $pkg -LogName 'first-logon.log'
                 if ($res.InstalledNow) { $installedByKit.Add($pkg) }
@@ -472,6 +536,7 @@ try {
 
         Update-SessionPath | Out-Null
 
+        Assert-WinMacOSFirstLogonCanContinue -Step 'font installation'
         # Oh My Posh JetBrainsMono Nerd Font (clean fallback if offline)
         try {
             $ompCmd = Get-Command oh-my-posh -ErrorAction SilentlyContinue
@@ -486,6 +551,7 @@ try {
         Write-WinMacOSLog -Message 'winget unavailable after retries; continuing with local assets.' -Level 'WARN' -LogName 'first-logon.log'
     }
 
+    Assert-WinMacOSFirstLogonCanContinue -Step 'AltAppSwitcher installation'
     # 3. Install open-source AltAppSwitcher from pinned release (SHA-256 + Authenticode policy verified)
     $altAppDir = Join-Path $kitRoot 'tools\AltAppSwitcher'
     $altAppExe = Join-Path $altAppDir 'AltAppSwitcher.exe'
@@ -539,6 +605,7 @@ try {
         })
     }
 
+    Assert-WinMacOSFirstLogonCanContinue -Step 'Everything setup'
     # 4. Enable Everything background service and startup
     $pf86 = [Environment]::GetEnvironmentVariable('ProgramFiles(x86)')
     $everythingExe = @(
@@ -554,9 +621,11 @@ try {
         Write-WinMacOSLog -Message 'Everything.exe not found yet; skipping service setup.' -Level 'WARN' -LogName 'first-logon.log'
     }
 
+    Assert-WinMacOSFirstLogonCanContinue -Step 'user debloat'
     # 5. User-scope light debloat
     & (Join-Path $scriptsDir 'Invoke-LightDebloat.ps1') -Scope User
 
+    Assert-WinMacOSFirstLogonCanContinue -Step 'applying the theme'
     # 6. Apply macOS theme (critical step; snapshots state first, records installedByKit)
     try {
         $themeMode = if ($kitConfig.theme) { [string]$kitConfig.theme } else { 'dark' }
@@ -581,6 +650,7 @@ try {
         $criticalFailures.Add("Apply-MacOSTheme: $($_.Exception.Message)")
     }
 
+    Assert-WinMacOSFirstLogonCanContinue -Step 'Agent Control and OpenSSH'
     # 7. Agent OS Control + OpenSSH (opt-in via kit.json, default enabled)
     $agentEnabled = $true
     if ($null -ne $kitConfig.agentControl -and $null -ne $kitConfig.agentControl.enabled) {
@@ -627,14 +697,22 @@ try {
                 })
             }
         } else {
+            Assert-WinMacOSFirstLogonCanContinue -Step 'OpenSSH setup'
             $reconcileRegistered = $false
             $reconcileRegError = ''
+            Enter-WinMacOSFirstLogonMutex -ErrorAction Stop
             try {
+                if (Test-WinMacOSFirstLogonUninstalled -KitRoot $kitRoot) {
+                    throw 'The kit was uninstalled; OpenSSH reconcile task was not registered.'
+                }
                 Register-WinMacOSOpenSshReconcileTask -KitRoot $kitRoot -TargetUser ([string]$env:USERNAME) -LogName 'first-logon.log' -ErrorAction Stop
                 $reconcileRegistered = $true
             } catch {
                 $reconcileRegError = $_.Exception.Message
+            } finally {
+                Exit-WinMacOSFirstLogonMutex
             }
+            Assert-WinMacOSFirstLogonCanContinue -Step 'starting OpenSSH'
             if (-not $reconcileRegistered) {
                 # Never start an install that could finish in the background without a reconcile task.
                 $exposed = $true
@@ -712,6 +790,7 @@ try {
                 }
             }
         }
+        Assert-WinMacOSFirstLogonCanContinue -Step 'installing Agent Control'
         try {
             & (Join-Path $scriptsDir 'Install-AgentControl.ps1')
         } catch {
@@ -741,6 +820,7 @@ try {
         }
     }
 
+    Assert-WinMacOSFirstLogonCanContinue -Step 'hot corners initialization'
     # Prefer the agent virtual environment for hot corners when it now exists.
     # This preserves a user's decision to disable hot corners.
     if ($agentInstallFailed -or $agentMarkerExists) {
@@ -756,9 +836,11 @@ try {
         }
     }
 
+    Assert-WinMacOSFirstLogonCanContinue -Step 'securing scripts for shortcuts'
     # Secure scripts again immediately before creating the elevated uninstall shortcut.
     Protect-WinMacOSScriptsDirectory -ErrorAction Stop
 
+    Assert-WinMacOSFirstLogonCanContinue -Step 'creating shortcuts'
     # 8. Desktop & Start Menu shortcuts
     $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
     New-DesktopShortcut -Name 'Switch Theme Mode' -TargetPath $psExe `
@@ -777,6 +859,7 @@ try {
         -Arguments "-NoProfile -ExecutionPolicy Bypass -File `"$scriptsDir\Reset-AgentBrowserProfile.ps1`"" `
         -Description 'Wipe and recreate isolated agent browser profile' -StartMenuAlso
 
+    Assert-WinMacOSFirstLogonCanContinue -Step 'Python verification'
     # Record the Authenticode result for the machine-wide Python selected from HKLM.
     try {
         $pythonTrust = Get-WinMacOSMachinePython -LogName 'first-logon.log'
@@ -818,7 +901,7 @@ try {
     # Wait up to the bounded timeout for the background Enable-OpenSSH.ps1 process (non-critical
     # for theming, but containment on timeout/failure IS critical so port 22 is never left exposed).
     if ((Test-Path variable:openSshProc) -and $null -ne $openSshProc) {
-        $sshResult = 'pending (contained)'
+        $sshResult = 'pending (containment not yet performed)'
         $needsContainment = $true
         $sshFailureDetail = 'unknown'
         try {
@@ -826,6 +909,7 @@ try {
             if (-not $finished) {
                 # Kill ONLY the script PID; never TrustedInstaller or DISM.
                 try { $openSshProc.Kill() } catch {}
+                try { [void]$openSshProc.WaitForExit(5000) } catch {}
                 $sshFailureDetail = 'timed out after ' + $openSshTimeoutSec + 's'
                 Write-WinMacOSLog -Message ('Enable-OpenSSH.ps1 did not finish within ' + $openSshTimeoutSec + 's; killed script PID ' + $openSshProc.Id + ' and running containment.') -Level 'WARN' -LogName 'first-logon.log'
             } elseif ($openSshProc.ExitCode -eq 0) {
@@ -846,14 +930,66 @@ try {
             Write-WinMacOSLog -Message "Enable-OpenSSH.ps1 wait failed ($sshFailureDetail); running containment." -Level 'WARN' -LogName 'first-logon.log'
         } finally {
             try { $openSshProc.Dispose() } catch {}
+            $openSshProc = $null
         }
 
         if ($needsContainment) {
             try {
-                Invoke-WinMacOSOpenSshContainment -KitRoot $kitRoot -LogName 'first-logon.log' -ErrorAction Stop
-                Register-WinMacOSOpenSshReconcileTask -KitRoot $kitRoot -TargetUser $env:USERNAME -LogName 'first-logon.log' -ErrorAction Stop
-                $sshResult = 'pending (contained)'
-                Write-WinMacOSLog -Message "OpenSSH contained ($sshFailureDetail); reconcile task scheduled for next elevated boot/logon." -Level 'WARN' -LogName 'first-logon.log'
+                # Serialize this containment with any Enable-OpenSSH or reconcile instance.
+                $firstLogonSshMutex = New-WinMacOSSecureMutex -Name 'Global\Win11MacOS-OpenSSH' -ErrorAction Stop
+                $firstLogonSshHeld = $false
+                $firstLogonSshContained = $false
+                $firstLogonSshObserved = 'unknown'
+                try {
+                    try {
+                        $firstLogonSshHeld = $firstLogonSshMutex.WaitOne(5000)
+                    } catch {
+                        $sshCause = $_.Exception
+                        while ($null -ne $sshCause) {
+                            if ($sshCause -is [System.Threading.AbandonedMutexException]) { $firstLogonSshHeld = $true; break }
+                            $sshCause = $sshCause.InnerException
+                        }
+                        if (-not $firstLogonSshHeld) { throw }
+                    }
+                    if ($firstLogonSshHeld) {
+                        Invoke-WinMacOSOpenSshContainment -KitRoot $kitRoot -LogName 'first-logon.log' -ErrorAction Stop
+                        $firstLogonSshContained = $true
+                    } else {
+                        try {
+                            $firstLogonSshObserved = [string](Get-WinMacOSOpenSshObservedState -KitRoot $kitRoot -ErrorAction Stop)
+                        } catch {
+                            $firstLogonSshObserved = 'unknown'
+                        }
+                        Write-WinMacOSLog -Message "Another OpenSSH instance owns the mutex; no containment was performed by FirstLogon. Observed OpenSSH state: $firstLogonSshObserved." -Level 'WARN' -LogName 'first-logon.log'
+                    }
+                } finally {
+                    try {
+                        if ($firstLogonSshHeld) { $firstLogonSshMutex.ReleaseMutex() }
+                    } finally {
+                        $firstLogonSshMutex.Dispose()
+                    }
+                }
+                Assert-WinMacOSFirstLogonCanContinue -Step 'registering OpenSSH reconcile after containment' -KeepLock
+                try {
+                    Register-WinMacOSOpenSshReconcileTask -KitRoot $kitRoot -TargetUser $env:USERNAME -LogName 'first-logon.log' -ErrorAction Stop
+                } finally {
+                    Exit-WinMacOSFirstLogonMutex
+                }
+                if ($firstLogonSshContained) {
+                    $sshResult = 'pending (contained)'
+                    Write-WinMacOSLog -Message "OpenSSH contained ($sshFailureDetail); reconcile task scheduled for next elevated boot/logon." -Level 'WARN' -LogName 'first-logon.log'
+                } elseif ($firstLogonSshObserved -eq 'hardened') {
+                    $sshResult = 'PASS (already hardened by another instance; no containment performed)'
+                    Write-WinMacOSLog -Message "OpenSSH is already hardened ($sshFailureDetail); no containment was performed by FirstLogon." -LogName 'first-logon.log'
+                } elseif ($firstLogonSshObserved -in @('absent', 'disabled')) {
+                    $sshResult = "pending ($firstLogonSshObserved; no containment performed)"
+                    Write-WinMacOSLog -Message "OpenSSH observed state is $firstLogonSshObserved ($sshFailureDetail); no containment was performed by FirstLogon. Reconcile task scheduled for next elevated boot/logon." -Level 'WARN' -LogName 'first-logon.log'
+                } else {
+                    $sshFailure = "FAIL: OpenSSH state is $firstLogonSshObserved and is not hardened ($sshFailureDetail); another OpenSSH instance holds the mutex and no containment was performed. Reconcile task scheduled for next elevated boot/logon."
+                    $sshResult = "FAIL (OpenSSH $firstLogonSshObserved; containment not performed)"
+                    Write-WinMacOSLog -Message $sshFailure -Level 'ERROR' -LogName 'first-logon.log'
+                    Add-WinMacOSCriticalFailure -Reason $sshFailure
+                }
             } catch {
                 $containErr = "OpenSSH containment failed ($sshFailureDetail): $($_.Exception.Message)"
                 Write-WinMacOSLog -Message $containErr -Level 'ERROR' -LogName 'first-logon.log'
@@ -876,6 +1012,7 @@ try {
         }
     }
 
+    Assert-WinMacOSFirstLogonCanContinue -Step 'writing the Trust Report'
     # Record actual cursor verification results and write the Trust Report.
     # Apply-MacOSTheme.ps1 runs in this same PowerShell process.
     $cursorRecords = @()
@@ -969,6 +1106,50 @@ try {
         }
     }
 
+    Assert-WinMacOSFirstLogonCanContinue -Step 'recording Agent Control diagnostics'
+    # Capture Agent Control task and listener state for offline VM log collection.
+    $captureAgentDiagnostics = Microsoft.PowerShell.Utility\Get-Variable -Name agentEnabled -ValueOnly -ErrorAction SilentlyContinue
+    if ($captureAgentDiagnostics) {
+        try {
+            $agentDiag = New-Object System.Collections.Generic.List[string]
+            $agentDiag.Add("Captured UTC: $((Get-Date).ToUniversalTime().ToString('o'))")
+            foreach ($agentTaskName in @('Win11MacOS Agent Control', 'Win11MacOS Agent HUD')) {
+                try {
+                    $agentTask = Get-ScheduledTask -TaskName $agentTaskName -ErrorAction Stop
+                    $agentInfo = Get-ScheduledTaskInfo -TaskName $agentTaskName -ErrorAction Stop
+                    $agentDiag.Add("Task '$agentTaskName': state=$($agentTask.State); lastResult=$($agentInfo.LastTaskResult)")
+                } catch {
+                    $agentDiag.Add("Task '$agentTaskName': query failed: $($_.Exception.Message)")
+                }
+            }
+            try {
+                $agentPort = 8765
+                $agentConfigPath = [IO.Path]::Combine($kitRoot, 'agent-control', 'config.json')
+                if ([IO.File]::Exists($agentConfigPath)) {
+                    $agentConfig = [IO.File]::ReadAllText($agentConfigPath).TrimStart([char]0xFEFF) | ConvertFrom-Json -ErrorAction Stop
+                    if ($agentConfig.PSObject.Properties['port']) { $agentPort = [int]$agentConfig.port }
+                }
+                $agentListeners = @(Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | Where-Object { [int]$_.LocalPort -eq $agentPort })
+                if ($agentListeners.Count -eq 0) {
+                    $agentDiag.Add("Listener on port $($agentPort): none")
+                } else {
+                    foreach ($agentListener in $agentListeners) {
+                        $agentDiag.Add("Listener on port $($agentPort): $($agentListener.LocalAddress) pid=$($agentListener.OwningProcess)")
+                    }
+                }
+                $agentProcesses = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -and ($_.CommandLine -match 'agent_control' -or $_.CommandLine -match 'hud\.hud_app') })
+                $agentDiag.Add("Agent Control runner: interactive scheduled task (not a Windows service); matching processes=$($agentProcesses.Count)")
+            } catch {
+                $agentDiag.Add("Listener or process query failed: $($_.Exception.Message)")
+            }
+            Assert-WinMacOSNoReparsePoint -Path ([IO.Path]::Combine($kitRoot, 'logs', 'agent-diagnostics.log')) -ErrorAction Stop
+            Write-WinMacOSHandleRelativeText -Directory $kitRoot -CreateChildDirectory 'logs' -FileName 'agent-diagnostics.log' -Content (($agentDiag -join [Environment]::NewLine) + [Environment]::NewLine) -ErrorAction Stop | Out-Null
+        } catch {
+            Write-WinMacOSLog -Message "Could not write Agent Control diagnostics: $($_.Exception.Message)" -Level 'WARN' -LogName 'first-logon.log'
+        }
+    }
+
+    Assert-WinMacOSFirstLogonCanContinue -Step 'recording completion' -KeepLock
     if ((Test-Path variable:criticalFailures) -and $criticalFailures.Count -gt 0) {
         $failSummary = "status=failed`nfailed-at=$((Get-Date).ToUniversalTime().ToString('o'))`nreasons=" + ($criticalFailures -join '; ')
         Write-WinMacOSAtomicText -Path $failedMarker -Content $failSummary -ErrorAction Stop
@@ -985,8 +1166,21 @@ try {
     Unregister-WinMacOSFirstLogonResumeTask -LogName 'first-logon.log'
     Write-WinMacOSLog -Message '=== Win11 macOS-Edition FirstLogon-Setup completed ===' -LogName 'first-logon.log'
 } catch {
+    $failureRecord = $_
     $errDetail = ($_ | Out-String).Trim()
     $errStack = [string]$_.ScriptStackTrace
+    $recordFailure = $false
+    try {
+        Enter-WinMacOSFirstLogonMutex -ErrorAction Stop
+        $recordFailure = -not [bool](Test-WinMacOSFirstLogonUninstalled -KitRoot $kitRoot)
+    } catch {
+        $recordFailure = $false
+    }
+    if (-not $recordFailure) {
+        Write-Host "FirstLogon-Setup stopped; failure state was not written: $errDetail"
+        Exit-WinMacOSFirstLogonMutex -All
+        throw $failureRecord
+    }
     try {
         Write-WinMacOSLog -Message "FirstLogon-Setup terminated with unhandled exception: $errDetail | Stack: $errStack" -Level 'ERROR' -LogName 'first-logon.log'
     } catch {}
@@ -1000,4 +1194,5 @@ try {
     throw
 } finally {
     try { Stop-Transcript | Out-Null } catch {}
+    Exit-WinMacOSFirstLogonMutex -All
 }

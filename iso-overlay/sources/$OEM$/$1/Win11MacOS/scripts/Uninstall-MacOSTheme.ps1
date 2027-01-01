@@ -470,6 +470,7 @@ try {
 } catch {
     $script:firstLogonUninstallFailures = 1
     Write-WinMacOSLog -Message "Could not cancel FirstLogon resume: $($_.Exception.Message)" -Level 'ERROR' -LogName $logName
+    exit 1
 }
 
 # Run every delete in the user's profile in a non-elevated step before the elevated
@@ -808,6 +809,17 @@ try {
     Write-WinMacOSLog -Message "Could not restore original kit ACLs: $_" -Level 'ERROR' -LogName $logName
 }
 
+# Keep the gap between purge and rewriting the uninstall marker invisible to FirstLogon.
+$purgeLockHeld = $false
+if ($Purge -and $extrasRestoreFailures -eq 0) {
+    try {
+        Enter-WinMacOSFirstLogonMutex -ErrorAction Stop
+        $purgeLockHeld = $true
+    } catch {
+        $extrasRestoreFailures++
+        Write-WinMacOSLog -Message "Purge skipped: $($_.Exception.Message)" -Level 'ERROR' -LogName $logName
+    }
+}
 if ($Purge -and $extrasRestoreFailures -gt 0) {
     Write-WinMacOSLog -Message 'Backup purge skipped because some additional features could not be restored.' -Level 'WARN' -LogName $logName
 } elseif ($Purge) {
@@ -829,6 +841,7 @@ if ($Purge -and $extrasRestoreFailures -eq 0) {
         Write-WinMacOSLog -Message "Could not restore the uninstall marker after purge: $($_.Exception.Message)" -Level 'ERROR' -LogName $logName
     }
 }
+if ($purgeLockHeld) { Exit-WinMacOSFirstLogonMutex }
 if ($script:deferUserDeletes -and -not $script:limitedUserCleanupOk) {
     $extrasRestoreFailures++
 }

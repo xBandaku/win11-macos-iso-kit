@@ -47,7 +47,16 @@ function Check([bool]$Condition, [string]$Message) {
     defs = tmp_path / "definitions.json"
     defs.write_text(json.dumps(functions), encoding="utf-8")
     script = tmp_path / "harness.ps1"
-    script.write_text(harness + "\n" + body + "\n", encoding="utf-8")
+    guards = ""
+    if any(token in body for token in ("FirstLogon-Setup.ps1", "Assert-WinMacOSFirstLogonCanContinue", "Enter-WinMacOSFirstLogonMutex")):
+        import importlib.util
+        helper_path = Path(__file__).resolve().with_name("firstlogon_guards.py")
+        spec = importlib.util.spec_from_file_location("firstlogon_guards", helper_path)
+        helper = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(helper)
+        guard_loader = helper.guard_loader
+        guards = guard_loader()
+    script.write_text(chr(10).join([harness, guards, body, ""]), encoding="utf-8")
     output = tmp_path / "result.json"
     env = dict(os.environ, QA_DEFS=str(defs), QA_SCRIPTS=str(SCRIPTS),
                QA_TMP=str(tmp_path), QA_ROOT=str(ROOT), QA_RESULT=str(output),

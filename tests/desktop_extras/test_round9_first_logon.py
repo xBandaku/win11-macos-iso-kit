@@ -300,7 +300,7 @@ def test_acl_lock_failure_writes_first_logon_failed(tmp_path):
 function Protect-WinMacOSScriptsDirectory { throw 'scripts ACL refused' }
 function Protect-WinMacOSKitAcl { throw 'kit ACL refused' }
 Set-Content -LiteralPath $doneMarker -Value 'status=ok' -Encoding UTF8
-$section = Get-KitSection 'FirstLogon-Setup.ps1' 'try {' 'if ((Test-Path -LiteralPath $doneMarker) -and -not $Force)'
+$section = Get-KitSection 'FirstLogon-Setup.ps1' "try {`n    Assert-WinMacOSFirstLogonCanContinue -Step 'securing kit scripts' -KeepLock" "Assert-WinMacOSFirstLogonCanContinue -Step 'starting first-logon' -KeepLock"
 $threw = $false
 try { . ([scriptblock]::Create($section)) } catch { $threw = $true }
 Save-TestResult @{

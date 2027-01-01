@@ -111,6 +111,7 @@ jobs:
             --out-dir "$REPORT_DIR/vm-kit" \
             --json-out "$REPORT_DIR/vm-kit.json" \
             --engine "${{ matrix.engine }}" \
+            --ci-completion-shutdown \
             --label kit
           rm -f -- "$ISO_WORK/kit-std.iso" "$ISO_WORK/kit-std.iso.sha256"
 
@@ -170,6 +171,7 @@ jobs:
             --out-dir "$REPORT_DIR/vm-edition-drivers" \
             --json-out "$REPORT_DIR/vm-edition-drivers.json" \
             --engine "${{ matrix.engine }}" \
+            --ci-completion-shutdown \
             --label edition-drivers \
             --expect-driver "win11macos_qa_dummy.inf"
           rm -f -- "$ISO_WORK/kit-v12-ed-drv.iso" "$ISO_WORK/kit-v12-ed-drv.iso.sha256"
@@ -186,6 +188,7 @@ jobs:
             --out-dir "$REPORT_DIR/vm-trim" \
             --json-out "$REPORT_DIR/vm-trim.json" \
             --engine "${{ matrix.engine }}" \
+            --ci-completion-shutdown \
             --label trim-editions
           rm -f -- "$ISO_WORK/kit-v12-trim.iso" "$ISO_WORK/kit-v12-trim.iso.sha256"
 

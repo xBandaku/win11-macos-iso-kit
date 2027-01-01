@@ -28,6 +28,8 @@ TIMEOUT_SEC=4200
 DISK_SIZE="80G"
 BOOT_KEY_WINDOW_SEC=20
 ANSWER_ISO=""
+CI_COMPLETION=0
+GUEST_SHUTDOWN=0
 WORK=""
 SWTPM_PID=""
 QMP_EVENT_PID=""
@@ -48,6 +50,9 @@ Options:
   --expect-driver INF   Check Panther/setupact.log for this INF loaded from $WinPEDriver$
   --timeout SEC         Max install time in seconds (default: 4200)
   --answer-iso PATH     Optional second CD-ROM with autounattend.xml at its root (baseline only)
+  --ci-completion-shutdown
+                        CI only: create temporary test media that shuts down the guest
+                        when first logon writes a terminal marker
   -h, --help            Show this help
 EOF
 }
@@ -123,6 +128,7 @@ while [[ $# -gt 0 ]]; do
     --expect-driver) EXPECT_DRIVER="$2"; shift 2 ;;
     --timeout) TIMEOUT_SEC="$2"; shift 2 ;;
     --answer-iso) ANSWER_ISO="$2"; shift 2 ;;
+    --ci-completion-shutdown) CI_COMPLETION=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "ERROR: unknown argument: $1" >&2; usage >&2; exit 1 ;;
   esac
@@ -141,6 +147,21 @@ OVMF_SB_CODE="/usr/share/OVMF/OVMF_CODE_4M.secboot.fd"
 OVMF_SB_VARS="/usr/share/OVMF/OVMF_VARS_4M.ms.fd"
 [[ -f "${OVMF_SB_CODE}" && -f "${OVMF_SB_VARS}" ]] || { echo "ERROR: OVMF Secure Boot firmware/MS vars missing" >&2; exit 1; }
 cp -- "${OVMF_SB_VARS}" "${WORK}/OVMF_VARS.fd"
+
+GUEST_INSTALL_ISO="${ISO_PATH}"
+GUEST_INSTALL_FORMAT=raw
+GUEST_SECOND_CD="${ANSWER_ISO}"
+if [[ "${CI_COMPLETION}" -eq 1 ]]; then
+  if [[ "${LABEL}" == "baseline" || "${ENGINE}" == "stock" || -n "${ANSWER_ISO}" ]]; then
+    echo "ERROR: --ci-completion-shutdown is only for kit test images without another answer ISO" >&2
+    exit 1
+  fi
+  python3 "${SCRIPT_DIR}/ci-completion.py" --iso "${ISO_PATH}" --work "${WORK}"
+  GUEST_INSTALL_ISO="${WORK}/ci-install-overlay.qcow2"
+  GUEST_INSTALL_FORMAT=qcow2
+  GUEST_SECOND_CD="${WORK}/ci-completion.iso"
+  echo "[vm-install:${LABEL}] CI-only completion shutdown enabled on temporary test media; original ISO unchanged"
+fi
 
 DISK_QCOW2="${WORK}/win11.qcow2"
 qemu-img create -f qcow2 "${DISK_QCOW2}" "${DISK_SIZE}" >/dev/null
@@ -163,7 +184,7 @@ T0="$(date +%s)"
 # Do not also pass -boot order=dc: that puts the CD ahead of the disk, so the
 # reboot after Setup's first pass returns to the installation media.
 STORAGE_ARGS=()
-mapfile -d '' STORAGE_ARGS < <(python3 "${SCRIPT_DIR}/boot-order.py" args --disk "${DISK_QCOW2}" --install-iso "${ISO_PATH}" ${ANSWER_ISO:+--answer-iso "${ANSWER_ISO}"})
+mapfile -d '' STORAGE_ARGS < <(python3 "${SCRIPT_DIR}/boot-order.py" args --disk "${DISK_QCOW2}" --install-iso "${GUEST_INSTALL_ISO}" --install-format "${GUEST_INSTALL_FORMAT}" ${GUEST_SECOND_CD:+--answer-iso "${GUEST_SECOND_CD}"})
 if [[ -n "${ANSWER_ISO}" ]]; then
   echo "[vm-install:${LABEL}] Attaching test-only answer ISO as second CD-ROM (bootindex 2, never ejected): ${ANSWER_ISO}"
 fi
@@ -556,6 +577,17 @@ connect_live_nbd() {
       [[ "${log_live}" -eq 1 ]] && log_action "WARN: nbd-client connected ${dev} (ss=$(sudo blockdev --getss "${dev}" 2>/dev/null || echo ?), size=$(sudo blockdev --getsize64 "${dev}" 2>/dev/null || echo ?)) but reads failed; falling back to qemu-nbd --cache=none"
       disconnect_live_nbd "${dev}"
     else
+      if [[ "${NBD_CLIENT_DIAG_LOGGED:-0}" -eq 0 ]]; then
+        NBD_CLIENT_DIAG_LOGGED=1
+        local nbd_version nbd_kernel nbd_state
+        nbd_version="$(nbd-client -V 2>&1 | head -n 3 | tr '\n' ' ' || true)"
+        nbd_kernel="$(sudo dmesg 2>/dev/null | grep -i -E 'nbd|block nbd' | tail -n 8 | tr '\n' ' ' || true)"
+        nbd_state=""
+        if [[ -r "/sys/class/block/${dev##*/}/size" ]]; then
+          nbd_state="size_sectors=$(cat "/sys/class/block/${dev##*/}/size" 2>/dev/null || true)"
+        fi
+        log_action "nbd-client diagnostic: client=${nbd_version:-unknown}; device=${dev} ${nbd_state:-no sysfs size}; kernel=${nbd_kernel:-no NBD messages available}; falling back to qemu-nbd"
+      fi
       [[ "${log_live}" -eq 1 ]] && log_action "WARN: nbd-client direct connect to 127.0.0.1:${LIVE_NBD_PORT}/disk0 failed: ${err}; falling back to qemu-nbd --cache=none"
     fi
   fi
@@ -1142,7 +1174,7 @@ while kill -0 "${QEMU_PID}" 2>/dev/null; do
     LAST_KEEP_AWAKE=${NOW}
   fi
 
-  if [[ "${LIVE_POLL_STOPPED:-0}" -eq 0 ]] && (( NOW >= NEXT_EVIDENCE )); then
+  if [[ "${CI_COMPLETION}" -eq 0 && "${LIVE_POLL_STOPPED:-0}" -eq 0 ]] && (( NOW >= NEXT_EVIDENCE )); then
     if evidence_on_disk; then
       echo "[vm-install:${LABEL}] First-logon evidence found on disk; stopping VM"
       EVIDENCE_SEEN=1
@@ -1200,6 +1232,16 @@ if kill -0 "${QEMU_PID}" 2>/dev/null; then
     qmp quit || kill "${QEMU_PID}" 2>/dev/null
   else
     log_action "ACPI system_powerdown: guest shut down cleanly in ${ACPI_ELAPSED}s (SHUTDOWN events=${SHUTDOWN_EVENTS})"
+  fi
+fi
+
+if [[ "${CI_COMPLETION}" -eq 1 && "${TIMED_OUT}" -eq 0 && -z "${GUEST_CRASH}" && "${REBOOT_INTO_MEDIA}" -eq 0 ]]; then
+  sleep 1
+  if [[ -f "${QMP_EVENTS}" ]] && grep -q '^SHUTDOWN$' "${QMP_EVENTS}"; then
+    GUEST_SHUTDOWN=1
+    log_action "Guest shut itself down; reading first-logon markers offline for the CI verdict"
+  else
+    log_action "WARN: QEMU exited without a recorded guest shutdown; checking markers offline"
   fi
 fi
 
@@ -1266,9 +1308,24 @@ for part in "${NBD_DEV}p"*; do
       copy_tree "${MNT_DIR}/Windows/Panther/UnattendGC" "unattendgc-"
       copy_tree "${MNT_DIR}/Windows/Setup/Scripts" "setup-scripts-"
       copy_tree "${MNT_DIR}/Win11MacOS/logs" "kit-logs-"
+      # The limited Agent Control server writes its startup log to the user's profile.
+      if sudo test -d "$MNT_DIR/Users" && ! sudo test -L "$MNT_DIR/Users"; then
+        agent_log_index=0
+        while IFS= read -r -d '' agent_user_dir; do
+          agent_log="$agent_user_dir/AppData/Local/WinMacOS-Agent/audit/agent-server.log"
+          if sudo test -f "$agent_log"; then
+            agent_log_index=$((agent_log_index + 1))
+            copy_if "$agent_log" "agent-server-$agent_log_index.log" || true
+          fi
+        done < <(sudo find "$MNT_DIR/Users" -mindepth 1 -maxdepth 1 -type d -print0 2>/dev/null)
+      fi
       copy_tree "${MNT_DIR}/Win11MacOS/state" "kit-state-"
       copy_if "${MNT_DIR}/Windows/Temp/baseline-first-logon.marker" "baseline-first-logon.marker" || true
       copy_if "${MNT_DIR}/Win11MacOS/state/first-logon.done" "first-logon.done" || true
+      if [[ "${CI_COMPLETION}" -eq 1 ]]; then
+        copy_if "${MNT_DIR}/Win11MacOS/state/first-logon.failed" "first-logon.failed" || true
+        copy_if "${MNT_DIR}/WinMacOS-CI-Completion/completion.log" "ci-completion.log" || true
+      fi
       copy_if "${MNT_DIR}/Win11MacOS/logs/first-logon-transcript.log" "first-logon-transcript.log" || true
 
       [[ -f "${OUT_DIR}/logs/setupcomplete.log" ]] && SETUPCOMPLETE_OK=1
@@ -1297,6 +1354,14 @@ NBD_DEV=""
 
 VERDICT_JSON="${WORK}/verdict.json"
 VERDICT_RC=0
+CI_VERDICT_ARGS=()
+if [[ "${CI_COMPLETION}" -eq 1 ]]; then
+  CI_DONE=0
+  CI_FAILED=0
+  if [[ -f "${OUT_DIR}/logs/first-logon.done" || -f "${OUT_DIR}/logs/kit-state-first-logon.done" ]]; then CI_DONE=1; fi
+  if [[ -f "${OUT_DIR}/logs/first-logon.failed" || -f "${OUT_DIR}/logs/kit-state-first-logon.failed" ]]; then CI_FAILED=1; fi
+  CI_VERDICT_ARGS=(--require-completion-markers --completion-done "${CI_DONE}" --completion-failed "${CI_FAILED}")
+fi
 python3 "${SCRIPT_DIR}/vm-verdict.py" \
   --timed-out "${TIMED_OUT}" \
   --qemu-exit "${QEMU_EXIT}" \
@@ -1307,7 +1372,7 @@ python3 "${SCRIPT_DIR}/vm-verdict.py" \
   --reboot-into-media "${REBOOT_INTO_MEDIA}" \
   --oobe-stuck-page "${OOBE_STUCK_PAGE}" \
   --guest-crash "${GUEST_CRASH}" \
-  --json-out "${VERDICT_JSON}" >/dev/null || VERDICT_RC=$?
+  --json-out "${VERDICT_JSON}" ${CI_VERDICT_ARGS[@]+"${CI_VERDICT_ARGS[@]}"} >/dev/null || VERDICT_RC=$?
 
 mkdir -p -- "$(dirname -- "${JSON_OUT}")"
 python3 - "${JSON_OUT}" "${VERDICT_JSON}" "${LABEL}" "${ENGINE}" "${BOOT_OK}" "${SETUP_OK}" "${DURATION}" "${SHOTS_SAVED}" "${SETUPCOMPLETE_OK}" "${FIRSTLOGON_OK}" "${SETUPERR_LINES}" "${EXPECT_DRIVER}" "${DRIVER_EVIDENCE}" "${TIMED_OUT}" "${QEMU_EXIT}" "${EVIDENCE_SEEN}" "${DISK_SIZE}" "${DISK_PAGE_SEEN}" "${DISK_PAGE_ADVANCED}" "${DISK_PAGE_STUCK}" "${DISK_ATTEMPTS}" "${ANSWER_ISO}" "${INSTALL_CD_EJECTED}" "${GUEST_CRASH}" <<'PY'
@@ -1350,6 +1415,21 @@ with open(out, "w", encoding="utf-8") as f:
     json.dump(data, f, indent=2)
     f.write("\n")
 PY
+
+if [[ "${CI_COMPLETION}" -eq 1 ]]; then
+  python3 - "${JSON_OUT}" "${GUEST_SHUTDOWN}" <<'PY'
+import json, sys
+path = sys.argv[1]
+with open(path, encoding="utf-8") as f:
+    data = json.load(f)
+data["ci_completion_shutdown"] = True
+data["guest_initiated_shutdown"] = bool(int(sys.argv[2]))
+data["answer_file"] = "kit autounattend + temporary CI-only completion hook"
+with open(path, "w", encoding="utf-8") as f:
+    json.dump(data, f, indent=2)
+    f.write("\n")
+PY
+fi
 
 STATUS="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["status"])' "${JSON_OUT}")"
 echo "[vm-install:${LABEL}] Done in ${DURATION}s status=${STATUS} (boot_ok=${BOOT_OK}, setup_ok=${SETUP_OK}, timed_out=${TIMED_OUT}, setupcomplete=${SETUPCOMPLETE_OK}, first_logon=${FIRSTLOGON_OK}, shots=${SHOT}, driver_ev=${DRIVER_EVIDENCE})"

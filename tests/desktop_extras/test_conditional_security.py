@@ -467,7 +467,7 @@ Save-TestResult @{
 def test_elevation_detection_includes_administrators_system_and_unknown_state():
     text = (SCRIPTS / "Uninstall-AgentControl.ps1").read_text(encoding="utf-8")
     start = text.index("function Test-AgentUninstallElevated {")
-    end = text.index("$browserProfileLeft = $false", start)
+    end = text.index("if (Test-AgentUninstallElevated) {\n", start)
     block = text[start:end]
     assert "WindowsBuiltInRole]::Administrator" in block
     assert "'S-1-5-18'" in block

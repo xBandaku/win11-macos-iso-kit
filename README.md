@@ -747,6 +747,22 @@ C:\Win11MacOS\state\first-logon.uninstalled.
 FirstLogon-Setup.ps1 will not reapply the kit while that marker exists unless it is run
 explicitly with -Force.
 
+To reapply the kit on the same machine after an uninstall, an administrator must open an
+elevated PowerShell window and run:
+
+    powershell -ExecutionPolicy Bypass -File C:\Win11MacOS\scripts\FirstLogon-Setup.ps1 -Force
+
+Running FirstLogon-Setup.ps1 without -Force, or signing in again, will not reapply the kit.
+Uninstalling only Agent Control also stops any unfinished first-logon setup, including the
+theme, until an administrator runs the -Force command.
+
+The documented follow-up run of Uninstall-AgentControl.ps1 in a non-administrator PowerShell
+window skips the elevated FirstLogon cleanup and removes the per-user Agent Control data.
+
+FirstLogon-Setup.ps1 and both uninstallers share a named mutex for checking and changing
+first-logon state. If the mutex cannot be acquired within 30 seconds, the script stops with
+an error. FirstLogon-Setup.ps1 also checks the uninstall marker before each major step.
+
 Both are idempotent. The uninstaller restores the snapshotted taskbar, theme,
 wallpaper, cursors, icons, sounds, lock screen settings, and configs, and removes apps
 the kit installed. The result is the stock Windows 11 appearance.

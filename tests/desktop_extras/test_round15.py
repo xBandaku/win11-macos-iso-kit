@@ -13,6 +13,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from firstlogon_guards import guard_loader
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS = ROOT / "iso-overlay" / "sources" / "$OEM$" / "$1" / "Win11MacOS" / "scripts"
@@ -158,7 +159,7 @@ $presentAfter = $script:Tasks.ContainsKey('Win11MacOS FirstLogon Resume')
 
 def test_first_logon_resume_marker_and_max_attempts_fail_closed(tmp_path: Path):
     src = FIRST_LOGON.read_text(encoding="utf-8")
-    start = src.index("    if ((-not $Force) -and (Test-Path -LiteralPath $doneMarker)) {")
+    start = src.index("    Assert-WinMacOSFirstLogonCanContinue -Step 'recording first-logon state' -KeepLock")
     end = src.index("    $kitConfig = Get-KitConfig", start)
     resume_block = src[start:end]
 
@@ -179,8 +180,7 @@ function Write-WinMacOSAtomicText { param($Path, $Content) [IO.File]::WriteAllTe
 function Register-WinMacOSFirstLogonResumeTask { param($KitRoot, $TargetUser, $LogName) $script:RegCalls++ }
 function Unregister-WinMacOSFirstLogonResumeTask { param($LogName) $script:UnregCalls++ }
 
-function Invoke-ResumeBlock {
-""" + resume_block + r"""
+""" + guard_loader() + "\nfunction Invoke-ResumeBlock {\n" + resume_block + r"""
     return 'proceeded'
 }
 

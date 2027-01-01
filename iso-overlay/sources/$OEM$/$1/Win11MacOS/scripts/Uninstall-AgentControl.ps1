@@ -23,11 +23,29 @@ $script:agentRestoreFailures = 0
 Write-WinMacOSLog -Message '=== Uninstall-AgentControl starting ===' -LogName $logName
 
 # Cancel a pending FirstLogon resume before changing anything else.
-try {
-    $script:agentRestoreFailures += [int](Stop-WinMacOSFirstLogonResumeForUninstall -KitRoot $kitRoot -LogName $logName -ErrorAction Stop)
-} catch {
-    $script:agentRestoreFailures++
-    Write-WinMacOSLog -Message "Could not cancel FirstLogon resume: $($_.Exception.Message)" -Level 'ERROR' -LogName $logName
+function Test-AgentUninstallElevated {
+  $purgeElevated = $true
+  try {
+      $purgeIdentity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+      $purgePrincipal = New-Object System.Security.Principal.WindowsPrincipal($purgeIdentity)
+      $purgeElevated = $purgePrincipal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator) -or
+                       ($purgeIdentity.User.Value -eq 'S-1-5-18')
+  } catch {
+      # Unknown elevation state: do not delete inside the user's profile.
+      $purgeElevated = $true
+  }
+  return $purgeElevated
+}
+
+if (Test-AgentUninstallElevated) {
+    try {
+        $script:agentRestoreFailures += [int](Stop-WinMacOSFirstLogonResumeForUninstall -KitRoot $kitRoot -LogName $logName -ErrorAction Stop)
+    } catch {
+        Write-WinMacOSLog -Message "Could not cancel FirstLogon resume: $($_.Exception.Message)" -Level 'ERROR' -LogName $logName
+        exit 1
+    }
+} else {
+    Write-Host 'Not elevated: skipping FirstLogon resume cleanup; continuing with per-user cleanup.'
 }
 
 foreach ($tn in @('Win11MacOS Agent HUD', 'Win11MacOS Agent Control', 'Win11MacOS OpenSSH Reconcile')) {
@@ -109,20 +127,6 @@ if (Test-Path -LiteralPath $venvDir) {
 $cfgFile = Join-Path $agentRoot 'config.json'
 if (Test-Path -LiteralPath $cfgFile) {
     Remove-Item -LiteralPath $cfgFile -Force -ErrorAction SilentlyContinue
-}
-
-function Test-AgentUninstallElevated {
-  $purgeElevated = $true
-  try {
-      $purgeIdentity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
-      $purgePrincipal = New-Object System.Security.Principal.WindowsPrincipal($purgeIdentity)
-      $purgeElevated = $purgePrincipal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator) -or
-                       ($purgeIdentity.User.Value -eq 'S-1-5-18')
-  } catch {
-      # Unknown elevation state: do not delete inside the user's profile.
-      $purgeElevated = $true
-  }
-  return $purgeElevated
 }
 
 $browserProfileLeft = $false

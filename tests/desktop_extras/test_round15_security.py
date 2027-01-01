@@ -26,6 +26,8 @@ FUNCS = [
     "Assert-WinMacOSNotLink", "Assert-WinMacOSNoReparsePoint", "Get-WinMacOSReparseTag",
     "Write-WinMacOSHandleRelativeText", "Unregister-WinMacOSFirstLogonResumeTask",
     "Write-WinMacOSUninstalledMarker", "Stop-WinMacOSFirstLogonResumeForUninstall", "Test-WinMacOSFirstLogonUninstalled",
+    "New-WinMacOSSecureMutex", "Get-WinMacOSFirstLogonMutexState", "Enter-WinMacOSFirstLogonMutex", "Exit-WinMacOSFirstLogonMutex",
+    "Write-WinMacOSUninstalledNotice", "Test-WinMacOSFirstLogonContinue", "Initialize-WinMacOSFirstLogonDirectories",
 ]
 
 
@@ -55,7 +57,7 @@ def uninstall_block(name: str) -> str:
 
 def firstlogon_block() -> str:
     src = (SCRIPTS / "FirstLogon-Setup.ps1").read_text(encoding="utf-8")
-    block = between(src, "# Do not reapply the kit after an uninstall.", "\nInitialize-WinMacOSDirectories\n")
+    block = between(src, "# Do not reapply the kit after an uninstall.", "\nif (-not (Initialize-WinMacOSFirstLogonDirectories")
     assert src.index("Import-Module (Join-Path $scriptsDir") < src.index(block)
     return block
 
@@ -207,7 +209,7 @@ Save-TestResult
 def test_purge_restores_uninstall_marker(tmp_path):
     body = setup(tmp_path)
     theme = (SCRIPTS / "Uninstall-MacOSTheme.ps1").read_text(encoding="utf-8")
-    start = theme.index("if ($Purge -and $extrasRestoreFailures -gt 0) {")
+    start = theme.index("# Keep the gap between purge")
     end = theme.index("if ($script:deferUserDeletes -and -not $script:limitedUserCleanupOk) {", start)
     body += r"""
 $Purge = $true

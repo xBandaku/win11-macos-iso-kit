@@ -696,6 +696,76 @@ function Get-WinMacOSAgentEnableBlockReason {
     }
 }
 
+function Invoke-WinMacOSLimitedWingetInstall {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [ValidateSet('FilesCommunity.Files', 'MicaForEveryone.MicaForEveryone')]
+        [string]$PackageId,
+        [string]$LogName = 'first-logon.log'
+    )
+    $taskName = 'Win11MacOS Limited Winget Install ' + [guid]::NewGuid().ToString('N')
+    $registered = $false
+    try {
+        $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+        $principalCheck = New-Object System.Security.Principal.WindowsPrincipal($identity)
+        if ($identity.User.Value -eq 'S-1-5-18' -or
+            -not $principalCheck.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)) {
+            throw 'The current session cannot start a separate non-elevated user installation.'
+        }
+        $command = @'
+$ErrorActionPreference = 'Stop'
+try {
+    $id = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+    $principal = New-Object System.Security.Principal.WindowsPrincipal($id)
+    if ($principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)) { exit 1 }
+    $wg = [IO.Path]::Combine($env:LOCALAPPDATA, 'Microsoft', 'WindowsApps', 'winget.exe')
+    if (-not (Test-Path -LiteralPath $wg)) {
+        $found = Get-Command winget.exe -CommandType Application,ExternalScript -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (-not $found) { exit 1 }
+        $wg = $found.Source
+    }
+    & $wg install --id '__PACKAGE__' --exact --accept-package-agreements --accept-source-agreements --silent --disable-interactivity | Out-Null
+    exit $LASTEXITCODE
+} catch {
+    exit 1
+}
+'@
+        $command = $command.Replace('__PACKAGE__', $PackageId)
+        $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
+        $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        $action = New-ScheduledTaskAction -Execute $psExe -Argument "-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand $encoded" -ErrorAction Stop
+        $principal = New-ScheduledTaskPrincipal -UserId $identity.User.Value -LogonType Interactive -RunLevel Limited -ErrorAction Stop
+        $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 10) -ErrorAction Stop
+        Register-ScheduledTask -TaskName $taskName -TaskPath '\' -Action $action -Principal $principal -Settings $settings -ErrorAction Stop | Out-Null
+        $registered = $true
+        $startedAt = Get-Date
+        Start-ScheduledTask -TaskName $taskName -TaskPath '\' -ErrorAction Stop
+        $deadline = (Get-Date).AddMinutes(5)
+        while ((Get-Date) -lt $deadline) {
+            Start-Sleep -Seconds 1
+            $task = Get-ScheduledTask -TaskName $taskName -TaskPath '\' -ErrorAction SilentlyContinue
+            if ($null -eq $task) { throw 'The non-elevated installation task disappeared.' }
+            if ([string]$task.State -in @('Running', 'Queued')) { continue }
+            $info = Get-ScheduledTaskInfo -TaskName $taskName -TaskPath '\' -ErrorAction Stop
+            if ($info.LastRunTime -lt $startedAt.AddSeconds(-5)) { continue }
+            $raw = [long]$info.LastTaskResult
+            if ($raw -in @(267009, 267011, 267045)) { continue }
+            if ($raw -gt [int]::MaxValue) { $raw -= 4294967296 }
+            return [int]$raw
+        }
+        throw 'The non-elevated installation did not finish in time.'
+    } catch {
+        Write-WinMacOSLog -Message "Non-elevated winget installation for $PackageId failed: $($_.Exception.Message)" -Level 'WARN' -LogName $LogName
+        return -1
+    } finally {
+        if ($registered) {
+            Stop-ScheduledTask -TaskName $taskName -TaskPath '\' -ErrorAction SilentlyContinue
+            Unregister-ScheduledTask -TaskName $taskName -TaskPath '\' -Confirm:$false -ErrorAction SilentlyContinue
+        }
+    }
+}
+
 function Install-PinnedWingetPackage {
     [CmdletBinding()]
     param(
@@ -745,6 +815,22 @@ function Install-PinnedWingetPackage {
     Write-WinMacOSLog -Message "Installing pinned winget package: $PackageId" -LogName $LogName
     & winget install --id $PackageId --exact --accept-package-agreements --accept-source-agreements --silent --disable-interactivity | Out-Host
     $exitCode = $LASTEXITCODE
+    # 0x8A150110 = dependency installation failed; 0x8A15007D = administrator context prohibited.
+    # Windows App Runtime can be user-scoped, which an elevated winget process cannot update.
+    if ($PackageId -in @('FilesCommunity.Files', 'MicaForEveryone.MicaForEveryone') -and
+        ($exitCode -eq -1978334960 -or $exitCode -eq -1978335107)) {
+        Write-WinMacOSLog -Message "winget could not install $PackageId or its dependencies in the administrator context (exit=$exitCode); retrying as the current user without elevation." -Level 'WARN' -LogName $LogName
+        $limitedExit = Invoke-WinMacOSLimitedWingetInstall -PackageId $PackageId -LogName $LogName
+        if ($limitedExit -eq 0 -or $limitedExit -eq -1978335189) {
+            if (Test-WingetPackageInstalled -PackageId $PackageId) {
+                $exitCode = $limitedExit
+            } else {
+                Write-WinMacOSLog -Message "Non-elevated winget installation reported success, but $PackageId was not found." -Level 'WARN' -LogName $LogName
+            }
+        } else {
+            Write-WinMacOSLog -Message "Non-elevated winget retry for $PackageId failed (exit=$limitedExit)." -Level 'WARN' -LogName $LogName
+        }
+    }
     # -1978335189 (0x8A15002B) = already installed / no applicable update
     if ($exitCode -eq 0 -or $exitCode -eq -1978335189) {
         Write-WinMacOSLog -Message "Installed $PackageId (exit=$exitCode)" -LogName $LogName
@@ -2499,13 +2585,56 @@ function Write-WinMacOSTrustReport {
                 $previous = $null
                 if ($savedCurrent) { $previous = $records['current'] }
                 try {
-                    $pins = Get-WinMacOSDownloadPins
-                    $matched = @($pins.Values | Where-Object { [string]$_.url -ceq $fields.Source })
-                    if ($matched.Count -ne 1) { throw 'No unique download pin for this source' }
-                    $records['current'] = $isolated
-                    [void](Test-WinMacOSAuthenticodeSignature -Path $signaturePath -SignaturePolicy $fields.Policy -Pin $matched[0])
-                    $signatureCheckVal = [string]$isolated.SignatureCheck
-                    $signerVal = [string]$isolated.Signer
+                    $pythonSource = 'HKLM:\\SOFTWARE\\Python\\PythonCore\\3.12\\InstallPath'
+                    if ($fields.Source -ceq $pythonSource) {
+                        # Same explicit publisher policy that Get-WinMacOSMachinePython uses at install time.
+                        if ($fields.Policy -ne 'require-valid') {
+                            throw 'Machine-wide Python requires a valid Python Software Foundation signature'
+                        }
+                        $pythonLeaf = ($signaturePath -split '[\\/]')[-1]
+                        if ($pythonLeaf -notin @('python.exe', 'pythonw.exe')) {
+                            throw "Unexpected machine-wide Python file: $signaturePath"
+                        }
+                        if (-not (Test-WinMacOSSameTrustPath -Left $filePath -Right $signaturePath)) {
+                            throw 'Python signature path does not match the hash-checked file'
+                        }
+                        $records['current'] = $isolated
+                        $verification = Test-WinMacOSAuthenticodeSignature -Path $signaturePath -SignaturePolicy 'require-valid' -ExpectedSigner $script:WinMacOSPsfSubject
+                        if ($verification.Passed) {
+                            $signatureCheckVal = 'PASS'
+                            $signerVal = [string]$isolated.Signer
+                            if (-not $signerVal -or $signerVal -eq 'not checked') { $signerVal = [string]$verification.Signer }
+                        } else {
+                            $signatureCheckVal = "FAIL ($($verification.Reason))"
+                            $signerVal = 'not verified'
+                        }
+                    } else {
+                        $pins = Get-WinMacOSDownloadPins
+                        $matched = @($pins.Values | Where-Object { [string]$_.url -ceq $fields.Source })
+                        if ($matched.Count -gt 1) { throw 'Multiple download pins match this source' }
+                        if ($matched.Count -eq 1) {
+                            $records['current'] = $isolated
+                            [void](Test-WinMacOSAuthenticodeSignature -Path $signaturePath -SignaturePolicy $fields.Policy -Pin $matched[0])
+                            $signatureCheckVal = [string]$isolated.SignatureCheck
+                            $signerVal = [string]$isolated.Signer
+                        } elseif ($fields.Policy -eq 'hash-only') {
+                            $signatureCheckVal = 'not performed (explicit hash-only policy)'
+                        } elseif ($fields.Policy -eq 'require-valid') {
+                            # No download pin: check the signature, but do not claim publisher verification
+                            # when the kit defines no trusted publisher for this source.
+                            $observed = Get-AuthenticodeSignature -LiteralPath $signaturePath -ErrorAction Stop
+                            $observedStatus = if ($observed) { [string]$observed.Status } else { 'Unknown' }
+                            if ($observedStatus -ne 'Valid' -or $null -eq $observed.SignerCertificate) {
+                                $signatureCheckVal = "FAIL (Authenticode status is '$observedStatus' (expected Valid))"
+                                $signerVal = 'not verified'
+                            } else {
+                                $signatureCheckVal = 'NOT VERIFIED (valid signature; no expected publisher defined)'
+                                $signerVal = [string]$observed.SignerCertificate.Subject
+                            }
+                        } else {
+                            $signatureCheckVal = 'NOT VERIFIED (unknown signature policy)'
+                        }
+                    }
                 } catch {
                     $signatureCheckVal = "FAIL ($($_.Exception.Message))"
                     $signerVal = 'not verified'
@@ -4035,7 +4164,8 @@ function Unregister-WinMacOSFirstLogonResumeTask {
     [CmdletBinding()]
     param(
         [string]$LogName = 'first-logon.log',
-        [switch]$Stop
+        [switch]$Stop,
+        [switch]$ConsoleOnly
     )
     # Only uninstall passes -Stop; FirstLogon-Setup removes its own task when it finishes.
     $taskName = 'Win11MacOS FirstLogon Resume'
@@ -4051,7 +4181,11 @@ function Unregister-WinMacOSFirstLogonResumeTask {
                 }
             }
             Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction Stop
-            Write-WinMacOSLog -Message "Removed FirstLogon resume task '$taskName'." -LogName $LogName
+            if ($ConsoleOnly) {
+                Write-Host "Removed FirstLogon resume task '$taskName'."
+            } else {
+                Write-WinMacOSLog -Message "Removed FirstLogon resume task '$taskName'." -LogName $LogName
+            }
         }
         if ($Stop) {
             if (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue) {
@@ -4060,8 +4194,206 @@ function Unregister-WinMacOSFirstLogonResumeTask {
             if ($stopError) { throw "Could not stop task '$taskName': $stopError" }
         }
     } catch {
-        Write-WinMacOSLog -Message "Could not remove FirstLogon resume task '$taskName': $($_.Exception.Message)" -Level 'WARN' -LogName $LogName
+        if ($ConsoleOnly) {
+            Write-Host "Could not remove FirstLogon resume task '$taskName': $($_.Exception.Message)"
+        } else {
+            Write-WinMacOSLog -Message "Could not remove FirstLogon resume task '$taskName': $($_.Exception.Message)" -Level 'WARN' -LogName $LogName
+        }
         if ($Stop) { throw }
+    }
+}
+
+function New-WinMacOSSecureMutex {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [ValidateSet('Global\Win11MacOS-OpenSSH', 'Global\Win11MacOS-FirstLogon-Uninstall')]
+        [string]$Name
+    )
+    $mutex = $null
+    try {
+        # Windows ACLs do not exist on the non-Windows hosts used by local tests.
+        if ([System.Environment]::OSVersion.Platform -ne [System.PlatformID]::Win32NT) {
+            return (New-Object System.Threading.Mutex($false, $Name))
+        }
+        $desktop = $PSVersionTable.PSEdition -eq 'Desktop'
+        if (-not $desktop) {
+            Add-Type -AssemblyName System.Security.AccessControl -ErrorAction Stop
+            Add-Type -AssemblyName System.Threading.AccessControl -ErrorAction Stop
+        }
+        $allowed = @('S-1-5-18', 'S-1-5-32-544')
+        $security = New-Object System.Security.AccessControl.MutexSecurity
+        foreach ($sid in $allowed) {
+            $identity = New-Object System.Security.Principal.SecurityIdentifier($sid)
+            $rule = New-Object System.Security.AccessControl.MutexAccessRule(
+                $identity,
+                [System.Security.AccessControl.MutexRights]::FullControl,
+                [System.Security.AccessControl.AccessControlType]::Allow
+            )
+            $security.AddAccessRule($rule)
+        }
+        $securityType = [System.Security.AccessControl.MutexSecurity]
+        [bool]$createdNew = $false
+        if ($desktop) {
+            $types = [type[]]@([bool], [string], [bool].MakeByRefType(), $securityType)
+            $constructor = [System.Threading.Mutex].GetConstructor($types)
+            if ($null -eq $constructor) { throw 'The secured Mutex constructor is unavailable.' }
+            $arguments = New-Object object[] 4
+            $arguments[0] = $false
+            $arguments[1] = $Name
+            $arguments[2] = $false
+            $arguments[3] = $security.psobject.BaseObject
+            $mutex = $constructor.Invoke($arguments)
+        } else {
+            $mutex = [System.Threading.MutexAcl]::Create($false, $Name, [ref]$createdNew, $security)
+        }
+        if ($null -eq $mutex) { throw 'The secured mutex could not be created.' }
+
+        # Opening an existing named mutex keeps its existing ACL; reject any broader ACL.
+        if ($desktop) {
+            $actual = $mutex.GetAccessControl()
+        } else {
+            $actual = [System.Threading.ThreadingAclExtensions]::GetAccessControl($mutex)
+        }
+        $rules = @($actual.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))
+        if ($rules.Count -ne 2) { throw "The mutex $Name does not have the required access rules." }
+        foreach ($entry in $rules) {
+            if ([string]$entry.AccessControlType -ne 'Allow' -or
+                $allowed -notcontains $entry.IdentityReference.Value) {
+                throw "The mutex $Name grants access outside SYSTEM and Administrators."
+            }
+        }
+        $seen = @($rules | ForEach-Object { $_.IdentityReference.Value } | Select-Object -Unique)
+        if ($seen.Count -ne 2) { throw "The mutex $Name does not have the required access rules." }
+        return $mutex
+    } catch {
+        if ($null -ne $mutex) {
+            try { $mutex.Dispose() } catch {}
+        }
+        throw "Could not create the secured mutex $Name; stopping. $($_.Exception.Message)"
+    }
+}
+
+function Get-WinMacOSOpenSshObservedState {
+    [CmdletBinding()]
+    param([string]$KitRoot = 'C:\Win11MacOS')
+    try {
+        if ([bool](Test-WinMacOSOpenSshHardened -KitRoot $KitRoot -ErrorAction Stop)) {
+            return 'hardened'
+        }
+        if (-not [bool](Test-WinMacOSOpenSshExistingExposure -ErrorAction Stop)) {
+            return 'absent'
+        }
+        $services = @(Get-Service -ErrorAction Stop | Where-Object { $_.Name -eq 'sshd' })
+        foreach ($service in $services) {
+            if ([string]$service.Status -ne 'Stopped' -or [string]$service.StartType -ne 'Disabled') {
+                return 'exposed'
+            }
+        }
+        if (Get-Command Get-NetFirewallRule -ErrorAction SilentlyContinue) {
+            $rules = @(Invoke-WinMacOSOpenSshFirewallQuery -Command 'Get-NetFirewallRule' -ErrorAction Stop |
+                Where-Object { $_.Name -eq 'OpenSSH-Server-In-TCP' })
+            $rules += @(Get-WinMacOSOpenSshAdditionalFirewallRules -ErrorAction Stop)
+            foreach ($rule in $rules) {
+                if ($null -ne $rule -and [string]$rule.Enabled -ne 'False') {
+                    return 'exposed'
+                }
+            }
+        }
+        return 'disabled'
+    } catch {
+        return 'unknown'
+    }
+}
+
+function Remove-WinMacOSLeftoverWingetTasks {
+    [CmdletBinding()]
+    param()
+    $failures = New-Object System.Collections.Generic.List[string]
+    $removed = 0
+    $tasks = @(Get-ScheduledTask -TaskPath '\' -ErrorAction Stop)
+    foreach ($task in $tasks) {
+        if ($null -eq $task) { continue }
+        $name = [string]$task.TaskName
+        if ([string]$task.TaskPath -cne '\' -or
+            $name -cnotmatch '\AWin11MacOS Limited Winget Install [a-f0-9]{32}\z') {
+            continue
+        }
+        try {
+            if ([string]$task.State -in @('Running', 'Queued')) {
+                Stop-ScheduledTask -TaskName $name -TaskPath '\' -ErrorAction Stop
+            }
+            Unregister-ScheduledTask -TaskName $name -TaskPath '\' -Confirm:$false -ErrorAction Stop
+            $removed++
+        } catch {
+            $failures.Add("Could not remove leftover task '$name': $($_.Exception.Message)")
+        }
+    }
+    if ($failures.Count -gt 0) { throw ($failures -join '; ') }
+    return $removed
+}
+
+function Get-WinMacOSFirstLogonMutexState {
+    [CmdletBinding()]
+    param()
+    $domain = [AppDomain]::CurrentDomain
+    $lockState = $domain.GetData('Win11MacOS.FirstLogonMutex')
+    if ($null -eq $lockState) {
+        $lockState = New-Object PSObject -Property @{ Mutex = $null; Depth = 0 }
+        $domain.SetData('Win11MacOS.FirstLogonMutex', $lockState)
+    }
+    return $lockState
+}
+
+function Enter-WinMacOSFirstLogonMutex {
+    [CmdletBinding()]
+    param([ValidateRange(1, 300)][int]$TimeoutSeconds = 30)
+    $lockState = Get-WinMacOSFirstLogonMutexState
+    $mutex = $lockState.Mutex
+    try {
+        if ($null -eq $mutex) {
+            $mutex = New-WinMacOSSecureMutex -Name 'Global\Win11MacOS-FirstLogon-Uninstall' -ErrorAction Stop
+        }
+        if (-not $mutex.WaitOne([TimeSpan]::FromSeconds($TimeoutSeconds))) {
+            throw "Timed out after $TimeoutSeconds seconds waiting for the FirstLogon/uninstall mutex."
+        }
+        $lockState.Mutex = $mutex
+        $lockState.Depth = [int]$lockState.Depth + 1
+    } catch {
+        $message = $_.Exception.Message
+        $cause = $_.Exception
+        while ($null -ne $cause) {
+            if ($cause -is [System.Threading.AbandonedMutexException]) {
+                try { $mutex.ReleaseMutex() } catch {}
+                $message = 'The previous FirstLogon/uninstall process ended while holding the mutex.'
+                break
+            }
+            $cause = $cause.InnerException
+        }
+        if (($null -ne $mutex) -and ([int]$lockState.Depth -eq 0)) {
+            try { $mutex.Dispose() } catch {}
+            $lockState.Mutex = $null
+        }
+        throw "Could not acquire the FirstLogon/uninstall mutex; stopping. $message"
+    }
+}
+
+function Exit-WinMacOSFirstLogonMutex {
+    [CmdletBinding()]
+    param([switch]$All)
+    $lockState = [AppDomain]::CurrentDomain.GetData('Win11MacOS.FirstLogonMutex')
+    if ($null -eq $lockState) { return }
+    while ([int]$lockState.Depth -gt 0) {
+        try {
+            $lockState.Mutex.ReleaseMutex()
+        } finally {
+            $lockState.Depth = [int]$lockState.Depth - 1
+            if ([int]$lockState.Depth -eq 0) {
+                $lockState.Mutex.Dispose()
+                $lockState.Mutex = $null
+            }
+        }
+        if (-not $All) { break }
     }
 }
 
@@ -4083,26 +4415,31 @@ function Stop-WinMacOSFirstLogonResumeForUninstall {
         [string]$LogName = 'uninstall.log'
     )
     $failures = 0
+    Enter-WinMacOSFirstLogonMutex -ErrorAction Stop
     try {
-        Write-WinMacOSUninstalledMarker -KitRoot $KitRoot -ErrorAction Stop
-    } catch {
-        $failures++
-        Write-WinMacOSLog -Message "Could not record the uninstall marker: $($_.Exception.Message)" -Level 'ERROR' -LogName $LogName
-    }
-    try {
-        Unregister-WinMacOSFirstLogonResumeTask -Stop -LogName $LogName -ErrorAction Stop
-    } catch {
-        $failures++
-        Write-WinMacOSLog -Message "Could not stop and remove the FirstLogon resume task: $($_.Exception.Message)" -Level 'ERROR' -LogName $LogName
-    }
-    try {
-        $pending = Join-Path (Join-Path $KitRoot 'state') 'first-logon.in-progress'
-        if (-not (Remove-WinMacOSSafeItem -Path $pending -Root @($KitRoot) -FileOnly -LogName $LogName -ErrorAction Stop)) {
-            throw "Path still exists after deletion: $pending"
+        try {
+            Write-WinMacOSUninstalledMarker -KitRoot $KitRoot -ErrorAction Stop
+        } catch {
+            $failures++
+            Write-WinMacOSLog -Message "Could not record the uninstall marker: $($_.Exception.Message)" -Level 'ERROR' -LogName $LogName
         }
-    } catch {
-        $failures++
-        Write-WinMacOSLog -Message "Could not safely remove first-logon.in-progress: $($_.Exception.Message)" -Level 'ERROR' -LogName $LogName
+        try {
+            Unregister-WinMacOSFirstLogonResumeTask -Stop -LogName $LogName -ErrorAction Stop
+        } catch {
+            $failures++
+            Write-WinMacOSLog -Message "Could not stop and remove the FirstLogon resume task: $($_.Exception.Message)" -Level 'ERROR' -LogName $LogName
+        }
+        try {
+            $pending = Join-Path (Join-Path $KitRoot 'state') 'first-logon.in-progress'
+            if (-not (Remove-WinMacOSSafeItem -Path $pending -Root @($KitRoot) -FileOnly -LogName $LogName -ErrorAction Stop)) {
+                throw "Path still exists after deletion: $pending"
+            }
+        } catch {
+            $failures++
+            Write-WinMacOSLog -Message "Could not safely remove first-logon.in-progress: $($_.Exception.Message)" -Level 'ERROR' -LogName $LogName
+        }
+    } finally {
+        Exit-WinMacOSFirstLogonMutex
     }
     return $failures
 }
@@ -4123,6 +4460,56 @@ function Test-WinMacOSFirstLogonUninstalled {
         }
     }
     return $kitUninstalled
+}
+
+function Write-WinMacOSUninstalledNotice {
+    [CmdletBinding()]
+    param([Parameter(Mandatory = $true)][string]$KitRoot)
+    Write-Host 'The kit was uninstalled; FirstLogon-Setup will not reapply it (use -Force to reapply).'
+    Unregister-WinMacOSFirstLogonResumeTask -ConsoleOnly
+}
+
+function Test-WinMacOSFirstLogonContinue {
+    # Returns true when setup may continue. With -KeepLock the caller releases the mutex.
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][string]$KitRoot,
+        [switch]$KeepLock,
+        [switch]$ClearForForce
+    )
+    Enter-WinMacOSFirstLogonMutex -ErrorAction Stop
+    $retained = $false
+    try {
+        if (Test-WinMacOSFirstLogonUninstalled -KitRoot $KitRoot) {
+            if ($ClearForForce) {
+                $marker = Join-Path (Join-Path $KitRoot 'state') 'first-logon.uninstalled'
+                if (-not (Remove-WinMacOSSafeItem -Path $marker -Root @($KitRoot) -FileOnly -LogName 'first-logon.log' -ErrorAction Stop)) {
+                    throw "Could not remove the uninstall marker: $marker"
+                }
+            } else {
+                Write-WinMacOSUninstalledNotice -KitRoot $KitRoot
+                return $false
+            }
+        }
+        if ($KeepLock) { $retained = $true }
+        return $true
+    } finally {
+        if (-not $retained) { Exit-WinMacOSFirstLogonMutex }
+    }
+}
+
+function Initialize-WinMacOSFirstLogonDirectories {
+    [CmdletBinding()]
+    param([Parameter(Mandatory = $true)][string]$KitRoot)
+    if (Test-WinMacOSFirstLogonContinue -KitRoot $KitRoot -KeepLock -ErrorAction Stop) {
+        try {
+            Initialize-WinMacOSDirectories
+        } finally {
+            Exit-WinMacOSFirstLogonMutex
+        }
+        return $true
+    }
+    return $false
 }
 
 Export-ModuleMember -Function @(
@@ -4189,5 +4576,12 @@ Export-ModuleMember -Function @(
     'Unregister-WinMacOSFirstLogonResumeTask',
     'Stop-WinMacOSFirstLogonResumeForUninstall',
     'Write-WinMacOSUninstalledMarker',
-    'Test-WinMacOSFirstLogonUninstalled'
+    'Test-WinMacOSFirstLogonUninstalled',
+    'Enter-WinMacOSFirstLogonMutex',
+    'Exit-WinMacOSFirstLogonMutex',
+    'Test-WinMacOSFirstLogonContinue',
+    'Initialize-WinMacOSFirstLogonDirectories',
+    'New-WinMacOSSecureMutex',
+    'Get-WinMacOSOpenSshObservedState',
+    'Remove-WinMacOSLeftoverWingetTasks'
 )

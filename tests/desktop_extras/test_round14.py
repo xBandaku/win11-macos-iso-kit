@@ -186,6 +186,14 @@ def run(tmp_path: Path, body: str, scenario: str = "") -> dict:
     common = COMMON.read_text(encoding="utf-8")
     functions = "\n".join(extract_function(common, n) for n in COMMON_FUNCTIONS)
     script = PRELUDE + "\n" + functions + "\n" + body
+    if any(token in body for token in ("FirstLogon-Setup.ps1", "Assert-WinMacOSFirstLogonCanContinue", "Enter-WinMacOSFirstLogonMutex")):
+        import importlib.util
+        helper_path = Path(__file__).resolve().with_name("firstlogon_guards.py")
+        spec = importlib.util.spec_from_file_location("firstlogon_guards", helper_path)
+        helper = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(helper)
+        guard_loader = helper.guard_loader
+        script = guard_loader() + chr(10) + script
     path = tmp_path / "run.ps1"
     path.write_text(script, encoding="utf-8")
     env = dict(os.environ, R14_ROOT=str(tmp_path), R14_SCENARIO=scenario)
@@ -215,7 +223,7 @@ def run(tmp_path: Path, body: str, scenario: str = "") -> dict:
 )
 def test_firstlogon_starts_openssh_only_after_reconcile_registration(tmp_path, scenario, critical, starts):
     src = (SCRIPTS / "FirstLogon-Setup.ps1").read_text(encoding="utf-8")
-    block = between(src, "$reconcileRegistered = $false", "\n        try {\n            & (Join-Path $scriptsDir 'Install-AgentControl.ps1')")
+    block = between(src, "$reconcileRegistered = $false", "\n        Assert-WinMacOSFirstLogonCanContinue -Step 'installing Agent Control'")
     lines = block.rstrip().splitlines()
     assert lines[-1] == ' '*8 + '}' and lines[-2] == ' '*12 + '}'
     block = chr(10).join(lines[:-1])

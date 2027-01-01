@@ -117,3 +117,14 @@ def test_run_vm_install_uses_dedicated_qmp_event_socket() -> None:
     assert '-qmp "unix:${QMP_SOCK},server,nowait"' in script
     assert '-qmp "unix:${QMP_EVENTS_SOCK},server,nowait"' in script
     assert 'python3 - "${QMP_EVENTS_SOCK}" "${QMP_EVENTS}"' in script
+
+def test_boot_order_cli_ci_overlay_uses_qcow2() -> None:
+    for extra, expected in (([], "raw"), (["--install-format", "raw"], "raw"), (["--install-format", "qcow2"], "qcow2")):
+        proc = subprocess.run(
+            [sys.executable, str(CI / "boot-order.py"), "args", "--disk", "/d", "--install-iso", "/i", "--answer-iso", "/a"] + extra,
+            capture_output=True,
+            check=True,
+        )
+        parts = [p.decode() for p in proc.stdout.split(b"\0") if p]
+        assert f"file=/i,format={expected},if=none,id=installcd,readonly=on" in parts
+        assert "file=/a,format=raw,if=none,id=answercd,readonly=on" in parts

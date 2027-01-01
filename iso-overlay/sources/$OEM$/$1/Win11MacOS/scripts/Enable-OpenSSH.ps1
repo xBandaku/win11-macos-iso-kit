@@ -8,6 +8,7 @@
 [CmdletBinding()]
 param(
     [switch]$Reconcile,
+    [switch]$ReconcileInstanceChild,
     [string]$TargetUser = '',
     [int]$TimeoutSec = 180
 )
@@ -23,6 +24,127 @@ Initialize-WinMacOSDirectories
 $logName = 'openssh.log'
 $capName = 'OpenSSH.Server~~~~0.0.1.0'
 
+# BEGIN OpenSSH instance mutex
+$script:OpenSshInstanceMutex = $null
+
+function Exit-OpenSshInstanceMutex {
+    $held = $script:OpenSshInstanceMutex
+    $script:OpenSshInstanceMutex = $null
+    if ($null -ne $held) {
+        try { $held.ReleaseMutex() } finally { $held.Dispose() }
+    }
+}
+
+function Enter-OpenSshInstanceMutex {
+    param([int]$WaitMilliseconds = 0)
+    $candidate = $null
+    try {
+        $candidate = New-WinMacOSSecureMutex -Name 'Global\Win11MacOS-OpenSSH' -ErrorAction Stop
+        $abandoned = $false
+        try {
+            $acquired = $candidate.WaitOne($WaitMilliseconds)
+        } catch {
+            $cause = $_.Exception
+            while ($null -ne $cause) {
+                if ($cause -is [System.Threading.AbandonedMutexException]) { $abandoned = $true; break }
+                $cause = $cause.InnerException
+            }
+            if (-not $abandoned) { throw }
+            $acquired = $true
+        }
+        if (-not $acquired) {
+            $candidate.Dispose()
+            return $false
+        }
+        $script:OpenSshInstanceMutex = $candidate
+        if ($abandoned) {
+            Write-WinMacOSLog -Message 'Previous OpenSSH instance ended without releasing its mutex; checking containment before continuing.' -Level 'WARN' -LogName $logName | Out-Null
+            if (-not (Test-WinMacOSOpenSshHardened -KitRoot $kitRoot) -and (Test-WinMacOSOpenSshExistingExposure -ErrorAction Stop)) {
+                Invoke-WinMacOSOpenSshContainment -KitRoot $kitRoot -LogName $logName -ErrorAction Stop | Out-Null
+            }
+        }
+        return $true
+    } catch {
+        if ($null -ne $candidate -and $null -eq $script:OpenSshInstanceMutex) { $candidate.Dispose() }
+        Exit-OpenSshInstanceMutex
+        throw
+    }
+}
+
+function Stop-OpenSshInstanceForBusyMutex {
+    param([switch]$FailClosed, [string]$Detail = '')
+    if ($FailClosed) {
+        Write-Host "Could not acquire the OpenSSH mutex; OpenSSH setup will not run. $Detail"
+        try {
+            Write-WinMacOSLog -Message "FAIL: Could not acquire the OpenSSH mutex: $Detail" -Level 'ERROR' -LogName $logName | Out-Null
+            if (-not (Test-WinMacOSOpenSshHardened -KitRoot $kitRoot) -and (Test-WinMacOSOpenSshExistingExposure -ErrorAction Stop)) {
+                Invoke-WinMacOSOpenSshContainment -KitRoot $kitRoot -LogName $logName -ErrorAction Stop | Out-Null
+            }
+        } catch {
+            Write-Host "OpenSSH containment failed: $($_.Exception.Message)"
+        }
+        exit 1
+    }
+    $observed = 'unknown'
+    try {
+        $observed = [string](Get-WinMacOSOpenSshObservedState -KitRoot $kitRoot -ErrorAction Stop)
+    } catch {
+        $observed = 'unknown'
+    }
+
+    if ($observed -in @('exposed', 'unknown')) {
+        # Give the active instance a bounded chance to finish, then contain under the mutex.
+        try {
+            $late = [bool](Enter-OpenSshInstanceMutex -WaitMilliseconds 5000)
+            if ($late) {
+                try {
+                    $observed = [string](Get-WinMacOSOpenSshObservedState -KitRoot $kitRoot -ErrorAction Stop)
+                    if ($observed -ne 'hardened' -and $observed -ne 'absent' -and $observed -ne 'disabled') {
+                        Invoke-WinMacOSOpenSshContainment -KitRoot $kitRoot -LogName $logName -ErrorAction Stop | Out-Null
+                        Write-Host 'OpenSSH contained after waiting for another instance to release its mutex.'
+                        Write-WinMacOSLog -Message 'OpenSSH contained after waiting for another instance to release its mutex.' -Level 'WARN' -LogName $logName | Out-Null
+                    } else {
+                        Write-Host "Other OpenSSH instance released the mutex; observed OpenSSH state: $observed. No containment was performed by this instance."
+                        Write-WinMacOSLog -Message "Other OpenSSH instance released the mutex; observed OpenSSH state: $observed. No containment was performed by this instance." -LogName $logName | Out-Null
+                    }
+                } finally {
+                    Exit-OpenSshInstanceMutex
+                }
+                if ($ReconcileInstanceChild) { exit 75 }
+                exit 0
+            }
+            $observed = [string](Get-WinMacOSOpenSshObservedState -KitRoot $kitRoot -ErrorAction Stop)
+        } catch {
+            $failure = "FAIL: OpenSSH containment could not be completed while another instance held or released the mutex. $($_.Exception.Message)"
+            Write-Host $failure
+            try { Write-WinMacOSLog -Message $failure -Level 'ERROR' -LogName $logName | Out-Null } catch {}
+            exit 1
+        }
+    }
+
+    if ($observed -in @('hardened', 'absent', 'disabled')) {
+        $message = "Another Enable-OpenSSH or reconcile instance is running; exiting without changing OpenSSH. Observed OpenSSH state: $observed. No containment was performed by this instance."
+        Write-Host $message
+        try { Write-WinMacOSLog -Message $message -LogName $logName | Out-Null } catch {}
+        if ($ReconcileInstanceChild) { exit 75 }
+        exit 0
+    }
+
+    $message = "FAIL: OpenSSH state is $observed and is not hardened; another Enable-OpenSSH or reconcile instance still holds the mutex. No containment was performed by this instance."
+    Write-Host $message
+    try { Write-WinMacOSLog -Message $message -Level 'ERROR' -LogName $logName | Out-Null } catch {}
+    exit 1
+}
+
+try {
+    $openSshMutexAcquired = [bool](Enter-OpenSshInstanceMutex)
+} catch {
+    Stop-OpenSshInstanceForBusyMutex -FailClosed -Detail $_.Exception.Message
+}
+if (-not $openSshMutexAcquired) { Stop-OpenSshInstanceForBusyMutex }
+# END OpenSSH instance mutex
+
+try {
 $openSshEnabled = $false
 $openSshConfigValid = $false
 $openSshConfigErr = ''
@@ -111,9 +233,26 @@ if ($Reconcile) {
         $childArgs += @('-TargetUser', $resolvedUser)
     }
 
+    # The child takes the same mutex before doing any work.
+    $childArgs += '-ReconcileInstanceChild'
+    Exit-OpenSshInstanceMutex
     $reconcileProc = Start-Process -FilePath $psExe -ArgumentList $childArgs -PassThru -WindowStyle Hidden -ErrorAction Stop
     try {
         $finished = $reconcileProc.WaitForExit($TimeoutSec * 1000)
+        if (-not $finished) {
+            try { $reconcileProc.Kill() } catch {}
+            try { [void]$reconcileProc.WaitForExit(5000) } catch {}
+        }
+        if ($finished -and $reconcileProc.ExitCode -eq 75) {
+            Stop-OpenSshInstanceForBusyMutex
+        }
+        try {
+            $openSshMutexAcquired = [bool](Enter-OpenSshInstanceMutex)
+        } catch {
+            Stop-OpenSshInstanceForBusyMutex -FailClosed -Detail $_.Exception.Message
+        }
+        if (-not $openSshMutexAcquired) { Stop-OpenSshInstanceForBusyMutex }
+
         if (-not $finished) {
             # Kill ONLY the script PID; never TrustedInstaller or DISM.
             try { $reconcileProc.Kill() } catch {}
@@ -328,3 +467,6 @@ if (-not (Test-WinMacOSOpenSshHardened -KitRoot $kitRoot)) {
 Unregister-WinMacOSOpenSshReconcileTask -LogName $logName
 
 Write-WinMacOSLog -Message '=== Enable-OpenSSH completed ===' -LogName $logName
+} finally {
+    Exit-OpenSshInstanceMutex
+}

@@ -78,6 +78,14 @@ def evidence_ok(result: dict) -> tuple[bool, list[str]]:
     return (not problems), problems
 
 
+def judge_completion(status: str, reasons: list[str], *, done: bool, failed: bool) -> tuple[str, list[str]]:
+    if failed or not done:
+        kept = [] if status != "fail" else list(reasons)
+        kept.append("first-logon.failed is present" if failed else "missing evidence: first-logon.done was not found offline")
+        return "fail", kept
+    return status, list(reasons)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Decide VM install pass/fail from collected evidence")
     ap.add_argument("--timed-out", type=int, default=0)
@@ -90,6 +98,9 @@ def main() -> int:
     ap.add_argument("--oobe-stuck-page", default="")
     ap.add_argument("--guest-crash", default="")
     ap.add_argument("--json-out", type=Path, default=None, help="Optional path to write the verdict JSON")
+    ap.add_argument("--require-completion-markers", action="store_true")
+    ap.add_argument("--completion-done", type=int, default=0)
+    ap.add_argument("--completion-failed", type=int, default=0)
     args = ap.parse_args()
 
     status, reasons = judge(
@@ -103,6 +114,8 @@ def main() -> int:
         oobe_stuck_page=(args.oobe_stuck_page or None),
         guest_crash=(args.guest_crash or None),
     )
+    if args.require_completion_markers:
+        status, reasons = judge_completion(status, reasons, done=bool(args.completion_done), failed=bool(args.completion_failed))
     payload = {"status": status, "reasons": reasons}
     if args.json_out:
         args.json_out.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
