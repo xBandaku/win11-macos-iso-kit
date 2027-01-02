@@ -32,7 +32,15 @@ if a[0] == "umount":
     if target == "dislocker":
         assert not (t / "state" / "mnt").exists(), "NTFS still mounted"
         assert not (s / "loop0" / "loop").exists(), "dislocker loop still attached"
-    (t / "state" / target).unlink()
+    (t / "state" / target).unlink(missing_ok=True)
+    lines = []
+    mnt = t / "work dir" / "mnt"
+    dl = t / "work dir" / "dislocker"
+    if (t / "state" / "mnt").exists():
+        lines.append("36 25 0:32 / " + str(mnt).replace(" ", "\\040") + " rw - fuse.ntfs root root\n")
+    if (t / "state" / "dislocker").exists():
+        lines.append("37 25 0:33 / " + str(dl).replace(" ", "\\040") + " rw - fuse.dislocker root root\n")
+    (t / "mountinfo").write_text("".join(lines))
 elif a[:2] == ["losetup", "-d"]:
     name = Path(a[2]).name
     if name == "loop0":
@@ -49,7 +57,7 @@ elif a[0] in ("nbd-client", "qemu-nbd") and ("-d" in a or "--disconnect" in a):
 """
 
 NBD_FUNCS = ["nbd_environment_allowed", "require_nbd_environment", "nbd_attached_loops",
-             "harness_unmount", "nbd_detach_loops", "umount_ntfs_ro", "nbd_check_clear",
+             "harness_is_mounted", "harness_unmount", "nbd_detach_loops", "umount_ntfs_ro", "nbd_check_clear",
              "disconnect_live_nbd", "connect_live_nbd"]
 
 
@@ -86,12 +94,15 @@ DISLOCKER_DIR="$T/work dir/dislocker"
 WORK="$T"
 DEV="$T/dev/nbd4"
 sleep() { :; }
-mountpoint() {
-  local target="$2"
-  if [[ "$target" == "$MNT_DIR" ]]; then [[ -e "$T/state/mnt" ]];
-  elif [[ "$target" == "$DISLOCKER_DIR" ]]; then [[ -e "$T/state/dislocker" ]];
-  else return 1; fi
+refresh_mountinfo() {
+  : > "$T/mountinfo"
+  if [[ -e "$T/state/mnt" ]]; then printf '36 25 0:32 / %s rw - fuse.ntfs root root
+' "${MNT_DIR// /\\040}" >> "$T/mountinfo"; fi
+  if [[ -e "$T/state/dislocker" ]]; then printf '37 25 0:33 / %s rw - fuse.dislocker root root
+' "${DISLOCKER_DIR// /\\040}" >> "$T/mountinfo"; fi
 }
+MOUNTINFO_FILE="$T/mountinfo"
+refresh_mountinfo
 sudo() { "$PYTHON" "$T/mock.py" "$@"; }
 """
 
@@ -117,7 +128,9 @@ def test_nbd_disconnect_releases_mounts_and_loops_first(tmp_path):
     ("mount", "mount="),
 ])
 def test_nbd_disconnect_reports_leftovers_and_refuses_reconnect(tmp_path, stuck, expected):
-    body = nbd_setup(tmp_path, stuck)
+    body = nbd_setup(tmp_path, stuck) + "".join(func(n) for n in ("record_owned_nbd", "nbd_owned_by_run", "forget_owned_nbd", "disconnect_owned_nbd"))
+    # The leftover attachment belongs to this run, so reconnect may disconnect it first.
+    (tmp_path / "owned-nbds").write_text(str(tmp_path / "dev" / "nbd4") + "\n")
     p = run(tmp_path, body + r"""
 if connect_live_nbd "$DEV"; then
   echo unexpected connection
@@ -136,7 +149,8 @@ echo refused
 def test_live_offset_devices_from_subshell_are_disconnected(tmp_path):
     names = ["nbd_environment_allowed", "require_nbd_environment", "live_nbd_offset_parts",
              "live_nbd_userspace_cleanup", "nbd_attached_loops", "harness_unmount",
-             "nbd_detach_loops", "umount_ntfs_ro"]
+             "nbd_detach_loops", "umount_ntfs_ro", "record_owned_nbd", "nbd_owned_by_run",
+             "forget_owned_nbd", "disconnect_owned_nbd"]
     body = "".join(func(n) for n in names) + r"""
 WORK="$T"
 NBD_SYSFS_ROOT="$T/empty"
@@ -147,8 +161,9 @@ live_nbd_dev_readable() { return 1; }
 live_nbd_gpt_offsets() { printf '1048576 4096\n2097152 4096\n'; }
 disconnect_live_nbd() {
   echo "$1" >> "$WORK/trace"
-  [[ "$1" != /dev/nbd2 ]]
+  return 0
 }
+nbd_check_clear() { [[ "$1" != /dev/nbd2 ]]; }
 mapfile -t parts < <(live_nbd_offset_parts /dev/nbd1)
 printf 'parts:%s\n' ${parts[0]} ${parts[1]}
 : > "$WORK/trace"
@@ -342,3 +357,70 @@ try {
     (custom / "leak.txt").write_text("shutdown /s", encoding="utf-8")
     out = check()
     assert "guard failed" in out and "shutdown command" in out, out
+
+OWN = ["record_owned_nbd", "nbd_owned_by_run", "forget_owned_nbd", "disconnect_owned_nbd"]
+
+
+def test_connect_does_not_disconnect_device_attached_by_another_job(tmp_path):
+    body = nbd_setup(tmp_path) + "".join(func(n) for n in OWN)
+    p = run(tmp_path, body + r"""
+if connect_live_nbd "$DEV"; then
+  echo unexpected connection
+  exit 9
+fi
+echo refused
+""")
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert "refused" in p.stdout
+    assert "not attached by this run" in p.stderr
+    calls = (tmp_path / "calls").read_text() if (tmp_path / "calls").exists() else ""
+    assert "--disconnect" not in calls
+    assert "nbd-client -d" not in calls
+    assert "losetup -d" not in calls
+    assert (tmp_path / "sys" / "nbd4" / "pid").exists()
+
+
+def test_owned_disconnect_only_touches_recorded_devices(tmp_path):
+    body = "".join(func(n) for n in OWN) + r"""
+WORK="$T"
+trace="$T/trace"
+disconnect_live_nbd() { echo "$1" >> "$trace"; }
+disconnect_owned_nbd /dev/nbd5
+printf '/dev/nbd6\n' >> "$WORK/owned-nbds"
+disconnect_owned_nbd /dev/nbd6
+disconnect_owned_nbd /dev/nbd6
+cat "$trace"
+"""
+    p = run(tmp_path, body)
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert p.stdout.splitlines() == ["/dev/nbd6"]
+
+
+def test_offline_path_never_globs_all_nbd_devices():
+    s = src()
+    assert "/dev/nbd[0-9]*" not in s
+    assert 'disconnect_live_nbd "${stale_nbd}"' not in s
+    assert s.count('if nbd_check_clear "${part_nbd}" >/dev/null; then') == 2
+    assert 'if disconnect_live_nbd "${part_nbd}"; then' not in s
+
+
+def test_exit_cleanup_skips_removal_while_mounted():
+    s = src()
+    start = s.index("for cleanup_dir in")
+    block = s[start:s.index('exit "$rc"', start)]
+    assert 'harness_is_mounted "${MNT_DIR}"' in block
+    assert 'harness_is_mounted "${DISLOCKER_DIR}"' in block
+    assert block.index("harness_is_mounted") < block.index("rm -rf")
+
+
+def test_setup_error_count_does_not_follow_symlinks(tmp_path):
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    outside = tmp_path / "outside.log"
+    outside.write_bytes(b"one\ntwo\nthree\n")
+    (logs / "windows-panther-setuperr.log").symlink_to(outside)
+    (logs / "setuperr.log").write_bytes(b"real\n")
+    (logs / "winpe-setuperr.log").symlink_to(outside)
+    p = run(tmp_path, func("count_setup_errors") + 'count_setup_errors "$T/logs"\n')
+    assert p.returncode == 0, p.stderr
+    assert p.stdout.strip() == "1"

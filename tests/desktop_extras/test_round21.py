@@ -119,9 +119,11 @@ def test_openssh_installed_at_setup_follows_default_hardening():
     enable = (SCRIPTS / "Enable-OpenSSH.ps1").read_text(encoding="utf-8")
     common = (SCRIPTS / "lib" / "Common.psm1").read_text(encoding="utf-8")
     uninstall = (SCRIPTS / "Uninstall-AgentControl.ps1").read_text(encoding="utf-8")
-    assert not (SCRIPTS / "Start-OpenSSHCapabilityPrefetch.ps1").exists()
-    for text in (setup, enable, common, uninstall):
-        assert "prefetch" not in text.lower()
+    prefetch = (SCRIPTS / "Start-OpenSSHCapabilityPrefetch.ps1").read_text(encoding="utf-8")
+    assert "Start-OpenSSHCapabilityPrefetch.ps1" in setup
+    assert "Add-WindowsCapability" in prefetch
+    assert "prefetch from SetupComplete" in enable
+    assert "Start-OpenSSHCapabilityPrefetch.ps1" in uninstall
     install = enable.index("Add-WindowsCapability -Online -Name $capName | Out-Null")
     contain = enable.index("# Step 3: IMMEDIATELY disable OpenSSH-Server-In-TCP")
     assert install < contain

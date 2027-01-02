@@ -362,12 +362,12 @@ def test_all_kit_mutexes_use_secure_creation():
             assert "New-Object System.Threading.Mutex" not in f.read_text(encoding="utf-8-sig"), f
     assert COMMON.read_text().count("New-Object System.Threading.Mutex") == 1
     calls = []
-    for rel in ("Enable-OpenSSH.ps1", "FirstLogon-Setup.ps1", "lib/Common.psm1"):
+    for rel in ("Enable-OpenSSH.ps1", "FirstLogon-Setup.ps1", "lib/Common.psm1", "Start-OpenSSHCapabilityPrefetch.ps1"):
         calls += re.findall(r"New-WinMacOSSecureMutex -Name '([^']+)' -ErrorAction Stop",
                             (SCRIPTS / rel).read_text())
     assert sorted(calls) == sorted([
-        r"Global\Win11MacOS-OpenSSH", r"Global\Win11MacOS-OpenSSH",
-        r"Global\Win11MacOS-FirstLogon-Uninstall",
+        r"Global\Win11MacOS-OpenSSH", r"Global\Win11MacOS-OpenSSH", r"Global\Win11MacOS-OpenSSH",
+        r"Global\Win11MacOS-OpenSSH", r"Global\Win11MacOS-FirstLogon-Uninstall",
     ])
 
 

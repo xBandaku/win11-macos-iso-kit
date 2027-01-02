@@ -23,6 +23,9 @@ if not exist "%KIT_ROOT%\assets" (
 echo [%DATE% %TIME%] Running machine-level safe debloat (provisioned consumer packages only) >> "%LOG_FILE%"
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%KIT_ROOT%\scripts\Invoke-LightDebloat.ps1" -Scope Machine >> "%LOG_FILE%" 2>&1
 
+echo [%DATE% %TIME%] Starting OpenSSH capability prefetch in the background (does not enable sshd) >> "%LOG_FILE%"
+start "" /b powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%KIT_ROOT%\scripts\Start-OpenSSHCapabilityPrefetch.ps1" >> "%LOG_FILE%" 2>&1
+
 echo staged-at=%DATE% %TIME% > "%STATE_DIR%\staged.flag"
 echo [%DATE% %TIME%] SetupComplete.cmd finished cleanly (no reboot) >> "%LOG_FILE%"
 exit /b 0

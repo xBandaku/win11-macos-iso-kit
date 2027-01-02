@@ -213,7 +213,19 @@ if ($Reconcile) {
         exit 0
     }
 
+    # Contain immediately whenever hardening is not confirmed, before any servicing wait.
+    Invoke-WinMacOSOpenSshContainment -KitRoot $kitRoot -LogName $logName -ErrorAction Stop
+
     $capNow = Get-WindowsCapability -Online -Name $capName -ErrorAction SilentlyContinue
+    if (Test-WinMacOSOpenSshPrefetchMarker) {
+        # Contain an interrupted prefetch. Do not start hardening while servicing is still active.
+        [void](Invoke-WinMacOSOpenSshPrefetchRecovery -KitRoot $kitRoot -LogName $logName -WaitSec 180)
+        if ((Test-WinMacOSOpenSshPrefetchMarker) -or (Test-WinMacOSOpenSshServicingActive)) {
+            Invoke-WinMacOSOpenSshContainment -KitRoot $kitRoot -LogName $logName -ErrorAction Stop
+            Write-WinMacOSLog -Message 'Prefetch state or capability servicing is still active; OpenSSH left contained and the reconcile task kept.' -Level 'WARN' -LogName $logName
+            exit 1
+        }
+    }
     $svcNow = Get-Service -Name sshd -ErrorAction SilentlyContinue
     $fwNow = Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue
     $additionalNow = @(Get-WinMacOSOpenSshAdditionalFirewallRules -ErrorAction Stop)
@@ -347,7 +359,26 @@ if (-not $wasInstalled) {
     } catch {
         Write-WinMacOSLog -Message "Installing Windows capability $capName..." -LogName $logName
     }
-    Add-WindowsCapability -Online -Name $capName | Out-Null
+    $prefetchPending = $false
+    try {
+        $prefetchPending = (Test-WinMacOSOpenSshPrefetchMarker) -or (Test-WinMacOSOpenSshServicingActive)
+    } catch { $prefetchPending = $true }
+    if ($prefetchPending) {
+        Write-WinMacOSLog -Message 'OpenSSH capability prefetch from SetupComplete left servicing or an unfinished prefetch; waiting for servicing instead of starting a second capability install.' -LogName $logName
+        [void](Wait-WinMacOSOpenSshServicing -TimeoutSec 1200)
+    }
+    $capNow = Get-WindowsCapability -Online -Name $capName -ErrorAction SilentlyContinue
+    $capState = ''
+    if ($capNow) { $capState = [string]$capNow.State }
+    if ($capState -eq 'Installed') {
+        Write-WinMacOSLog -Message "$capName is installed; skipping a second capability install." -LogName $logName
+    } elseif ($capState -eq 'InstallPending' -or $capState -eq 'UninstallPending' -or (Test-WinMacOSOpenSshServicingActive)) {
+        Write-WinMacOSLog -Message "$capName servicing is still in progress (state=$capState); not starting a second capability install." -Level 'WARN' -LogName $logName
+        Invoke-WinMacOSOpenSshPrefetchRecovery -KitRoot $kitRoot -LogName $logName -WaitSec 0 -ForceContain | Out-Null
+        throw 'OpenSSH capability servicing is still in progress; contained and did not start a second install.'
+    } else {
+        Add-WindowsCapability -Online -Name $capName | Out-Null
+    }
 } else {
     Write-WinMacOSLog -Message "$capName is already installed." -LogName $logName
 }
@@ -533,6 +564,9 @@ if (-not (Test-WinMacOSOpenSshHardened -KitRoot $kitRoot)) {
 Unregister-WinMacOSOpenSshReconcileTask -LogName $logName
 
 Write-WinMacOSLog -Message '=== Enable-OpenSSH completed ===' -LogName $logName
+if (Test-WinMacOSOpenSshPrefetchMarker) {
+    [void](Clear-WinMacOSOpenSshPrefetchMarkerIfSafe -KitRoot $kitRoot)
+}
 } finally {
     Exit-OpenSshInstanceMutex
 }

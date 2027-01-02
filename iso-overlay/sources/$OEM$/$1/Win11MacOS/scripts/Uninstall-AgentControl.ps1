@@ -48,9 +48,25 @@ if (Test-AgentUninstallElevated) {
     Write-Host 'Not elevated: skipping FirstLogon resume cleanup; continuing with per-user cleanup.'
 }
 
-foreach ($tn in @('Win11MacOS Agent HUD', 'Win11MacOS Agent Control', 'Win11MacOS OpenSSH Reconcile')) {
+foreach ($tn in @('Win11MacOS Agent HUD', 'Win11MacOS Agent Control')) {
     try { Stop-ScheduledTask -TaskName $tn -ErrorAction SilentlyContinue } catch {}
     try { Unregister-ScheduledTask -TaskName $tn -Confirm:$false -ErrorAction SilentlyContinue } catch {}
+}
+
+# Keep the OpenSSH reconcile task and the containment guard while a prefetch is unfinished,
+# capability servicing is active, or OpenSSH is being disabled. They are removed at the end
+# only after servicing has finished and OpenSSH is removed or contained.
+$script:keepOpenSshReconcile = $false
+try {
+    if ($DisableOpenSSH -or (Test-WinMacOSOpenSshPrefetchMarker) -or (Test-WinMacOSOpenSshServicingActive) -or (Test-WinMacOSOpenSshContainmentGuardTask)) {
+        $script:keepOpenSshReconcile = $true
+    }
+} catch {
+    $script:keepOpenSshReconcile = $true
+}
+if (-not $script:keepOpenSshReconcile) {
+    try { Stop-ScheduledTask -TaskName 'Win11MacOS OpenSSH Reconcile' -ErrorAction SilentlyContinue } catch {}
+    try { Unregister-ScheduledTask -TaskName 'Win11MacOS OpenSSH Reconcile' -Confirm:$false -ErrorAction SilentlyContinue } catch {}
 }
 
 Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
@@ -225,6 +241,32 @@ try {
     Write-WinMacOSLog -Message "Could not report the original saved OpenSSH firewall profile: $_" -Level 'WARN' -LogName $logName
 }
 
+$script:openSshServicingPending = $false
+$script:openSshRemovalFailed = $false
+if ($DisableOpenSSH) {
+    # The guard keeps containing while uninstall runs, and does not decide the final state until uninstall records completion.
+    try { Set-WinMacOSOpenSshGuardState -Name 'openssh-uninstall-in-progress' } catch {
+        Write-WinMacOSLog -Message "Could not record uninstall-in-progress: $($_.Exception.Message)" -Level 'WARN' -LogName $logName
+    }
+    try { Clear-WinMacOSOpenSshGuardState -Name 'openssh-containment-guard-stop' } catch {}
+    $prefetchPath = Join-Path $scriptsDir 'Start-OpenSSHCapabilityPrefetch.ps1'
+    foreach ($candidate in @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+        $_.Name -in @('powershell.exe', 'pwsh.exe') -and $_.CommandLine -and
+        $_.CommandLine.IndexOf($prefetchPath, [StringComparison]::OrdinalIgnoreCase) -ge 0 -and
+        $_.CommandLine.IndexOf('-ContainmentGuard', [StringComparison]::OrdinalIgnoreCase) -lt 0
+    } | Sort-Object { if ($_.CommandLine -match '(?i)-Worker\b') { 1 } else { 0 } })) {
+        [void](Stop-WinMacOSVerifiedProcess -ProcessId ([int]$candidate.ProcessId) -ExpectedPath ([string]$candidate.ExecutablePath) -ExpectedStartTime $candidate.CreationDate)
+    }
+    # Contain immediately. Stopping the prefetch script does not stop Windows servicing.
+    Invoke-WinMacOSOpenSshContainment -KitRoot $kitRoot -LogName $logName -ErrorAction Stop
+    $servicingDone = Wait-WinMacOSOpenSshServicing -TimeoutSec 1200
+    Invoke-WinMacOSOpenSshContainment -KitRoot $kitRoot -LogName $logName -ErrorAction Stop
+    if (-not $servicingDone -or (Test-WinMacOSOpenSshServicingActive)) {
+        $script:openSshServicingPending = $true
+        Write-WinMacOSLog -Message 'OpenSSH capability servicing is still active; OpenSSH stays contained and its startup type and firewall rule are not restored.' -Level 'WARN' -LogName $logName
+    }
+}
+
 if ($DisableOpenSSH) {
     $sshdConfig = Join-Path $env:ProgramData 'ssh\sshd_config'
     $openSshMarker = Join-Path (Join-Path $kitRoot 'state') 'openssh-hardened.marker'
@@ -254,7 +296,32 @@ if ($DisableOpenSSH) {
         $sshSnap = $state.openSsh
     }
 
-    if ($sshSnap -and $sshSnap.PSObject.Properties['startupType'] -and $sshSnap.startupType) {
+    # Remove the capability the kit installed before any restore, so a failed removal can keep OpenSSH contained.
+    if ($script:openSshServicingPending) {
+        if ($sshSnap -and $sshSnap.PSObject.Properties['capabilityWasInstalled'] -and -not [bool]$sshSnap.capabilityWasInstalled) {
+            $script:openSshRemovalFailed = $true
+            Write-WinMacOSLog -Message 'Skipped capability removal because servicing is still active; OpenSSH stays contained.' -Level 'WARN' -LogName $logName
+        }
+    } elseif ($sshSnap -and $sshSnap.PSObject.Properties['capabilityWasInstalled'] -and -not [bool]$sshSnap.capabilityWasInstalled) {
+        try {
+            Stop-Service -Name sshd -ErrorAction SilentlyContinue
+            Remove-WindowsCapability -Online -Name 'OpenSSH.Server~~~~0.0.1.0' -ErrorAction Stop | Out-Null
+            Write-WinMacOSLog -Message 'Removed OpenSSH Server capability that the kit installed.' -LogName $logName
+        } catch {
+            $script:openSshRemovalFailed = $true
+            Write-WinMacOSLog -Message "Could not remove OpenSSH Server capability: $_" -Level 'WARN' -LogName $logName
+        }
+        if (Test-WinMacOSOpenSshServicingActive) {
+            $script:openSshServicingPending = $true
+        }
+    }
+    if ($script:openSshRemovalFailed) {
+        Invoke-WinMacOSOpenSshContainment -KitRoot $kitRoot -LogName $logName -ErrorAction Stop
+    }
+
+    if ($script:openSshServicingPending -or $script:openSshRemovalFailed) {
+        Write-WinMacOSLog -Message 'Skipped restoring the sshd startup type and the OpenSSH firewall rule because capability servicing is still active or the capability removal failed.' -Level 'WARN' -LogName $logName
+    } elseif ($sshSnap -and $sshSnap.PSObject.Properties['startupType'] -and $sshSnap.startupType) {
         try {
             Set-Service -Name sshd -StartupType $sshSnap.startupType -ErrorAction Stop
             Write-WinMacOSLog -Message "Restored sshd startup type to $($sshSnap.startupType)." -LogName $logName
@@ -264,6 +331,9 @@ if ($DisableOpenSSH) {
     }
 
     # An unknown previous state is treated as pre-existing, so the rule is never deleted.
+    if ($script:openSshServicingPending -or $script:openSshRemovalFailed) {
+        # Left contained. Do not change the firewall rule while servicing is pending or after a failed removal.
+    } else {
     $ruleExistedBefore = $true
     if ($sshSnap -and $sshSnap.PSObject.Properties['firewallRuleExisted']) {
         $recorded = $sshSnap.firewallRuleExisted
@@ -283,16 +353,8 @@ if ($DisableOpenSSH) {
         }
         Write-WinMacOSLog -Message 'Restored pre-existing OpenSSH-Server-In-TCP enabled state.' -LogName $logName
     }
-
-    if ($sshSnap -and $sshSnap.PSObject.Properties['capabilityWasInstalled'] -and -not [bool]$sshSnap.capabilityWasInstalled) {
-        try {
-            Stop-Service -Name sshd -ErrorAction SilentlyContinue
-            Remove-WindowsCapability -Online -Name 'OpenSSH.Server~~~~0.0.1.0' -ErrorAction Stop | Out-Null
-            Write-WinMacOSLog -Message 'Removed OpenSSH Server capability that the kit installed.' -LogName $logName
-        } catch {
-            Write-WinMacOSLog -Message "Could not remove OpenSSH Server capability: $_" -Level 'WARN' -LogName $logName
-        }
     }
+
 }
 
 try {
@@ -352,6 +414,61 @@ if ($PurgeLogs) {
         Get-ChildItem -LiteralPath $logDir -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
     }
     Write-WinMacOSLog -Message 'Purged Win11MacOS log files.' -LogName $logName
+}
+
+if ($DisableOpenSSH) {
+    $servicingStillActive = $script:openSshServicingPending
+    try { if (Test-WinMacOSOpenSshServicingActive) { $servicingStillActive = $true } } catch { $servicingStillActive = $true }
+    $capRemoved = $false
+    try {
+        $capEnd = Get-WindowsCapability -Online -Name 'OpenSSH.Server~~~~0.0.1.0' -ErrorAction Stop
+        $capRemoved = ($null -eq $capEnd) -or ([string]$capEnd.State -eq 'NotPresent')
+    } catch { $capRemoved = $false }
+    if ($servicingStillActive) {
+        # Servicing can still finish and enable sshd after uninstall exits. Contain now and leave
+        # the SYSTEM containment guard and the reconcile task in place. Clear uninstall-in-progress
+        # so the guard removes itself once servicing is done and OpenSSH is contained.
+        Invoke-WinMacOSOpenSshContainment -KitRoot $kitRoot -LogName $logName -ErrorAction Stop
+        try {
+            if (-not (Test-WinMacOSOpenSshContainmentGuardTask)) {
+                Register-WinMacOSOpenSshContainmentGuardTask -KitRoot $kitRoot -LogName $logName -ErrorAction Stop
+            }
+        } catch {
+            Write-WinMacOSLog -Message "Could not ensure the containment guard task: $($_.Exception.Message)" -Level 'WARN' -LogName $logName
+        }
+        try {
+            if (-not (Test-WinMacOSOpenSshReconcileTask)) {
+                Register-WinMacOSOpenSshReconcileTask -KitRoot $kitRoot -LogName $logName -ErrorAction Stop
+            }
+        } catch {
+            Write-WinMacOSLog -Message "Could not ensure the reconcile task: $($_.Exception.Message)" -Level 'WARN' -LogName $logName
+        }
+        try { Clear-WinMacOSOpenSshGuardState -Name 'openssh-uninstall-in-progress' } catch {}
+        Write-WinMacOSLog -Message 'Capability servicing was still active at the end of uninstall; OpenSSH contained, reconcile task and containment guard kept.' -Level 'WARN' -LogName $logName
+    } elseif ((-not $script:openSshRemovalFailed) -or (Test-WinMacOSOpenSshContained)) {
+        # Servicing finished and OpenSSH is removed or contained. Record completion so the guard removes itself.
+        try { Set-WinMacOSOpenSshGuardState -Name 'openssh-containment-guard-stop' } catch {}
+        try { Clear-WinMacOSOpenSshGuardState -Name 'openssh-uninstall-in-progress' } catch {}
+        try { Unregister-WinMacOSOpenSshContainmentGuardTask -LogName $logName } catch {}
+        try { Stop-ScheduledTask -TaskName 'Win11MacOS OpenSSH Reconcile' -ErrorAction SilentlyContinue } catch {}
+        try { Unregister-ScheduledTask -TaskName 'Win11MacOS OpenSSH Reconcile' -Confirm:$false -ErrorAction SilentlyContinue } catch {}
+        if (Test-WinMacOSOpenSshPrefetchMarker) {
+            # Uninstall stopped the prefetch parent and worker earlier.
+            [void](Clear-WinMacOSOpenSshPrefetchMarkerIfSafe -KitRoot $kitRoot -PrefetchProcessesStopped)
+        }
+        Write-WinMacOSLog -Message 'OpenSSH servicing finished and OpenSSH is removed or contained; removed the reconcile task and containment guard.' -LogName $logName
+    } else {
+        Invoke-WinMacOSOpenSshContainment -KitRoot $kitRoot -LogName $logName -ErrorAction Stop
+        try {
+            if (-not (Test-WinMacOSOpenSshContainmentGuardTask)) {
+                Register-WinMacOSOpenSshContainmentGuardTask -KitRoot $kitRoot -LogName $logName -ErrorAction Stop
+            }
+        } catch {}
+        try { Clear-WinMacOSOpenSshGuardState -Name 'openssh-uninstall-in-progress' } catch {}
+        Write-WinMacOSLog -Message 'OpenSSH could not be confirmed removed or contained at the end of uninstall; containment guard and reconcile task kept.' -Level 'WARN' -LogName $logName
+    }
+} elseif ($script:keepOpenSshReconcile) {
+    Write-WinMacOSLog -Message 'Kept the OpenSSH reconcile task because an unfinished prefetch or capability servicing is still pending.' -LogName $logName
 }
 
 if ($script:agentRestoreFailures -gt 0) {

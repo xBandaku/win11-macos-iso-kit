@@ -3570,6 +3570,9 @@ namespace WinMacOSHandleWrite
         [DllImport("kernel32.dll", SetLastError = true)]
         public static extern bool SetEndOfFile(SafeFileHandle h);
 
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool FlushFileBuffers(SafeFileHandle h);
+
         [DllImport("ntdll.dll")]
         public static extern int NtCreateFile(out SafeFileHandle handle, uint access, ref OBJECT_ATTRIBUTES oa, out IO_STATUS_BLOCK iosb,
             IntPtr alloc, uint attrs, uint share, uint disposition, uint options, IntPtr ea, uint eaLen);
@@ -3674,7 +3677,7 @@ namespace WinMacOSHandleWrite
             return h;
         }
 
-        public static void WriteFileRelative(SafeFileHandle parent, string name, string content, bool append)
+        public static void WriteFileRelative(SafeFileHandle parent, string name, string content, bool append, bool flush)
         {
             uint access = Native.FILE_READ_ATTRIBUTES | Native.SYNCHRONIZE | (append ? Native.FILE_APPEND_DATA : Native.FILE_WRITE_DATA);
             uint disposition = append ? Native.FILE_OPEN_IF : Native.FILE_OVERWRITE_IF;
@@ -3695,6 +3698,8 @@ namespace WinMacOSHandleWrite
                     throw new IOException("Could not write " + name + " (error " + Marshal.GetLastWin32Error() + ")");
                 if (!append && !Native.SetEndOfFile(h))
                     throw new IOException("Could not truncate " + name + " (error " + Marshal.GetLastWin32Error() + ")");
+                if (flush && !Native.FlushFileBuffers(h))
+                    throw new IOException("Could not flush " + name + " (error " + Marshal.GetLastWin32Error() + ")");
             }
             finally
             {
@@ -3714,6 +3719,7 @@ function Write-WinMacOSHandleRelativeText {
         [Parameter(Mandatory = $true)][string]$FileName,
         [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Content,
         [switch]$Append,
+        [switch]$Flush,
         [string]$CreateChildDirectory
     )
     if (-not (Test-WinMacOSSafeDeleteHandleMode)) {
@@ -3725,10 +3731,14 @@ function Write-WinMacOSHandleRelativeText {
             }
         }
         $path = Join-Path $targetDir $FileName
-        if ($Append) {
-            [System.IO.File]::AppendAllText($path, $Content, (New-Object System.Text.UTF8Encoding($false)))
-        } else {
-            [System.IO.File]::WriteAllText($path, $Content, (New-Object System.Text.UTF8Encoding($false)))
+        $mode = if ($Append) { [System.IO.FileMode]::Append } else { [System.IO.FileMode]::Create }
+        $stream = New-Object System.IO.FileStream($path, $mode, [System.IO.FileAccess]::Write, [System.IO.FileShare]::Read)
+        try {
+            $bytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes($Content)
+            $stream.Write($bytes, 0, $bytes.Length)
+            if ($Flush) { $stream.Flush($true) } else { $stream.Flush() }
+        } finally {
+            $stream.Dispose()
         }
         return
     }
@@ -3741,7 +3751,7 @@ function Write-WinMacOSHandleRelativeText {
             $childHandle = [WinMacOSHandleWrite.Ops]::OpenOrCreateDirectory($dirHandle, $CreateChildDirectory)
             $parent = $childHandle
         }
-        [WinMacOSHandleWrite.Ops]::WriteFileRelative($parent, $FileName, $Content, [bool]$Append)
+        [WinMacOSHandleWrite.Ops]::WriteFileRelative($parent, $FileName, $Content, [bool]$Append, [bool]$Flush)
     } finally {
         if ($null -ne $childHandle) { $childHandle.Dispose() }
         $dirHandle.Dispose()
@@ -4630,6 +4640,417 @@ function Stop-WinMacOSProcessesByName {
 }
 
 
+$script:OpenSshPrefetchMarkerName = 'openssh-prefetch-started-not-contained'
+
+function Get-WinMacOSOpenSshPrefetchMarkerPath {
+    return (Join-Path $script:BackupDir $script:OpenSshPrefetchMarkerName)
+}
+
+function Set-WinMacOSOpenSshPrefetchMarker {
+    [CmdletBinding()]
+    param()
+    Initialize-WinMacOSDirectories
+    Protect-WinMacOSBackupDirectory
+    $content = "prefetch-started-not-contained" + [Environment]::NewLine + "written=" + (Get-Date).ToUniversalTime().ToString('o') + [Environment]::NewLine
+    Write-WinMacOSHandleRelativeText -Directory $script:BackupDir -FileName $script:OpenSshPrefetchMarkerName -Content $content -Flush
+    $path = Get-WinMacOSOpenSshPrefetchMarkerPath
+    $item = Get-Item -LiteralPath $path -Force -ErrorAction Stop
+    if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "Refusing OpenSSH prefetch state that is a reparse point: $path"
+    }
+}
+
+function Test-WinMacOSOpenSshPrefetchMarker {
+    [CmdletBinding()]
+    param()
+    $path = Get-WinMacOSOpenSshPrefetchMarkerPath
+    if (-not (Test-Path -LiteralPath $path)) { return $false }
+    $item = Get-Item -LiteralPath $path -Force -ErrorAction Stop
+    if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "Refusing OpenSSH prefetch state that is a reparse point: $path"
+    }
+    return $true
+}
+
+function Clear-WinMacOSOpenSshPrefetchMarker {
+    [CmdletBinding()]
+    param()
+    $path = Get-WinMacOSOpenSshPrefetchMarkerPath
+    if (Test-Path -LiteralPath $path) {
+        Assert-WinMacOSNoReparsePoint -Path $path -ErrorAction Stop
+        Remove-Item -LiteralPath $path -Force -ErrorAction Stop
+    }
+}
+
+# Marker lifetime.
+# The marker backup\openssh-prefetch-started-not-contained means a capability install may still
+# start or finish and Windows may still enable sshd. It is written by the prefetch parent before
+# the worker starts. It is cleared only when servicing is idle and OpenSSH is hardened or contained,
+# and no prefetch parent or worker process is still running, so the worker cannot start servicing
+# afterwards. Servicing that has not started yet reads idle with the capability
+# NotPresent, so the marker is also kept until the capability is Installed, unless it is older
+# than 24 hours. Callers: the prefetch parent in its finally block (after it stopped its worker),
+# prefetch recovery in reconcile, Enable-OpenSSH after hardening is confirmed, uninstall at its end
+# after servicing finished, and the containment guard. A marker older than 24 hours is treated as
+# abandoned: the worker is bounded to 1200s and servicing is checked separately, so the guard can
+# clear it once servicing is idle and OpenSSH is contained. The marker therefore cannot keep the
+# guard polling forever.
+$script:OpenSshPrefetchMarkerMaxAgeHours = 24
+
+function Test-WinMacOSOpenSshPrefetchProcessRunning {
+    [CmdletBinding()]
+    param()
+    # Used only to delay clearing the marker, never to skip containment.
+    try {
+        $found = @(Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object {
+            $_.Name -in @('powershell.exe', 'pwsh.exe') -and $_.CommandLine -and
+            $_.CommandLine.IndexOf('Start-OpenSSHCapabilityPrefetch.ps1', [StringComparison]::OrdinalIgnoreCase) -ge 0 -and
+            $_.CommandLine.IndexOf('-ContainmentGuard', [StringComparison]::OrdinalIgnoreCase) -lt 0
+        })
+        return ($found.Count -gt 0)
+    } catch {
+        return $true
+    }
+}
+
+function Test-WinMacOSOpenSshPrefetchMarkerExpired {
+    [CmdletBinding()]
+    param()
+    try {
+        $path = Get-WinMacOSOpenSshPrefetchMarkerPath
+        if (-not (Test-Path -LiteralPath $path)) { return $false }
+        $written = (Get-Item -LiteralPath $path -Force -ErrorAction Stop).LastWriteTimeUtc
+        return ((Get-Date).ToUniversalTime() - $written).TotalHours -ge $script:OpenSshPrefetchMarkerMaxAgeHours
+    } catch {
+        return $false
+    }
+}
+
+function Clear-WinMacOSOpenSshPrefetchMarkerIfSafe {
+    [CmdletBinding()]
+    param(
+        [string]$KitRoot = 'C:\Win11MacOS',
+        [switch]$PrefetchProcessesStopped
+    )
+    if (-not (Test-WinMacOSOpenSshPrefetchMarker)) { return $true }
+    if (Test-WinMacOSOpenSshServicingActive) { return $false }
+    # NotPresent while idle can mean servicing has not started yet. Only an installed
+    # capability, or an abandoned marker older than 24 hours, counts as finished.
+    $capState = Get-WinMacOSOpenSshCapabilityState
+    if ($capState -ne 'Installed' -and -not (Test-WinMacOSOpenSshPrefetchMarkerExpired)) { return $false }
+    $hardened = $false
+    try { $hardened = [bool](Test-WinMacOSOpenSshHardened -KitRoot $KitRoot) } catch { $hardened = $false }
+    if (-not $hardened -and -not (Test-WinMacOSOpenSshContained)) { return $false }
+    if (-not $PrefetchProcessesStopped -and -not (Test-WinMacOSOpenSshPrefetchMarkerExpired) -and (Test-WinMacOSOpenSshPrefetchProcessRunning)) { return $false }
+    Clear-WinMacOSOpenSshPrefetchMarker
+    return $true
+}
+
+function Get-WinMacOSOpenSshCapabilityState {
+    [CmdletBinding()]
+    param()
+    try {
+        $cap = Get-WindowsCapability -Online -Name 'OpenSSH.Server~~~~0.0.1.0' -ErrorAction Stop
+        if ($cap) { return [string]$cap.State }
+        return 'NotPresent'
+    } catch {
+        return 'Unknown'
+    }
+}
+
+function Test-WinMacOSOpenSshServicingActive {
+    [CmdletBinding()]
+    param()
+    $state = Get-WinMacOSOpenSshCapabilityState
+    if ($state -eq 'InstallPending' -or $state -eq 'UninstallPending' -or $state -eq 'Unknown') { return $true }
+    if ($state -eq 'Installed') { return $false }
+    # TiWorker performs servicing. TrustedInstaller can remain running while idle.
+    if (Get-Process -Name 'TiWorker' -ErrorAction SilentlyContinue) { return $true }
+    if (Get-Process -Name 'Dism' -ErrorAction SilentlyContinue) { return $true }
+    return $false
+}
+
+function Wait-WinMacOSOpenSshServicing {
+    [CmdletBinding()]
+    param([int]$TimeoutSec = 1200)
+    $deadline = (Get-Date).AddSeconds($TimeoutSec)
+    while ((Get-Date) -lt $deadline) {
+        if (-not (Test-WinMacOSOpenSshServicingActive)) { return $true }
+        Start-Sleep -Seconds 10
+    }
+    return (-not (Test-WinMacOSOpenSshServicingActive))
+}
+
+function Invoke-WinMacOSOpenSshPrefetchRecovery {
+    [CmdletBinding()]
+    param(
+        [string]$KitRoot = 'C:\Win11MacOS',
+        [string]$LogName = 'openssh.log',
+        [int]$WaitSec = 180,
+        [switch]$ForceContain
+    )
+    if (-not $ForceContain -and -not (Test-WinMacOSOpenSshPrefetchMarker)) { return $false }
+    if (Test-WinMacOSOpenSshHardened -KitRoot $KitRoot) {
+        Clear-WinMacOSOpenSshPrefetchMarker
+        return $false
+    }
+    # Contain before waiting: servicing may finish at any moment and enable sshd.
+    Invoke-WinMacOSOpenSshContainment -KitRoot $KitRoot -LogName $LogName -ErrorAction Stop
+    $settled = $true
+    if ($WaitSec -gt 0) {
+        $settled = Wait-WinMacOSOpenSshServicing -TimeoutSec $WaitSec
+    } else {
+        $settled = -not (Test-WinMacOSOpenSshServicingActive)
+    }
+    Invoke-WinMacOSOpenSshContainment -KitRoot $KitRoot -LogName $LogName -ErrorAction Stop
+    if ($settled -and (Clear-WinMacOSOpenSshPrefetchMarkerIfSafe -KitRoot $KitRoot)) {
+        Write-WinMacOSLog -Message 'Contained OpenSSH after an unfinished capability prefetch; prefetch state cleared if servicing is idle and no prefetch process remains.' -LogName $LogName
+    } else {
+        Write-WinMacOSLog -Message 'Contained OpenSSH, but capability servicing is still active; prefetch state kept so the next boot or reconcile contains it again.' -Level 'WARN' -LogName $LogName
+    }
+    return $true
+}
+
+
+$script:OpenSshGuardTaskName = 'Win11MacOS OpenSSH Containment Guard'
+$script:OpenSshGuardStopName = 'openssh-containment-guard-stop'
+$script:OpenSshUninstallingName = 'openssh-uninstall-in-progress'
+
+function Get-WinMacOSOpenSshGuardStatePath {
+    param([Parameter(Mandatory = $true)][string]$Name)
+    return (Join-Path $script:BackupDir $Name)
+}
+
+function Set-WinMacOSOpenSshGuardState {
+    [CmdletBinding()]
+    param([Parameter(Mandatory = $true)][ValidateSet('openssh-containment-guard-stop', 'openssh-uninstall-in-progress')][string]$Name)
+    Initialize-WinMacOSDirectories
+    Protect-WinMacOSBackupDirectory
+    $content = $Name + [Environment]::NewLine + 'written=' + (Get-Date).ToUniversalTime().ToString('o') + [Environment]::NewLine
+    if ($Name -eq 'openssh-uninstall-in-progress') {
+        $self = Get-Process -Id $PID -ErrorAction Stop
+        $content += 'pid=' + [string]$PID + [Environment]::NewLine
+        $content += 'start=' + $self.StartTime.ToUniversalTime().Ticks.ToString([Globalization.CultureInfo]::InvariantCulture) + [Environment]::NewLine
+    }
+    Write-WinMacOSHandleRelativeText -Directory $script:BackupDir -FileName $Name -Content $content -Flush
+    $path = Get-WinMacOSOpenSshGuardStatePath -Name $Name
+    $item = Get-Item -LiteralPath $path -Force -ErrorAction Stop
+    if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "Refusing OpenSSH guard state that is a reparse point: $path"
+    }
+}
+
+function Test-WinMacOSOpenSshGuardState {
+    [CmdletBinding()]
+    param([Parameter(Mandatory = $true)][ValidateSet('openssh-containment-guard-stop', 'openssh-uninstall-in-progress')][string]$Name)
+    $path = Get-WinMacOSOpenSshGuardStatePath -Name $Name
+    if (-not (Test-Path -LiteralPath $path)) { return $false }
+    $item = Get-Item -LiteralPath $path -Force -ErrorAction Stop
+    if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "Refusing OpenSSH guard state that is a reparse point: $path"
+    }
+    return $true
+}
+
+function Clear-WinMacOSOpenSshGuardState {
+    [CmdletBinding()]
+    param([Parameter(Mandatory = $true)][ValidateSet('openssh-containment-guard-stop', 'openssh-uninstall-in-progress')][string]$Name)
+    $path = Get-WinMacOSOpenSshGuardStatePath -Name $Name
+    if (Test-Path -LiteralPath $path) {
+        Assert-WinMacOSNoReparsePoint -Path $path -ErrorAction Stop
+        Remove-Item -LiteralPath $path -Force -ErrorAction Stop
+    }
+}
+
+function Register-WinMacOSOpenSshContainmentGuardTask {
+    [CmdletBinding()]
+    param(
+        [string]$KitRoot = 'C:\Win11MacOS',
+        [string]$LogName = 'openssh.log'
+    )
+    $scriptPath = Join-Path (Join-Path $KitRoot 'scripts') 'Start-OpenSSHCapabilityPrefetch.ps1'
+    $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $q = [string][char]34
+    $argList = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File $q$scriptPath$q -ContainmentGuard"
+    $action = New-ScheduledTaskAction -Execute $psExe -Argument $argList
+    # Defense in depth: repeat every minute for 7 days so the guard restarts if its process dies
+    # or reaches its runtime limit while containment is still needed. The guard unregisters the
+    # task only when it is finished. MultipleInstances IgnoreNew prevents overlapping guards.
+    $repeat = New-ScheduledTaskTrigger -Once -At ((Get-Date).AddSeconds(5)) -RepetitionInterval (New-TimeSpan -Minutes 1) -RepetitionDuration (New-TimeSpan -Days 7)
+    $triggers = @(
+        (New-ScheduledTaskTrigger -AtStartup),
+        $repeat
+    )
+    $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero)
+    Register-ScheduledTask -TaskName $script:OpenSshGuardTaskName -Action $action -Trigger $triggers -Principal $principal -Settings $settings -Force -ErrorAction Stop | Out-Null
+    Start-ScheduledTask -TaskName $script:OpenSshGuardTaskName -ErrorAction Stop
+    Write-WinMacOSLog -Message "Registered and started SYSTEM containment guard task '$($script:OpenSshGuardTaskName)'." -LogName $LogName
+}
+
+function Unregister-WinMacOSOpenSshContainmentGuardTask {
+    [CmdletBinding()]
+    param([string]$LogName = 'openssh.log')
+    try {
+        $existing = Get-ScheduledTask -TaskName $script:OpenSshGuardTaskName -ErrorAction SilentlyContinue
+        if ($existing) {
+            Unregister-ScheduledTask -TaskName $script:OpenSshGuardTaskName -Confirm:$false -ErrorAction Stop
+            Write-WinMacOSLog -Message "Removed containment guard task '$($script:OpenSshGuardTaskName)'." -LogName $LogName
+        }
+    } catch {
+        Write-WinMacOSLog -Message "Could not remove containment guard task '$($script:OpenSshGuardTaskName)': $($_.Exception.Message)" -Level 'WARN' -LogName $LogName
+    }
+}
+
+function Test-WinMacOSOpenSshContainmentGuardTask {
+    [CmdletBinding()]
+    param()
+    try {
+        return [bool](Get-ScheduledTask -TaskName $script:OpenSshGuardTaskName -ErrorAction SilentlyContinue)
+    } catch {
+        return $true
+    }
+}
+
+function Test-WinMacOSOpenSshReconcileTask {
+    [CmdletBinding()]
+    param()
+    try {
+        return [bool](Get-ScheduledTask -TaskName 'Win11MacOS OpenSSH Reconcile' -ErrorAction SilentlyContinue)
+    } catch {
+        return $true
+    }
+}
+
+function Test-WinMacOSOpenSshContained {
+    [CmdletBinding()]
+    param()
+    # True only when sshd is not running and not Automatic, and no OpenSSH inbound rule is enabled.
+    try {
+        $svc = Get-Service -Name sshd -ErrorAction SilentlyContinue
+        if ($svc) {
+            if ([string]$svc.Status -ne 'Stopped') { return $false }
+            if ([string]$svc.StartType -eq 'Automatic') { return $false }
+        }
+        if (Get-Command Get-NetFirewallRule -ErrorAction SilentlyContinue) {
+            $rule = Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue
+            if ($rule -and [string]$rule.Enabled -notin @('False', '0')) { return $false }
+            foreach ($extra in @(Get-WinMacOSOpenSshAdditionalFirewallRules -ErrorAction Stop)) {
+                if ([string]$extra.Enabled -notin @('False', '0')) { return $false }
+            }
+        }
+        return $true
+    } catch {
+        return $false
+    }
+}
+
+function Test-WinMacOSOpenSshUninstallRunning {
+    [CmdletBinding()]
+    param()
+    # True only when the exact uninstall process recorded in admin-only state is still running:
+    # same PID and same start time. Command lines are not used.
+    try {
+        $path = Get-WinMacOSOpenSshGuardStatePath -Name $script:OpenSshUninstallingName
+        if (-not (Test-Path -LiteralPath $path)) { return $false }
+        Assert-WinMacOSNoReparsePoint -Path $path -ErrorAction Stop
+        $text = [System.IO.File]::ReadAllText($path)
+        $pidMatch = [regex]::Match($text, '(?m)^pid=(\d+)\s*$')
+        $startMatch = [regex]::Match($text, '(?m)^start=(\d+)\s*$')
+        if (-not $pidMatch.Success -or -not $startMatch.Success) { return $false }
+        $recordedPid = [int]$pidMatch.Groups[1].Value
+        $recordedStart = [long]$startMatch.Groups[1].Value
+        $proc = Get-Process -Id $recordedPid -ErrorAction SilentlyContinue
+        if (-not $proc) { return $false }
+        $actual = $proc.StartTime.ToUniversalTime().Ticks
+        return ([math]::Abs($actual - $recordedStart) -lt 10000000)
+    } catch {
+        return $false
+    }
+}
+
+function Invoke-WinMacOSOpenSshContainmentGuard {
+    [CmdletBinding()]
+    param(
+        [string]$KitRoot = 'C:\Win11MacOS',
+        [string]$LogName = 'openssh.log',
+        [int]$PollSec = 5,
+        [int]$MaxRuntimeSec = 86400,
+        [int]$MaxIterations = 0
+    )
+    # Independent SYSTEM loop. While OpenSSH is not hardened and uninstall has not finished,
+    # contain it whenever it is exposed. The guard never enables sshd or any firewall rule.
+    $deadline = (Get-Date).AddSeconds($MaxRuntimeSec)
+    $iterations = 0
+    $loggedContain = $false
+    while ($true) {
+        $iterations++
+        $done = $false
+        $mutex = $null
+        try {
+            $mutex = New-WinMacOSSecureMutex -Name 'Global\Win11MacOS-OpenSSH' -ErrorAction Stop
+            $got = $false
+            try {
+                $got = $mutex.WaitOne(0)
+            } catch [System.Threading.AbandonedMutexException] {
+                $got = $true
+            } catch {
+                if ($_.Exception.InnerException -is [System.Threading.AbandonedMutexException]) { $got = $true } else { throw }
+            }
+            if ($got) {
+                try {
+                    $hardened = $false
+                    try { $hardened = [bool](Test-WinMacOSOpenSshHardened -KitRoot $KitRoot) } catch { $hardened = $false }
+                    $uninstalling = Test-WinMacOSOpenSshGuardState -Name $script:OpenSshUninstallingName
+                    $stop = Test-WinMacOSOpenSshGuardState -Name $script:OpenSshGuardStopName
+                    if ($stop) {
+                        # Uninstall recorded completion after servicing finished.
+                        $done = $true
+                    } elseif ($uninstalling -and (Test-WinMacOSOpenSshUninstallRunning)) {
+                        # The recorded uninstall process is still running and decides the final state. Keep watching.
+                    } elseif ($hardened) {
+                        [void](Clear-WinMacOSOpenSshPrefetchMarkerIfSafe -KitRoot $KitRoot)
+                        $done = $true
+                    } else {
+                        if (-not (Test-WinMacOSOpenSshContained)) {
+                            Invoke-WinMacOSOpenSshContainment -KitRoot $KitRoot -LogName $LogName -ErrorAction Stop
+                            if (-not $loggedContain) {
+                                Write-WinMacOSLog -Message 'Containment guard contained OpenSSH that was not hardened.' -Level 'WARN' -LogName $LogName
+                                $loggedContain = $true
+                            }
+                        }
+                        # While the prefetch marker exists, servicing may not have started yet.
+                        # Keep polling. The marker is cleared only when servicing is idle, OpenSSH is
+                        # contained, and no prefetch process remains (or the marker is older than 24 hours).
+                        if (Test-WinMacOSOpenSshPrefetchMarker) {
+                            [void](Clear-WinMacOSOpenSshPrefetchMarkerIfSafe -KitRoot $KitRoot)
+                        }
+                        if (-not (Test-WinMacOSOpenSshPrefetchMarker) -and -not (Test-WinMacOSOpenSshServicingActive) -and (Test-WinMacOSOpenSshContained)) {
+                            $done = $true
+                        }
+                    }
+                    if ($done) {
+                        Unregister-WinMacOSOpenSshContainmentGuardTask -LogName $LogName
+                    }
+                } finally {
+                    try { $mutex.ReleaseMutex() } catch {}
+                }
+            }
+        } catch {
+            try { Write-WinMacOSLog -Message ("Containment guard check failed: " + $_.Exception.Message) -Level 'WARN' -LogName $LogName } catch {}
+        } finally {
+            if ($null -ne $mutex) { try { $mutex.Dispose() } catch {} }
+        }
+        if ($done) { return 'done' }
+        if ($MaxIterations -gt 0 -and $iterations -ge $MaxIterations) { return 'iteration-limit' }
+        if ((Get-Date) -ge $deadline) {
+            try { Write-WinMacOSLog -Message 'Containment guard reached its runtime limit; the reconcile task remains responsible for containment.' -Level 'WARN' -LogName $LogName } catch {}
+            return 'runtime-limit'
+        }
+        Start-Sleep -Seconds $PollSec
+    }
+}
+
 Export-ModuleMember -Function @(
     'Initialize-WinMacOSDirectories',
     'Write-WinMacOSLog',
@@ -4703,5 +5124,22 @@ Export-ModuleMember -Function @(
     'Get-WinMacOSOpenSshObservedState',
     'Remove-WinMacOSLeftoverWingetTasks',
     'Stop-WinMacOSVerifiedProcess',
-    'Stop-WinMacOSProcessesByName'
+    'Stop-WinMacOSProcessesByName',
+    'Set-WinMacOSOpenSshPrefetchMarker',
+    'Test-WinMacOSOpenSshPrefetchMarker',
+    'Clear-WinMacOSOpenSshPrefetchMarker',
+    'Clear-WinMacOSOpenSshPrefetchMarkerIfSafe',
+    'Get-WinMacOSOpenSshCapabilityState',
+    'Test-WinMacOSOpenSshServicingActive',
+    'Wait-WinMacOSOpenSshServicing',
+    'Invoke-WinMacOSOpenSshPrefetchRecovery',
+    'Set-WinMacOSOpenSshGuardState',
+    'Test-WinMacOSOpenSshGuardState',
+    'Clear-WinMacOSOpenSshGuardState',
+    'Register-WinMacOSOpenSshContainmentGuardTask',
+    'Unregister-WinMacOSOpenSshContainmentGuardTask',
+    'Test-WinMacOSOpenSshContainmentGuardTask',
+    'Test-WinMacOSOpenSshReconcileTask',
+    'Test-WinMacOSOpenSshContained',
+    'Invoke-WinMacOSOpenSshContainmentGuard'
 )

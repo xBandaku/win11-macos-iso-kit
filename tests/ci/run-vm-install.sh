@@ -75,6 +75,54 @@ require_nbd_environment() {
 
 OWNED_WORK=""
 # Remove only temporary directories created by this script.
+# True when target is a mount point. Uses mountinfo so a root-owned FUSE mount is
+# visible to an unprivileged caller; mountpoint -q stats the mount and can fail.
+
+# Read the decrypted volume boot sector. Logs OEM id, boot signature bytes, and the
+# dislocker mount source. Does not change the volume.
+dislocker_boot_oem() {
+  local file="$1"
+  sudo dd if="${file}" bs=512 count=1 status=none 2>/dev/null | dd bs=1 skip=3 count=8 status=none 2>/dev/null || true
+}
+
+log_dislocker_boot() {
+  local part="$1" file="$2" info="" mounts=""
+  info="$(sudo python3 - "${file}" <<'PYBOOT'
+import os, sys
+path = sys.argv[1]
+try:
+    with open(path, 'rb') as f:
+        data = f.read(512)
+except OSError as exc:
+    print(f"read failed: {exc}")
+    raise SystemExit(0)
+print(
+    f"bytes={len(data)} oem={data[3:11]!r} boot_sig={data[510:512].hex() if len(data) >= 512 else 'short'} "
+    f"zero={int(not any(data))}"
+)
+PYBOOT
+)"
+  mounts="$(awk -v d="${DISLOCKER_DIR}" '$5 == d { print $0 }' "${MOUNTINFO_FILE:-/proc/self/mountinfo}" | head -n 3)"
+  log_action "Dislocker decrypted boot sector for ${part}: ${info:-unavailable}; mountinfo: ${mounts:-not listed}"
+}
+
+harness_is_mounted() {
+  local target="$1" resolved
+  [[ -n "${target}" ]] || return 1
+  resolved="$(readlink -f -- "${target}" 2>/dev/null || printf '%s' "${target}")"
+  awk -v t="${resolved}" -v raw="${target}" '
+    function unesc(s) {
+      gsub(/\\040/, " ", s)
+      gsub(/\\011/, "\t", s)
+      gsub(/\\012/, "\n", s)
+      gsub(/\\134/, "\\", s)
+      return s
+    }
+    { mp = unesc($5); if (mp == t || mp == raw) found = 1 }
+    END { exit found ? 0 : 1 }
+  ' "${MOUNTINFO_FILE:-/proc/self/mountinfo}"
+}
+
 # shellcheck disable=SC2317 # Invoked by traps.
 cleanup() {
   local rc=$? cleanup_dir cleanup_base cleanup_allowed
@@ -92,24 +140,22 @@ cleanup() {
       umount_ntfs_ro "${MNT_DIR:-}" || true
       if [[ -n "${WORK:-}" && -f "${WORK}/live-offset-nbds" ]]; then
         while IFS= read -r cleanup_nbd; do
-          if [[ -n "${cleanup_nbd}" ]]; then disconnect_live_nbd "${cleanup_nbd}" || true; fi
+          if [[ -n "${cleanup_nbd}" ]]; then disconnect_owned_nbd "${cleanup_nbd}" || true; fi
         done < "${WORK}/live-offset-nbds"
         rm -f -- "${WORK}/live-offset-nbds"
       fi
     else
-      if [[ -n "${MNT_DIR:-}" ]] && mountpoint -q "${MNT_DIR}" 2>/dev/null; then
+      if [[ -n "${MNT_DIR:-}" ]] && harness_is_mounted "${MNT_DIR}" 2>/dev/null; then
         sudo umount "${MNT_DIR}" 2>/dev/null
       fi
-      if [[ -n "${DISLOCKER_DIR:-}" ]] && mountpoint -q "${DISLOCKER_DIR}" 2>/dev/null; then
+      if [[ -n "${DISLOCKER_DIR:-}" ]] && harness_is_mounted "${DISLOCKER_DIR}" 2>/dev/null; then
         sudo umount "${DISLOCKER_DIR}" 2>/dev/null
       fi
     fi
-    if [[ -n "${NBD_DEV}" ]]; then
-      if declare -F disconnect_live_nbd >/dev/null 2>&1; then
-        disconnect_live_nbd "${NBD_DEV}" || true
-      else
-        sudo qemu-nbd --disconnect "${NBD_DEV}" 2>/dev/null || true
-      fi
+    if declare -F disconnect_owned_nbd >/dev/null 2>&1 && [[ -n "${WORK:-}" && -f "${WORK}/owned-nbds" ]]; then
+      while IFS= read -r cleanup_nbd; do
+        if [[ "${cleanup_nbd}" =~ ^/dev/nbd[0-9]+$ ]]; then disconnect_owned_nbd "${cleanup_nbd}" || true; fi
+      done < "${WORK}/owned-nbds"
     fi
   fi
   if [[ -n "${QEMU_PID}" ]] && kill -0 "${QEMU_PID}" 2>/dev/null; then
@@ -140,7 +186,13 @@ cleanup() {
       */../*|*/./*) cleanup_allowed=0 ;;
     esac
     if [[ "$cleanup_allowed" -eq 1 && -d "$cleanup_dir" && ! -L "$cleanup_dir" ]]; then
-      rm -rf -- "$cleanup_dir" || true
+      if [[ -n "${MNT_DIR:-}" ]] && harness_is_mounted "${MNT_DIR}" 2>/dev/null; then
+        echo "WARN: not removing ${cleanup_dir} because ${MNT_DIR} is still mounted" >&2
+      elif [[ -n "${DISLOCKER_DIR:-}" ]] && harness_is_mounted "${DISLOCKER_DIR}" 2>/dev/null; then
+        echo "WARN: not removing ${cleanup_dir} because ${DISLOCKER_DIR} is still mounted" >&2
+      else
+        rm -rf -- "$cleanup_dir" || true
+      fi
     fi
   done
   exit "$rc"
@@ -510,7 +562,7 @@ mount_ntfs_ro() {
       [[ -n "${dl_meta}" ]] && log_action "BitLocker metadata for ${part} (dislocker-metadata):"$'\n'"${dl_meta}"
     fi
     mkdir -p -- "${DISLOCKER_DIR}"
-    if mountpoint -q "${DISLOCKER_DIR}" 2>/dev/null; then
+    if harness_is_mounted "${DISLOCKER_DIR}" 2>/dev/null; then
       if ! umount_ntfs_ro "${mnt}"; then
         return 1
       fi
@@ -526,6 +578,31 @@ mount_ntfs_ro() {
       return 1
     fi
     local dl_file="${DISLOCKER_DIR}/dislocker-file"
+    log_dislocker_boot "${part}" "${dl_file}"
+    local boot_oem=""
+    boot_oem="$(dislocker_boot_oem "${dl_file}")"
+    if [[ "${boot_oem}" != "NTFS    " ]]; then
+      local retry
+      for retry in 1 2; do
+        log_action "Decrypted boot sector on ${part} is not NTFS (oem=$(printf '%q' "${boot_oem}")); remounting dislocker, retry ${retry}"
+        umount_ntfs_ro "${mnt}" || true
+        harness_unmount "${DISLOCKER_DIR}" || true
+        sleep 0.5
+        if harness_is_mounted "${DISLOCKER_DIR}"; then
+          log_action "WARN: dislocker mount ${DISLOCKER_DIR} is still mounted before retry ${retry}"
+          break
+        fi
+        if ! dl_err="$(sudo dislocker -V "${part}" --clearkey --readonly -- "${DISLOCKER_DIR}" 2>&1)"; then
+          log_action "WARN: dislocker retry ${retry} failed on ${part}: ${dl_err}"
+          break
+        fi
+        log_dislocker_boot "${part}" "${dl_file}"
+        boot_oem="$(dislocker_boot_oem "${dl_file}")"
+        if [[ "${boot_oem}" == "NTFS    " ]]; then
+          break
+        fi
+      done
+    fi
     if err1="$(sudo mount -o ro,loop -t ntfs-3g "${dl_file}" "${mnt}" 2>&1)"; then
       [[ "${log_err}" -eq 1 ]] && log_action "Mounted BitLocker partition ${part} read-only via dislocker --clearkey + ntfs-3g (ro,loop)"
       return 0
@@ -609,21 +686,30 @@ nbd_attached_loops() {
   return 0
 }
 
+
 harness_unmount() {
   local target="$1" attempt err=""
   [[ -n "${target}" ]] || return 0
   for attempt in 1 2 3; do
-    if ! mountpoint -q "${target}" 2>/dev/null; then
+    if ! harness_is_mounted "${target}"; then
       return 0
     fi
     if err="$(sudo umount "${target}" 2>&1)"; then
-      if ! mountpoint -q "${target}" 2>/dev/null; then
+      if ! harness_is_mounted "${target}"; then
         return 0
       fi
     fi
+    if command -v fusermount >/dev/null 2>&1; then
+      sudo fusermount -u "${target}" >/dev/null 2>&1 || true
+    elif command -v fusermount3 >/dev/null 2>&1; then
+      sudo fusermount3 -u "${target}" >/dev/null 2>&1 || true
+    fi
+    if ! harness_is_mounted "${target}"; then
+      return 0
+    fi
     if [[ "${attempt}" -ne 3 ]]; then sleep 0.2; fi
   done
-  if mountpoint -q "${target}" 2>/dev/null; then
+  if harness_is_mounted "${target}"; then
     echo "WARN: could not unmount ${target}: ${err:-still mounted}" >&2
     return 1
   fi
@@ -725,6 +811,45 @@ live_nbd_readable_parts() {
 }
 
 
+# NBD devices this run attached. Only these may be disconnected.
+record_owned_nbd() {
+  local dev="$1"
+  [[ "${dev}" =~ ^/dev/nbd[0-9]+$ ]] || return 0
+  [[ -n "${WORK:-}" && -d "${WORK}" ]] || return 0
+  if [[ -f "${WORK}/owned-nbds" ]] && grep -qxF -- "${dev}" "${WORK}/owned-nbds"; then
+    return 0
+  fi
+  printf '%s\n' "${dev}" >> "${WORK}/owned-nbds"
+}
+
+nbd_owned_by_run() {
+  local dev="$1"
+  [[ -n "${WORK:-}" && -f "${WORK}/owned-nbds" ]] || return 1
+  grep -qxF -- "${dev}" "${WORK}/owned-nbds"
+}
+
+forget_owned_nbd() {
+  local dev="$1" tmp
+  [[ -n "${WORK:-}" && -f "${WORK}/owned-nbds" ]] || return 0
+  tmp="${WORK}/owned-nbds.tmp"
+  grep -vxF -- "${dev}" "${WORK}/owned-nbds" > "${tmp}" || true
+  mv -f -- "${tmp}" "${WORK}/owned-nbds"
+}
+
+# Disconnect only a device this run attached. Never touch another job's device.
+disconnect_owned_nbd() {
+  local dev="$1"
+  if ! nbd_owned_by_run "${dev}"; then
+    return 0
+  fi
+  if disconnect_live_nbd "${dev}"; then
+    forget_owned_nbd "${dev}"
+    return 0
+  fi
+  return 1
+}
+
+
 # Print anything that still refers to this NBD device. Return 1 unless it is fully clear.
 nbd_check_clear() {
   local dev="$1" sys="${NBD_SYSFS_ROOT:-/sys/class/block}" base entry loop remaining="" size
@@ -760,7 +885,7 @@ nbd_check_clear() {
   done < <(nbd_attached_loops "${dev}")
   local mount_target
   for mount_target in "${MNT_DIR:-}" "${DISLOCKER_DIR:-}"; do
-    if [[ -n "${mount_target}" ]] && mountpoint -q "${mount_target}" 2>/dev/null; then
+    if [[ -n "${mount_target}" ]] && harness_is_mounted "${mount_target}" 2>/dev/null; then
       remaining+=" mount=${mount_target}"
     fi
   done
@@ -816,13 +941,19 @@ disconnect_live_nbd() {
 connect_live_nbd() {
   local dev="$1" log_live="${2:-0}" err=""
   require_nbd_environment
-  if ! disconnect_live_nbd "${dev}"; then
-    echo "WARN: not connecting ${dev} because the previous NBD attachment was not cleared" >&2
+  if nbd_owned_by_run "${dev}"; then
+    if ! disconnect_owned_nbd "${dev}"; then
+      echo "WARN: not connecting ${dev} because the previous NBD attachment was not cleared" >&2
+      return 1
+    fi
+  elif ! nbd_check_clear "${dev}" >/dev/null; then
+    echo "WARN: not connecting ${dev} because it is in use and was not attached by this run" >&2
     return 1
   fi
   if command -v nbd-client >/dev/null 2>&1; then
     if err="$(sudo nbd-client -N disk0 -r -b 512 127.0.0.1 "${LIVE_NBD_PORT}" "${dev}" 2>&1)"; then
       if live_nbd_dev_readable "${dev}"; then
+        record_owned_nbd "${dev}"
         return 0
       fi
       [[ "${log_live}" -eq 1 ]] && log_action "WARN: nbd-client connected ${dev} (ss=$(sudo blockdev --getss "${dev}" 2>/dev/null || echo ?), size=$(sudo blockdev --getsize64 "${dev}" 2>/dev/null || echo ?)) but reads failed; falling back to qemu-nbd --cache=none"
@@ -845,6 +976,7 @@ connect_live_nbd() {
     fi
   fi
   if err="$(sudo qemu-nbd --read-only --format=raw --cache=none --aio=threads --connect="${dev}" "nbd://127.0.0.1:${LIVE_NBD_PORT}/disk0" 2>&1)"; then
+    record_owned_nbd "${dev}"
     return 0
   fi
   [[ "${log_live}" -eq 1 ]] && log_action "WARN: live poll qemu-nbd --read-only --format=raw --cache=none --connect=${dev} nbd://127.0.0.1:${LIVE_NBD_PORT}/disk0 failed: ${err}"
@@ -948,7 +1080,7 @@ live_nbd_offset_parts() {
       while (( nbd_idx <= 7 )); do
         part_nbd="/dev/nbd${nbd_idx}"
         nbd_idx=$((nbd_idx + 1))
-        if disconnect_live_nbd "${part_nbd}"; then
+        if nbd_check_clear "${part_nbd}" >/dev/null; then
           break
         fi
         part_nbd=""
@@ -956,6 +1088,7 @@ live_nbd_offset_parts() {
       [[ -n "${part_nbd}" ]] || continue
       printf '%s\n' "${part_nbd}" >> "${WORK}/live-offset-nbds"
       if sudo qemu-nbd --read-only --format=raw --cache=none --aio=threads --offset="${off_bytes}" --connect="${part_nbd}" "nbd://127.0.0.1:${LIVE_NBD_PORT}/disk0" >/dev/null 2>&1; then
+        record_owned_nbd "${part_nbd}"
         LIVE_OFFSET_NBDS+=("${part_nbd}")
         idx=$((idx + 1))
         printf "%s\n" "${part_nbd}"
@@ -1022,12 +1155,12 @@ live_nbd_userspace_cleanup() {
   LIVE_LOOP_DEVS=()
   if [[ -f "${WORK}/live-offset-nbds" ]]; then
     while IFS= read -r dev; do
-      if [[ -n "${dev}" ]]; then disconnect_live_nbd "${dev}" || true; fi
+      if [[ -n "${dev}" ]]; then disconnect_owned_nbd "${dev}" || true; fi
     done < "${WORK}/live-offset-nbds"
     rm -f -- "${WORK}/live-offset-nbds"
   else
     for dev in "${LIVE_OFFSET_NBDS[@]:-}"; do
-      if [[ -n "${dev}" ]]; then disconnect_live_nbd "${dev}" || true; fi
+      if [[ -n "${dev}" ]]; then disconnect_owned_nbd "${dev}" || true; fi
     done
   fi
   LIVE_OFFSET_NBDS=()
@@ -1179,7 +1312,7 @@ evidence_on_disk() {
   if [[ "${use_offsets}" -eq 1 ]]; then
     live_nbd_userspace_cleanup
   fi
-  disconnect_live_nbd /dev/nbd1 || true
+  disconnect_owned_nbd /dev/nbd1 || true
   return ${found}
 }
 
@@ -1699,25 +1832,67 @@ DRIVER_EVIDENCE=0
 
 require_nbd_environment
 sudo modprobe nbd max_part=8
-# Live polling can leave kernel NBD clients behind. A stale client makes later reads
-# fail with EIO even though the partition table is still listed. Disconnect every NBD
-# device before the authoritative offline attach.
-for stale_nbd in /dev/nbd[0-9]*; do
-  [[ "${stale_nbd}" =~ ^/dev/nbd[0-9]+$ ]] || continue
-  disconnect_live_nbd "${stale_nbd}" || true
-done
+# Live polling can leave this run's kernel NBD clients behind. Disconnect only devices
+# this run attached (recorded in owned-nbds and live-offset-nbds). Never disconnect
+# a device this run did not attach.
+if [[ -n "${WORK:-}" && -f "${WORK}/live-offset-nbds" ]]; then
+  while IFS= read -r stale_nbd; do
+    if [[ "${stale_nbd}" =~ ^/dev/nbd[0-9]+$ ]]; then disconnect_owned_nbd "${stale_nbd}" || true; fi
+  done < "${WORK}/live-offset-nbds"
+fi
+if [[ -n "${WORK:-}" && -f "${WORK}/owned-nbds" ]]; then
+  while IFS= read -r stale_nbd; do
+    if [[ "${stale_nbd}" =~ ^/dev/nbd[0-9]+$ ]]; then disconnect_owned_nbd "${stale_nbd}" || true; fi
+  done < "${WORK}/owned-nbds"
+fi
 NBD_DEV="/dev/nbd0"
 OFFLINE_NBD_ERR=""
-if ! OFFLINE_NBD_ERR="$(nbd_check_clear "${NBD_DEV}")"; then
+OFFLINE_ATTACHED=0
+if nbd_owned_by_run "${NBD_DEV}" && ! disconnect_owned_nbd "${NBD_DEV}"; then
+  OFFLINE_NBD_ERR="previous attachment by this run was not cleared"
+  log_action "WARN: offline qemu-nbd attach skipped on ${NBD_DEV}; ${OFFLINE_NBD_ERR}"
+elif ! OFFLINE_NBD_ERR="$(nbd_check_clear "${NBD_DEV}")"; then
   log_action "WARN: offline qemu-nbd attach skipped on ${NBD_DEV}; device not cleared: ${OFFLINE_NBD_ERR}"
-elif ! OFFLINE_NBD_ERR="$(sudo qemu-nbd --read-only --connect="${NBD_DEV}" "${DISK_QCOW2}" 2>&1)"; then
-  log_action "WARN: offline qemu-nbd connect failed on ${NBD_DEV}: ${OFFLINE_NBD_ERR}"
+else
+  if ! OFFLINE_NBD_ERR="$(sudo qemu-nbd --read-only --connect="${NBD_DEV}" "${DISK_QCOW2}" 2>&1)"; then
+    log_action "WARN: offline qemu-nbd connect failed on ${NBD_DEV}: ${OFFLINE_NBD_ERR}"
+  else
+    record_owned_nbd "${NBD_DEV}"
+    OFFLINE_ATTACHED=1
+  fi
 fi
-sleep 2
-sudo partprobe "${NBD_DEV}" 2>/dev/null || true
-sudo udevadm settle 2>/dev/null || true
-sleep 1
-log_partition_table "${NBD_DEV}"
+if [[ "${OFFLINE_ATTACHED}" -eq 0 ]]; then
+  # Primary device is busy or failed. Use another free device this run can attach.
+  # Never inspect a device this run did not attach.
+  alt_idx=2
+  while (( alt_idx <= 15 )); do
+    alt="/dev/nbd${alt_idx}"
+    alt_idx=$((alt_idx + 1))
+    if ! nbd_check_clear "${alt}" >/dev/null; then
+      continue
+    fi
+    if ! OFFLINE_NBD_ERR="$(sudo qemu-nbd --read-only --connect="${alt}" "${DISK_QCOW2}" 2>&1)"; then
+      log_action "WARN: offline qemu-nbd connect failed on ${alt}: ${OFFLINE_NBD_ERR}"
+      continue
+    fi
+    record_owned_nbd "${alt}"
+    NBD_DEV="${alt}"
+    OFFLINE_ATTACHED=1
+    log_action "Offline qemu-nbd attached this run's image on ${NBD_DEV} because /dev/nbd0 was unavailable"
+    break
+  done
+  if [[ "${OFFLINE_ATTACHED}" -eq 0 ]]; then
+    log_action "WARN: no free NBD device for the offline kernel read; using GPT offset fallback only"
+    NBD_DEV=""
+  fi
+fi
+if [[ "${OFFLINE_ATTACHED}" -eq 1 && -n "${NBD_DEV}" ]] && nbd_owned_by_run "${NBD_DEV}"; then
+  sleep 2
+  sudo partprobe "${NBD_DEV}" 2>/dev/null || true
+  sudo udevadm settle 2>/dev/null || true
+  sleep 1
+  log_partition_table "${NBD_DEV}"
+fi
 
 copy_if() {  # copy_if <src> <dest-name>
   if sudo test -f "$1"; then
@@ -1757,6 +1932,10 @@ if [[ -z "${image_gpt}" ]]; then
   log_action "Offline image has no GPT partitions; ignoring any stale NBD partition nodes left from a previous disk"
 fi
 for part in "${NBD_DEV}p"*; do
+  # Only read partitions on a device this run attached.
+  if [[ -z "${NBD_DEV}" || "${OFFLINE_ATTACHED:-0}" -ne 1 ]] || ! nbd_owned_by_run "${NBD_DEV}"; then
+    break
+  fi
   [[ -b "${part}" ]] || continue
   part_start="$(cat "/sys/class/block/${part##*/}/start" 2>/dev/null || true)"
   part_size="$(cat "/sys/class/block/${part##*/}/size" 2>/dev/null || true)"
@@ -1838,7 +2017,7 @@ for part in "${NBD_DEV}p"*; do
   fi
 done
 
-disconnect_live_nbd "${NBD_DEV}" || true
+disconnect_owned_nbd "${NBD_DEV}" || true
 NBD_DEV=""
 
 # If kernel partition nodes returned I/O errors, read each GPT partition through a
@@ -1859,7 +2038,7 @@ if [[ "${SETUP_OK}" -eq 0 && "${FIRSTLOGON_OK}" -eq 0 ]]; then
     while (( offline_idx <= 15 )); do
       part_nbd="/dev/nbd${offline_idx}"
       offline_idx=$((offline_idx + 1))
-      if disconnect_live_nbd "${part_nbd}"; then
+      if nbd_check_clear "${part_nbd}" >/dev/null; then
         break
       fi
       part_nbd=""
@@ -1870,8 +2049,10 @@ if [[ "${SETUP_OK}" -eq 0 && "${FIRSTLOGON_OK}" -eq 0 ]]; then
     fi
     if ! sudo qemu-nbd --read-only --format=qcow2 --offset="${off_bytes}" --connect="${part_nbd}" "${DISK_QCOW2}" >/dev/null 2>&1; then
       log_action "WARN: offline offset attach failed for ${part_nbd} at byte ${off_bytes}"
+      disconnect_owned_nbd "${part_nbd}" || true
       continue
     fi
+    record_owned_nbd "${part_nbd}"
     # Identify the partition independently of kernel NBD to distinguish disk data from NBD read errors.
     offline_sig="$(python3 - "${DISK_QCOW2}" "${off_bytes}" "${WORK}" <<'PY'
 import subprocess, sys
@@ -1929,7 +2110,7 @@ PY
       fi
       umount_ntfs_ro "${MNT_DIR}" || true
     fi
-    disconnect_live_nbd "${part_nbd}" || true
+    disconnect_owned_nbd "${part_nbd}" || true
     [[ "${SETUP_OK}" -eq 1 ]] && break
   done < <(live_nbd_gpt_offsets_from_image "${DISK_QCOW2}" || true)
 fi
@@ -1938,19 +2119,33 @@ fi
 # setuperr.log and windows-panther-setuperr.log are two copies of Windows/Panther/setuperr.log.
 count_setup_errors() {
   python3 - "$1" <<'PYCOUNT'
+import os
+import stat
 import sys
 from pathlib import Path
 
+def regular_size(path):
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    return st.st_size
+
 logs = Path(sys.argv[1])
 primary = logs / "windows-panther-setuperr.log"
-if not primary.is_file() or primary.stat().st_size == 0:
+primary_size = regular_size(primary)
+if primary_size is None or primary_size == 0:
     primary = logs / "setuperr.log"
 files = [primary, logs / "winpe-setuperr.log", logs / "newos-panther-setuperr.log", logs / "bt-panther-setuperr.log"]
 count = 0
 for path in files:
-    if not path.is_file():
+    if regular_size(path) is None:
         continue
-    data = path.read_bytes()
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    with os.fdopen(fd, "rb") as fh:
+        data = fh.read()
     encoding = "utf-16" if data.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig"
     for line in data.decode(encoding, errors="replace").splitlines():
         if line.lstrip("\ufeff").strip():
