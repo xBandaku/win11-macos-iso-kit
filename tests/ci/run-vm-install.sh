@@ -54,7 +54,23 @@ Options:
                         CI only: create temporary test media that shuts down the guest
                         when first logon writes a terminal marker
   -h, --help            Show this help
+
+NBD operations run only when GITHUB_ACTIONS=true or CI=true (or CI=1).
+Set WIN11_VM_ALLOW_LOCAL_NBD=1 to explicitly allow them outside CI.
 EOF
+}
+
+# NBD and the associated mounts operate on host block devices.
+nbd_environment_allowed() {
+  [[ "${GITHUB_ACTIONS:-}" == "true" || "${CI:-}" == "true" || "${CI:-}" == "1" || "${WIN11_VM_ALLOW_LOCAL_NBD:-}" == "1" ]]
+}
+
+require_nbd_environment() {
+  if nbd_environment_allowed; then
+    return 0
+  fi
+  echo "ERROR: refusing NBD operations outside GitHub Actions/CI. Set WIN11_VM_ALLOW_LOCAL_NBD=1 to opt in explicitly." >&2
+  exit 1
 }
 
 OWNED_WORK=""
@@ -71,17 +87,29 @@ cleanup() {
   if [[ -n "${OUT_DIR:-}" && -d "${OUT_DIR}/logs" ]]; then
     printf '%s [vm-install:%s] Free disk at end of VM job: %s KiB available on /\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${LABEL}" "$(df -Pk / | awk 'NR==2 {print $4}')" >> "${OUT_DIR}/logs/driver-actions.log" 2>/dev/null || true
   fi
-  if [[ -n "${MNT_DIR:-}" ]] && mountpoint -q "${MNT_DIR}" 2>/dev/null; then
-    sudo umount "${MNT_DIR}" 2>/dev/null
-  fi
-  if [[ -n "${DISLOCKER_DIR:-}" ]] && mountpoint -q "${DISLOCKER_DIR}" 2>/dev/null; then
-    sudo umount "${DISLOCKER_DIR}" 2>/dev/null
-  fi
-  if [[ -n "${NBD_DEV}" ]]; then
-    if declare -F disconnect_live_nbd >/dev/null 2>&1; then
-      disconnect_live_nbd "${NBD_DEV}"
+  if nbd_environment_allowed; then
+    if declare -F umount_ntfs_ro >/dev/null 2>&1 && declare -F disconnect_live_nbd >/dev/null 2>&1; then
+      umount_ntfs_ro "${MNT_DIR:-}" || true
+      if [[ -n "${WORK:-}" && -f "${WORK}/live-offset-nbds" ]]; then
+        while IFS= read -r cleanup_nbd; do
+          if [[ -n "${cleanup_nbd}" ]]; then disconnect_live_nbd "${cleanup_nbd}" || true; fi
+        done < "${WORK}/live-offset-nbds"
+        rm -f -- "${WORK}/live-offset-nbds"
+      fi
     else
-      sudo qemu-nbd --disconnect "${NBD_DEV}" 2>/dev/null || true
+      if [[ -n "${MNT_DIR:-}" ]] && mountpoint -q "${MNT_DIR}" 2>/dev/null; then
+        sudo umount "${MNT_DIR}" 2>/dev/null
+      fi
+      if [[ -n "${DISLOCKER_DIR:-}" ]] && mountpoint -q "${DISLOCKER_DIR}" 2>/dev/null; then
+        sudo umount "${DISLOCKER_DIR}" 2>/dev/null
+      fi
+    fi
+    if [[ -n "${NBD_DEV}" ]]; then
+      if declare -F disconnect_live_nbd >/dev/null 2>&1; then
+        disconnect_live_nbd "${NBD_DEV}" || true
+      else
+        sudo qemu-nbd --disconnect "${NBD_DEV}" 2>/dev/null || true
+      fi
     fi
   fi
   if [[ -n "${QEMU_PID}" ]] && kill -0 "${QEMU_PID}" 2>/dev/null; then
@@ -142,6 +170,8 @@ done
 [[ -n "${OUT_DIR}" && -n "${JSON_OUT}" ]] || { echo "ERROR: --out-dir and --json-out required" >&2; exit 1; }
 [[ -z "${ANSWER_ISO}" || -f "${ANSWER_ISO}" ]] || { echo "ERROR: --answer-iso file not found: ${ANSWER_ISO}" >&2; exit 1; }
 [[ -r /dev/kvm && -w /dev/kvm ]] || { echo "ERROR: /dev/kvm not accessible; KVM is required for full Win11 VM install" >&2; exit 1; }
+
+require_nbd_environment
 
 mkdir -p -- "${OUT_DIR}/screenshots" "${OUT_DIR}/logs"
 WORK="$(mktemp -d "${RUNNER_TEMP:-/tmp}/win11-vm-${LABEL}.XXXXXX")"
@@ -464,6 +494,7 @@ log_partition_table() {
 # Windows left the volume dirty or hibernated. Never writes to the disk image (never remove_hiberfile).
 mount_ntfs_ro() {
   local part="$1" mnt="$2" log_err="${3:-0}" fstype="" err1="" err2="" err3=""
+  require_nbd_environment
   if should_skip_partition "${part}" "${log_err}"; then
     return 1
   fi
@@ -480,7 +511,9 @@ mount_ntfs_ro() {
     fi
     mkdir -p -- "${DISLOCKER_DIR}"
     if mountpoint -q "${DISLOCKER_DIR}" 2>/dev/null; then
-      sudo umount "${DISLOCKER_DIR}" 2>/dev/null || true
+      if ! umount_ntfs_ro "${mnt}"; then
+        return 1
+      fi
     fi
     local dl_err=""
     if ! dl_err="$(sudo dislocker -V "${part}" --clearkey --readonly -- "${DISLOCKER_DIR}" 2>&1)"; then
@@ -515,7 +548,7 @@ mount_ntfs_ro() {
         fi
       fi
     fi
-    sudo umount "${DISLOCKER_DIR}" 2>/dev/null || true
+    umount_ntfs_ro "${mnt}" || true
     return 1
   fi
   if err1="$(sudo mount -o ro -t ntfs-3g "${part}" "${mnt}" 2>&1)"; then
@@ -542,14 +575,84 @@ wake_display() {
   qmp mouse-move 16448 16384 >/dev/null 2>&1 || true
 }
 
+# Print loop devices attached to the current dislocker file or to the given NBD device.
+nbd_attached_loops() {
+  local dev="${1:-}" scope="${2:-all}" sys="${NBD_SYSFS_ROOT:-/sys/class/block}"
+  local entry backing loop deleted suffix matched
+  for entry in "${sys}"/loop[0-9]*; do
+    loop="${entry##*/}"
+    [[ "${loop}" =~ ^loop[0-9]+$ && -d "${entry}/loop" ]] || continue
+    backing=""
+    if [[ -r "${entry}/loop/backing_file" ]]; then
+      IFS= read -r backing < "${entry}/loop/backing_file" || true
+    else
+      backing="$(sudo cat "${entry}/loop/backing_file" 2>/dev/null || true)"
+    fi
+    [[ -n "${backing}" ]] || continue
+    deleted="${backing% (deleted)}"
+    matched=0
+    if [[ -n "${DISLOCKER_DIR:-}" ]] && [[ "${backing}" == "${DISLOCKER_DIR}/dislocker-file" || "${deleted}" == "${DISLOCKER_DIR}/dislocker-file" ]]; then
+      matched=1
+    elif [[ "${scope}" == "all" && -n "${dev}" ]]; then
+      if [[ "${deleted}" == "${dev}" ]]; then
+        matched=1
+      elif [[ "${deleted}" == "${dev}p"* ]]; then
+        suffix="${deleted#"${dev}"}"
+        suffix="${suffix#p}"
+        [[ "${suffix}" =~ ^[0-9]+$ ]] && matched=1
+      fi
+    fi
+    if [[ "${matched}" -eq 1 ]]; then
+      printf '/dev/%s\n' "${loop}"
+    fi
+  done
+  return 0
+}
+
+harness_unmount() {
+  local target="$1" attempt err=""
+  [[ -n "${target}" ]] || return 0
+  for attempt in 1 2 3; do
+    if ! mountpoint -q "${target}" 2>/dev/null; then
+      return 0
+    fi
+    if err="$(sudo umount "${target}" 2>&1)"; then
+      if ! mountpoint -q "${target}" 2>/dev/null; then
+        return 0
+      fi
+    fi
+    if [[ "${attempt}" -ne 3 ]]; then sleep 0.2; fi
+  done
+  if mountpoint -q "${target}" 2>/dev/null; then
+    echo "WARN: could not unmount ${target}: ${err:-still mounted}" >&2
+    return 1
+  fi
+  return 0
+}
+
+nbd_detach_loops() {
+  local dev="${1:-}" scope="${2:-all}" loop failed=0
+  while IFS= read -r loop; do
+    [[ -n "${loop}" ]] || continue
+    if ! sudo losetup -d "${loop}"; then
+      echo "WARN: could not detach loop device ${loop}" >&2
+      failed=1
+    fi
+  done < <(nbd_attached_loops "${dev}" "${scope}")
+  return "${failed}"
+}
+
 umount_ntfs_ro() {
-  local mnt="$1"
-  if mountpoint -q "${mnt}" 2>/dev/null; then
-    sudo umount "${mnt}" 2>/dev/null || true
+  local mnt="${1:-}" failed=0
+  # The NTFS filesystem sits on a loop device, which sits on the dislocker file.
+  if ! harness_unmount "${mnt}"; then
+    return 1
   fi
-  if [[ -n "${DISLOCKER_DIR:-}" ]] && mountpoint -q "${DISLOCKER_DIR}" 2>/dev/null; then
-    sudo umount "${DISLOCKER_DIR}" 2>/dev/null || true
+  nbd_detach_loops "" dislocker || failed=1
+  if [[ -n "${DISLOCKER_DIR:-}" ]]; then
+    harness_unmount "${DISLOCKER_DIR}" || failed=1
   fi
+  return "${failed}"
 }
 
 # Look for completion evidence on the disk while the VM runs (read-only via transient snapshot overlay).
@@ -622,8 +725,58 @@ live_nbd_readable_parts() {
 }
 
 
+# Print anything that still refers to this NBD device. Return 1 unless it is fully clear.
+nbd_check_clear() {
+  local dev="$1" sys="${NBD_SYSFS_ROOT:-/sys/class/block}" base entry loop remaining="" size
+  base="${dev##*/}"
+  if [[ -e "${sys}/${base}/size" ]]; then
+    size="$(cat "${sys}/${base}/size" 2>/dev/null || echo unknown)"
+  else
+    size=0
+  fi
+  if [[ "${size}" != "0" ]]; then
+    remaining+=" size=${size:-unknown}"
+  fi
+  if [[ -e "${sys}/${base}/pid" ]]; then
+    remaining+=" pid=$(cat "${sys}/${base}/pid" 2>/dev/null || echo present)"
+  fi
+  for entry in "${dev}"p[0-9]*; do
+    if [[ -e "${entry}" || -L "${entry}" ]]; then
+      remaining+=" partition=${entry}"
+    fi
+  done
+  for entry in "${sys}/${base}/${base}"p[0-9]*; do
+    if [[ -e "${entry}" ]]; then
+      remaining+=" kernel-partition=${entry##*/}"
+    fi
+  done
+  for entry in "${sys}/${base}"/holders/* "${sys}/${base}/${base}"p[0-9]*/holders/*; do
+    if [[ -e "${entry}" ]]; then
+      remaining+=" holder=${entry##*/}"
+    fi
+  done
+  while IFS= read -r loop; do
+    if [[ -n "${loop}" ]]; then remaining+=" loop=${loop}"; fi
+  done < <(nbd_attached_loops "${dev}")
+  local mount_target
+  for mount_target in "${MNT_DIR:-}" "${DISLOCKER_DIR:-}"; do
+    if [[ -n "${mount_target}" ]] && mountpoint -q "${mount_target}" 2>/dev/null; then
+      remaining+=" mount=${mount_target}"
+    fi
+  done
+  if [[ -n "${remaining}" ]]; then
+    printf '%s\n' "${remaining# }"
+    return 1
+  fi
+  return 0
+}
+
 disconnect_live_nbd() {
-  local dev="$1" size
+  local dev="$1" remaining="" size _settle
+  require_nbd_environment
+  # Mounts are sequential in this harness; release them before disconnecting.
+  umount_ntfs_ro "${MNT_DIR:-}" || true
+  nbd_detach_loops "${dev}" || true
   if command -v nbd-client >/dev/null 2>&1; then
     sudo nbd-client -d "${dev}" >/dev/null 2>&1 || true
   fi
@@ -635,12 +788,14 @@ disconnect_live_nbd() {
   sudo udevadm settle >/dev/null 2>&1 || true
   local settled=0
   for _settle in 1 2 3 4 5 6 7 8 9 10; do
-    size="$(cat "/sys/class/block/${dev##*/}/size" 2>/dev/null || echo 0)"
-    if [[ "${size}" == "0" && ! -e "/sys/class/block/${dev##*/}/pid" ]] && ! compgen -G "${dev}p[0-9]*" >/dev/null; then
+    if nbd_check_clear "${dev}" >/dev/null; then
       settled=1
       break
     fi
     if [[ "${_settle}" == "3" && -b "${dev}" ]]; then
+      umount_ntfs_ro "${MNT_DIR:-}" || true
+      nbd_detach_loops "${dev}" || true
+      size="$(cat "${NBD_SYSFS_ROOT:-/sys/class/block}/${dev##*/}/size" 2>/dev/null || echo 0)"
       if [[ "${size}" != "0" ]]; then
         sudo qemu-nbd --disconnect "${dev}" >/dev/null 2>&1 || true
       fi
@@ -650,21 +805,30 @@ disconnect_live_nbd() {
     sleep 0.2
   done
   if [[ "${settled}" -eq 0 ]]; then
-    echo "WARN: NBD device ${dev} still has a size or partition nodes after disconnect: size=${size:-unknown}" >&2
+    remaining="$(nbd_check_clear "${dev}" || true)"
+    echo "WARN: NBD device ${dev} still has a size or partition nodes after disconnect: ${remaining}" >&2
+    return 1
   fi
+  return 0
 }
 
 
 connect_live_nbd() {
   local dev="$1" log_live="${2:-0}" err=""
-  disconnect_live_nbd "${dev}"
+  require_nbd_environment
+  if ! disconnect_live_nbd "${dev}"; then
+    echo "WARN: not connecting ${dev} because the previous NBD attachment was not cleared" >&2
+    return 1
+  fi
   if command -v nbd-client >/dev/null 2>&1; then
     if err="$(sudo nbd-client -N disk0 -r -b 512 127.0.0.1 "${LIVE_NBD_PORT}" "${dev}" 2>&1)"; then
       if live_nbd_dev_readable "${dev}"; then
         return 0
       fi
       [[ "${log_live}" -eq 1 ]] && log_action "WARN: nbd-client connected ${dev} (ss=$(sudo blockdev --getss "${dev}" 2>/dev/null || echo ?), size=$(sudo blockdev --getsize64 "${dev}" 2>/dev/null || echo ?)) but reads failed; falling back to qemu-nbd --cache=none"
-      disconnect_live_nbd "${dev}"
+      if ! disconnect_live_nbd "${dev}"; then
+        return 1
+      fi
     else
       if [[ "${NBD_CLIENT_DIAG_LOGGED:-0}" -eq 0 ]]; then
         NBD_CLIENT_DIAG_LOGGED=1
@@ -759,11 +923,16 @@ PY
 }
 
 live_nbd_offset_parts() {
+  require_nbd_environment
   local dev="$1"
   local off_bytes size_bytes loopdev part_nbd idx=0 nbd_idx=2
   local dev_ok=0
   LIVE_LOOP_DEVS=()
   LIVE_OFFSET_NBDS=()
+  # This function runs in a process substitution, so persist offset devices for the parent.
+  if [[ -n "${WORK:-}" && -d "${WORK}" ]]; then
+    : > "${WORK}/live-offset-nbds"
+  fi
   if live_nbd_dev_readable "${dev}"; then
     dev_ok=1
   fi
@@ -775,9 +944,17 @@ live_nbd_offset_parts() {
       idx=$((idx + 1))
       printf "%s\n" "${loopdev}"
     elif [[ -n "${LIVE_NBD_PORT:-}" && "${nbd_idx}" -le 7 ]]; then
-      part_nbd="/dev/nbd${nbd_idx}"
-      nbd_idx=$((nbd_idx + 1))
-      disconnect_live_nbd "${part_nbd}"
+      part_nbd=""
+      while (( nbd_idx <= 7 )); do
+        part_nbd="/dev/nbd${nbd_idx}"
+        nbd_idx=$((nbd_idx + 1))
+        if disconnect_live_nbd "${part_nbd}"; then
+          break
+        fi
+        part_nbd=""
+      done
+      [[ -n "${part_nbd}" ]] || continue
+      printf '%s\n' "${part_nbd}" >> "${WORK}/live-offset-nbds"
       if sudo qemu-nbd --read-only --format=raw --cache=none --aio=threads --offset="${off_bytes}" --connect="${part_nbd}" "nbd://127.0.0.1:${LIVE_NBD_PORT}/disk0" >/dev/null 2>&1; then
         LIVE_OFFSET_NBDS+=("${part_nbd}")
         idx=$((idx + 1))
@@ -836,13 +1013,23 @@ live_nbd_bounded_efi_probe() {
 
 live_nbd_userspace_cleanup() {
   local dev
+  require_nbd_environment
+  umount_ntfs_ro "${MNT_DIR:-}" || true
+  nbd_detach_loops /dev/nbd1 || true
   for dev in "${LIVE_LOOP_DEVS[@]:-}"; do
     if [[ -n "${dev}" ]]; then sudo losetup -d "${dev}" 2>/dev/null || true; fi
   done
   LIVE_LOOP_DEVS=()
-  for dev in "${LIVE_OFFSET_NBDS[@]:-}"; do
-    if [[ -n "${dev}" ]]; then disconnect_live_nbd "${dev}"; fi
-  done
+  if [[ -f "${WORK}/live-offset-nbds" ]]; then
+    while IFS= read -r dev; do
+      if [[ -n "${dev}" ]]; then disconnect_live_nbd "${dev}" || true; fi
+    done < "${WORK}/live-offset-nbds"
+    rm -f -- "${WORK}/live-offset-nbds"
+  else
+    for dev in "${LIVE_OFFSET_NBDS[@]:-}"; do
+      if [[ -n "${dev}" ]]; then disconnect_live_nbd "${dev}" || true; fi
+    done
+  fi
   LIVE_OFFSET_NBDS=()
   rm -f -- "${WORK}/live-nbd.raw" "${WORK}/live-efi-bounded.img" "${WORK}/live-gpt-hdr.bin"
 }
@@ -910,6 +1097,7 @@ PY
 }
 
 evidence_on_disk() {
+  require_nbd_environment
   local found=1 part log_live=0
   [[ "${DESKTOP_SEEN:-0}" -eq 1 ]] && log_live=1
   sudo modprobe nbd max_part=8 2>/dev/null || true
@@ -984,14 +1172,14 @@ evidence_on_disk() {
           found=0
         fi
       fi
-      umount_ntfs_ro "${MNT_DIR}"
+      umount_ntfs_ro "${MNT_DIR}" || true
     fi
     [[ ${found} -eq 0 ]] && break
   done
   if [[ "${use_offsets}" -eq 1 ]]; then
     live_nbd_userspace_cleanup
   fi
-  disconnect_live_nbd /dev/nbd1
+  disconnect_live_nbd /dev/nbd1 || true
   return ${found}
 }
 
@@ -1066,7 +1254,7 @@ if len(disk)==2 and len(nxt)==2:
     print(int(disk[0]), int(disk[1]), int(nxt[0]), int(nxt[1]))
 ' "${disk_json}" 2>/dev/null || true)"
   if [[ "${DISK_ATTEMPTS}" -le 5 && -n "${disk_xy}" ]]; then
-    read -r disk_ax disk_ay next_ax next_ay <<< "${disk_xy}"
+    IFS=' ' read -r disk_ax disk_ay next_ax next_ay <<< "${disk_xy}"
     log_action "Disk page attempt ${DISK_ATTEMPTS}: mouse-click Disk 0 (${disk_ax},${disk_ay}), then Next (${next_ax},${next_ay})"
     qmp click "${disk_ax}" "${disk_ay}" || log_action "WARN: QMP click Disk 0 failed"
     sleep 1
@@ -1301,7 +1489,7 @@ sample_host_resources() {
   local now cpu io alloc
   now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   cpu="$(ps -p "${QEMU_PID}" -o pcpu= 2>/dev/null | tr -d ' ' || true)"
-  io="$(awk '/^(read_bytes|write_bytes):/ {printf "%s=%s ", $1, $2}' "/proc/${QEMU_PID}/io" 2>/dev/null || true)"
+  io="$(awk '/^(read_bytes|write_bytes):/ {sub(/:$/, "", $1); printf "%s=%s ", $1, $2}' "/proc/${QEMU_PID}/io" 2>/dev/null || true)"
   alloc="$(qemu-img info -f qcow2 --output=json "${DISK_QCOW2}" 2>/dev/null | python3 -c 'import json,sys
 try:
     d=json.load(sys.stdin)
@@ -1509,17 +1697,20 @@ SETUPERR_LINES=0
 SETUP_OK=0
 DRIVER_EVIDENCE=0
 
+require_nbd_environment
 sudo modprobe nbd max_part=8
 # Live polling can leave kernel NBD clients behind. A stale client makes later reads
 # fail with EIO even though the partition table is still listed. Disconnect every NBD
 # device before the authoritative offline attach.
 for stale_nbd in /dev/nbd[0-9]*; do
   [[ "${stale_nbd}" =~ ^/dev/nbd[0-9]+$ ]] || continue
-  disconnect_live_nbd "${stale_nbd}"
+  disconnect_live_nbd "${stale_nbd}" || true
 done
 NBD_DEV="/dev/nbd0"
 OFFLINE_NBD_ERR=""
-if ! OFFLINE_NBD_ERR="$(sudo qemu-nbd --read-only --connect="${NBD_DEV}" "${DISK_QCOW2}" 2>&1)"; then
+if ! OFFLINE_NBD_ERR="$(nbd_check_clear "${NBD_DEV}")"; then
+  log_action "WARN: offline qemu-nbd attach skipped on ${NBD_DEV}; device not cleared: ${OFFLINE_NBD_ERR}"
+elif ! OFFLINE_NBD_ERR="$(sudo qemu-nbd --read-only --connect="${NBD_DEV}" "${DISK_QCOW2}" 2>&1)"; then
   log_action "WARN: offline qemu-nbd connect failed on ${NBD_DEV}: ${OFFLINE_NBD_ERR}"
 fi
 sleep 2
@@ -1571,7 +1762,7 @@ for part in "${NBD_DEV}p"*; do
   part_size="$(cat "/sys/class/block/${part##*/}/size" 2>/dev/null || true)"
   part_current=0
   if [[ "${part_start}" =~ ^[0-9]+$ && "${part_size}" =~ ^[0-9]+$ ]]; then
-    while read -r expected_start expected_size; do
+    while IFS=' ' read -r expected_start expected_size; do
       if [[ -n "${expected_start}" && $((10#${part_start} * 512)) -eq "${expected_start}" && $((10#${part_size} * 512)) -eq "${expected_size}" ]]; then
         part_current=1
       fi
@@ -1635,9 +1826,6 @@ for part in "${NBD_DEV}p"*; do
       elif [[ -f "${OUT_DIR}/logs/first-logon.done" || -f "${OUT_DIR}/logs/kit-state-first-logon.done" ]]; then
         FIRSTLOGON_OK=1
       fi
-      if [[ -f "${OUT_DIR}/logs/setuperr.log" ]]; then
-        SETUPERR_LINES="$(wc -l < "${OUT_DIR}/logs/setuperr.log" | tr -d ' ')"
-      fi
       if [[ -n "${EXPECT_DRIVER}" ]]; then
         for f in "${OUT_DIR}/logs/setupact.log" "${OUT_DIR}/logs/winpe-setupact.log"; do
           if [[ -f "${f}" ]] && grep -qiF "${EXPECT_DRIVER}" "${f}"; then
@@ -1646,11 +1834,11 @@ for part in "${NBD_DEV}p"*; do
         done
       fi
     fi
-    umount_ntfs_ro "${MNT_DIR}"
+    umount_ntfs_ro "${MNT_DIR}" || true
   fi
 done
 
-disconnect_live_nbd "${NBD_DEV}"
+disconnect_live_nbd "${NBD_DEV}" || true
 NBD_DEV=""
 
 # If kernel partition nodes returned I/O errors, read each GPT partition through a
@@ -1667,9 +1855,19 @@ if [[ "${SETUP_OK}" -eq 0 && "${FIRSTLOGON_OK}" -eq 0 ]]; then
   while IFS=" " read -r off_bytes size_bytes; do
     [[ -n "${off_bytes}" && -n "${size_bytes}" ]] || continue
     (( offline_idx <= 15 )) || break
-    part_nbd="/dev/nbd${offline_idx}"
-    offline_idx=$((offline_idx + 1))
-    disconnect_live_nbd "${part_nbd}"
+    part_nbd=""
+    while (( offline_idx <= 15 )); do
+      part_nbd="/dev/nbd${offline_idx}"
+      offline_idx=$((offline_idx + 1))
+      if disconnect_live_nbd "${part_nbd}"; then
+        break
+      fi
+      part_nbd=""
+    done
+    if [[ -z "${part_nbd}" ]]; then
+      log_action "WARN: no cleared NBD device available for offline offset mapping"
+      break
+    fi
     if ! sudo qemu-nbd --read-only --format=qcow2 --offset="${off_bytes}" --connect="${part_nbd}" "${DISK_QCOW2}" >/dev/null 2>&1; then
       log_action "WARN: offline offset attach failed for ${part_nbd} at byte ${off_bytes}"
       continue
@@ -1729,12 +1927,38 @@ PY
           FIRSTLOGON_OK=1
         fi
       fi
-      umount_ntfs_ro "${MNT_DIR}"
+      umount_ntfs_ro "${MNT_DIR}" || true
     fi
-    disconnect_live_nbd "${part_nbd}"
+    disconnect_live_nbd "${part_nbd}" || true
     [[ "${SETUP_OK}" -eq 1 ]] && break
   done < <(live_nbd_gpt_offsets_from_image "${DISK_QCOW2}" || true)
 fi
+
+# Count the Setup error entries collected by either the primary or the fallback path.
+# setuperr.log and windows-panther-setuperr.log are two copies of Windows/Panther/setuperr.log.
+count_setup_errors() {
+  python3 - "$1" <<'PYCOUNT'
+import sys
+from pathlib import Path
+
+logs = Path(sys.argv[1])
+primary = logs / "windows-panther-setuperr.log"
+if not primary.is_file() or primary.stat().st_size == 0:
+    primary = logs / "setuperr.log"
+files = [primary, logs / "winpe-setuperr.log", logs / "newos-panther-setuperr.log", logs / "bt-panther-setuperr.log"]
+count = 0
+for path in files:
+    if not path.is_file():
+        continue
+    data = path.read_bytes()
+    encoding = "utf-16" if data.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig"
+    for line in data.decode(encoding, errors="replace").splitlines():
+        if line.lstrip("\ufeff").strip():
+            count += 1
+print(count)
+PYCOUNT
+}
+SETUPERR_LINES="$(count_setup_errors "${OUT_DIR}/logs")"
 
 # Offline evidence confirms Windows started even when periodic screenshots missed Setup.
 if [[ "${NO_BOOTABLE_DEVICE}" -eq 0 ]]; then

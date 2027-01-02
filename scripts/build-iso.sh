@@ -895,7 +895,7 @@ merge_overlay() {
   if [[ -L "${ov_unattend}" ]]; then
     die "overlay autounattend.xml is a symbolic link; refusing to copy it"
   fi
-  python3 "${SCRIPT_DIR}/check-baseline-release.py" --root "${KIT_ROOT}" || die "Test-only baseline answer file guard failed"
+  python3 "${SCRIPT_DIR}/check-baseline-release.py" --root "${KIT_ROOT}" --overlay "${OVERLAY_DIR}" || die "Test-only baseline answer file guard failed"
   ov_oem="${OVERLAY_DIR}/sources/\$OEM\$"
   [[ -d "${ov_oem}" ]] || die "overlay is missing sources/\$OEM\$/: ${ov_oem}"
 

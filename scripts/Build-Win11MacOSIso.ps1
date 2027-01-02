@@ -348,6 +348,44 @@ function Merge-Overlay {
             $findings.Add("${rel}: test-only baseline shutdown command in release answer file")
         }
     }
+    $defaultOverlayPath = [IO.Path]::GetFullPath((Join-Path $kitRootForGuard 'iso-overlay')).TrimEnd('\', '/')
+    $overlayRootItem = Get-Item -LiteralPath $Overlay -Force -ErrorAction Stop
+    $overlayPath = [IO.Path]::GetFullPath($overlayRootItem.FullName).TrimEnd('\', '/')
+    $pathComparison = [StringComparison]::Ordinal
+    if ([IO.Path]::DirectorySeparatorChar -eq '\') { $pathComparison = [StringComparison]::OrdinalIgnoreCase }
+    if (-not [string]::Equals($overlayPath, $defaultOverlayPath, $pathComparison)) {
+        if ($overlayRootItem.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            $findings.Add("overlay/.: symlink or reparse point")
+        } else {
+            $overlayItems = @(Get-ChildItem -LiteralPath $overlayRootItem.FullName -Recurse -Force -ErrorAction Stop)
+            foreach ($overlayItem in $overlayItems) {
+                $overlayRel = $overlayItem.FullName.Substring($overlayRootItem.FullName.Length).TrimStart('\', '/').Replace('\', '/')
+                $label = 'overlay/' + $overlayRel
+                $overlayBase = $overlayItem.Name.ToLowerInvariant()
+                if ($overlayItem.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                    if ($answerNames -contains $overlayBase) { $findings.Add("${label}: symlinked answer file") }
+                    else { $findings.Add("${label}: symlink or reparse point") }
+                    continue
+                }
+                if ($overlayItem.PSIsContainer) { continue }
+                if ($overlayBase -eq $baselineName) {
+                    $findings.Add("${label}: test-only baseline answer file outside tests/ci/fixtures")
+                }
+                $overlayBytes = [IO.File]::ReadAllBytes($overlayItem.FullName)
+                if ($overlayBytes.Length -ge 2 -and $overlayBytes[0] -eq 0xFF -and $overlayBytes[1] -eq 0xFE) { $overlayText = [Text.Encoding]::Unicode.GetString($overlayBytes, 2, $overlayBytes.Length - 2) }
+                elseif ($overlayBytes.Length -ge 2 -and $overlayBytes[0] -eq 0xFE -and $overlayBytes[1] -eq 0xFF) { $overlayText = [Text.Encoding]::BigEndianUnicode.GetString($overlayBytes, 2, $overlayBytes.Length - 2) }
+                elseif ($overlayBytes.Length -ge 2 -and ($overlayBytes[1] -eq 0 -or $overlayBytes[0] -eq 0)) { $overlayText = [Text.Encoding]::Unicode.GetString($overlayBytes) }
+                else { $overlayText = [Text.Encoding]::UTF8.GetString($overlayBytes) }
+                $overlayLow = $overlayText.ToLowerInvariant()
+                if ($overlayLow.Contains($baselineName) -or $overlayLow.Contains($signature) -or $overlayLow.Contains($marker) -or $overlayLow.Contains($shutdownNote)) {
+                    $findings.Add("${label}: test-only baseline content outside tests/ci")
+                }
+                if ($shutdownCmd.IsMatch($overlayLow)) {
+                    $findings.Add("${label}: test-only baseline shutdown command in release answer file")
+                }
+            }
+        }
+    }
     if ($findings.Count -gt 0) {
         throw ('Test-only baseline answer file guard failed: ' + ($findings -join '; '))
     }

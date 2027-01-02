@@ -117,7 +117,7 @@ with open(os.environ["TEST_QEMU"], "w") as f:
             "--out-dir", str(out), "--json-out", str(result)] + VARIANTS[variant]
     if variant == "baseline":
         args += ["--answer-iso", str(answer)]
-    env = dict(os.environ, PATH=str(bins) + os.pathsep + os.environ["PATH"],
+    env = dict(os.environ, GITHUB_ACTIONS="true", PATH=str(bins) + os.pathsep + os.environ["PATH"],
                RUNNER_TEMP=str(tmp_path), TEST_WORK=str(tmp_path / "work.json"),
                TEST_QEMU=str(tmp_path / "qemu.json"), TEST_FAILURE=failure or "",
                PYTHONDONTWRITEBYTECODE="1")

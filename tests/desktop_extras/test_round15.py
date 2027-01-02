@@ -231,7 +231,12 @@ def _extract_vm_funcs(tmp_path: Path) -> Path:
     a = src.index("live_nbd_free_kb()")
     b = src.index('\nMNT_DIR="${WORK}/mnt"', a)
     out = tmp_path / "nbd_funcs.sh"
-    out.write_text(src[a:b] + "\n", encoding="utf-8")
+    ga = src.index("# NBD and the associated mounts operate on host block devices.")
+    gb = src.index('OWNED_WORK=""', ga)
+    ua = src.index("nbd_attached_loops()")
+    ub = src.index("# Look for completion evidence on the disk while the VM runs", ua)
+    prefix = "export WIN11_VM_ALLOW_LOCAL_NBD=1\n"
+    out.write_text(prefix + src[ga:gb] + src[ua:ub] + src[a:b] + "\n", encoding="utf-8")
     return out
 
 
