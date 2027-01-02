@@ -4,7 +4,9 @@
 PASS requires first-logon evidence: first-logon.log or the kit marker
 state/first-logon.done. For the stock baseline, the test-only answer file writes
 C:\\Windows\\Temp\\baseline-first-logon.marker, which the harness reports as
-first-logon evidence.
+first-logon evidence. The baseline answer file also schedules a guest shutdown after that
+marker is written. A baseline PASS means stock Windows reached first logon and the
+marker was read; it does not test kit customization.
 
 SetupComplete alone is PASS-pending, not PASS. A timeout, missing first-logon
 evidence, or a QEMU error is FAIL. Standard library only.

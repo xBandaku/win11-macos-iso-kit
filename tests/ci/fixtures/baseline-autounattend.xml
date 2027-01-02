@@ -105,6 +105,12 @@
           <Description>QA-TEST-ONLY-BASELINE-AUTOUNATTEND first-logon marker</Description>
           <RequiresUserInput>false</RequiresUserInput>
         </SynchronousCommand>
+        <SynchronousCommand wcm:action="add">
+          <Order>2</Order>
+          <CommandLine>cmd.exe /c shutdown.exe /s /t 120 /c "QA-TEST-ONLY-BASELINE-AUTOUNATTEND first logon reached; shutting down"</CommandLine>
+          <Description>QA-TEST-ONLY-BASELINE-AUTOUNATTEND completion shutdown</Description>
+          <RequiresUserInput>false</RequiresUserInput>
+        </SynchronousCommand>
       </FirstLogonCommands>
     </component>
   </settings>

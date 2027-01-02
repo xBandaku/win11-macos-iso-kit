@@ -651,14 +651,42 @@ $reqFile = Join-Path $agentRoot 'requirements.lock'
 $pipLockFile = Join-Path $agentRoot 'pip.lock'
 $buildLockFile = Join-Path $agentRoot 'build-requirements.lock'
 
+function Stop-WinMacOSPipProcessTree {
+    param([Parameter(Mandatory = $true)][int]$ProcessId)
+    # Kill only the pip child and its descendants (for example sdist build subprocesses).
+    $taskkill = Join-Path $env:SystemRoot 'System32\taskkill.exe'
+    if (Test-Path -LiteralPath $taskkill) {
+        & $taskkill /PID $ProcessId /T /F 2>&1 | Out-Null
+    }
+    try {
+        $proc = Get-Process -Id $ProcessId -ErrorAction SilentlyContinue
+        if ($proc) { $proc.Kill() }
+    } catch {}
+}
+
+function Write-WinMacOSPipLog {
+    param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Text)
+    try {
+        $logDir = Join-Path $kitRoot 'logs'
+        if (-not (Test-Path -LiteralPath $logDir)) { return }
+        Assert-WinMacOSNoReparsePoint -Path $logDir -ErrorAction Stop
+        $pipLog = Join-Path $logDir 'agent-control-pip.log'
+        if (Test-Path -LiteralPath $pipLog) { Assert-WinMacOSNoReparsePoint -Path $pipLog -ErrorAction Stop }
+        [System.IO.File]::AppendAllText($pipLog, $Text, (New-Object System.Text.UTF8Encoding($false)))
+    } catch {}
+}
+
 function Invoke-WinMacOSLockedPip {
     param(
         [Parameter(Mandatory = $true)][string]$Step,
         [Parameter(Mandatory = $true)][string[]]$PipArguments
     )
+    # Each step is a bounded child process. A timeout kills only that child tree.
+    $pipStepTimeoutSec = 600
     $failure = $null
     $previousConfig = [System.Environment]::GetEnvironmentVariable('PIP_CONFIG_FILE', 'Process')
     $savedEnvironment = @{}
+    $stamp = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
     try {
         $environmentNames = @([System.Environment]::GetEnvironmentVariables('Process').Keys | ForEach-Object { [string]$_ })
         foreach ($environmentName in $environmentNames) {
@@ -670,14 +698,44 @@ function Invoke-WinMacOSLockedPip {
             }
         }
         $env:PIP_CONFIG_FILE = 'NUL'
-        $global:LASTEXITCODE = 1
-        & $venvPython -I -m pip @PipArguments
-        if ($LASTEXITCODE -ne 0) {
-            $failure = "exit code $LASTEXITCODE"
+        $childArgs = @('-I', '-m', 'pip') + @($PipArguments)
+        if (@($PipArguments) -contains 'install') {
+            $childArgs = @($childArgs | Where-Object { $_ -ne '--quiet' })
+            $childArgs += @('--timeout', '30', '--retries', '3', '--progress-bar', 'off', '-v')
         }
+        $quoted = foreach ($a in $childArgs) {
+            if ($a -match '[\s"]') { '"' + ($a -replace '"', '\"') + '"' } else { $a }
+        }
+        $pipTemp = [System.IO.Path]::GetTempPath()
+        if (-not (Test-Path -LiteralPath $pipTemp)) { New-Item -ItemType Directory -Path $pipTemp -Force | Out-Null }
+        $outFile = Join-Path $pipTemp ('winmacos-pip-' + [guid]::NewGuid().ToString('N') + '.out')
+        $errFile = $outFile + '.err'
+        Write-WinMacOSPipLog -Text ("[$stamp] START $Step : python " + ($quoted -join ' ') + [char]10)
+        $proc = Start-Process -FilePath $venvPython -ArgumentList ($quoted -join ' ') -NoNewWindow -PassThru -RedirectStandardOutput $outFile -RedirectStandardError $errFile
+        # Windows PowerShell 5.1 returns a null ExitCode unless the handle is cached before exit.
+        if ($proc -is [System.Diagnostics.Process]) { try { $null = $proc.Handle } catch {} }
+        if (-not $proc.WaitForExit($pipStepTimeoutSec * 1000)) {
+            Stop-WinMacOSPipProcessTree -ProcessId $proc.Id
+            try { [void]$proc.WaitForExit(10000) } catch {}
+            $failure = "timed out after $pipStepTimeoutSec s; killed pip process tree PID $($proc.Id)"
+        } else {
+            $proc.WaitForExit()
+            if ($proc.ExitCode -ne 0) {
+                $failure = "exit code $($proc.ExitCode)"
+            }
+        }
+        foreach ($pair in @(@('stdout', $outFile), @('stderr', $errFile))) {
+            $text = ''
+            try { if (Test-Path -LiteralPath $pair[1]) { $text = [System.IO.File]::ReadAllText($pair[1]) } } catch {}
+            Write-WinMacOSPipLog -Text ("--- $Step $($pair[0]) ---" + [char]10 + $text + [char]10)
+            Remove-Item -LiteralPath $pair[1] -Force -ErrorAction SilentlyContinue
+        }
+        $stamp = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+        Write-WinMacOSPipLog -Text ("[$stamp] END $Step : " + $(if ($failure) { $failure } else { 'exit code 0' }) + [char]10)
     }
     catch {
         $failure = $_.Exception.Message
+        Write-WinMacOSPipLog -Text ("[$stamp] ERROR $Step : $failure" + [char]10)
     }
     finally {
         foreach ($environmentName in @($savedEnvironment.Keys)) {

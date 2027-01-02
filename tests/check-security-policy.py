@@ -199,7 +199,9 @@ def lockcheck_installer_uses_hashed_locks_and_fails_closed():
     assert all("'--no-binary'" not in c for c in installs[:-1])
 
     block = text[text.index("$reqFile = "):text.index("# 2. Generate 256-bit")]
-    assert "$LASTEXITCODE -ne 0" in block
+    assert "$null = $proc.Handle" in block
+    assert "$proc.ExitCode -ne 0" in block and "WaitForExit($pipStepTimeoutSec * 1000)" in block
+    assert "Stop-WinMacOSPipProcessTree -ProcessId $proc.Id" in block
     assert "Required hash lock file is missing" in block
     failure = block[block.rindex("catch {"):]
     assert "Write-WinMacOSLog" in failure and "-Level 'ERROR'" in failure
@@ -362,12 +364,12 @@ def lockcheck_pip_installs_disable_cache():
 def lockcheck_pip_is_isolated():
     code = _lock_installer_code()
     pip = _lock_ps_function(code, "Invoke-WinMacOSLockedPip")
-    invocations = re.findall(r"(?m)^\s*&.*-m\s+pip\b.*$", code)
-    assert [x.strip() for x in invocations] == ["& $venvPython -I -m pip @PipArguments"], \
+    invocations = re.findall(r"(?m)^\s*\$childArgs = .*pip.*$", code)
+    assert [x.strip() for x in invocations] == ["$childArgs = @('-I', '-m', 'pip') + @($PipArguments)"], \
         "pip must run with isolated Python (-I -m pip)"
     _lock_before(pip, "$previousConfig = [System.Environment]::GetEnvironmentVariable('PIP_CONFIG_FILE', 'Process')",
                  "$env:PIP_CONFIG_FILE = 'NUL'", "save the previous PIP_CONFIG_FILE")
-    _lock_before(pip, "$env:PIP_CONFIG_FILE = 'NUL'", "& $venvPython -I -m pip", "set PIP_CONFIG_FILE before pip")
+    _lock_before(pip, "$env:PIP_CONFIG_FILE = 'NUL'", "$childArgs = @(", "set PIP_CONFIG_FILE before pip")
     assert "finally {" in pip, "pip environment must be restored in finally"
     final = pip[pip.index("finally {"):]
     assert "if ($null -eq $previousConfig)" in final

@@ -1108,6 +1108,35 @@ try {
         }
     }
 
+    # Agent Control installation is non-critical: a failure or timeout keeps first-logon.done
+    # reachable, but the Trust Report must show it as FAIL.
+    $agentReportFailed = $false
+    $agentReportReason = ''
+    if ((Test-Path variable:agentInstallFailed) -and $agentInstallFailed) {
+        $agentReportFailed = $true
+        $agentReportReason = 'Install-AgentControl.ps1 failed'
+    }
+    try {
+        $agentMarkerPath = Join-Path (Join-Path $kitRoot 'agent-control') 'install-failed'
+        if (Test-Path -LiteralPath $agentMarkerPath) {
+            $agentReportFailed = $true
+            if (-not $agentReportReason) { $agentReportReason = 'install-failed marker present' }
+        }
+    } catch {
+        $agentReportFailed = $true
+        $agentReportReason = 'could not inspect install-failed marker: ' + $_.Exception.Message
+    }
+    $trustEntries.Add([PSCustomObject]@{
+        Name      = 'Agent Control (hash-locked pip installation)'
+        Source    = 'https://pypi.org/simple (requirements.lock, pip.lock, build-requirements.lock)'
+        Version   = 'hash-locked'
+        Sha256    = 'see agent-integrity.sha256'
+        HashCheck = 'required (--require-hashes)'
+        Policy    = 'hash-locked'
+        Signer    = 'not applicable'
+        Result    = if ($agentReportFailed) { 'FAIL (' + $agentReportReason + '; see logs\agent-install.log and logs\agent-control-pip.log)' } else { 'PASS (hash-locked installation completed)' }
+    })
+
     try {
         $expectedReportPath = Join-Path $kitRoot 'logs\trust-report.txt'
         $reportPath = Write-WinMacOSTrustReport -Entries $trustEntries.ToArray() -ErrorAction Stop

@@ -818,6 +818,47 @@ live_nbd_userspace_cleanup() {
   rm -f -- "${WORK}/live-nbd.raw" "${WORK}/live-efi-bounded.img" "${WORK}/live-gpt-hdr.bin"
 }
 
+live_nbd_gpt_offsets_from_image() {
+  local image="$1"
+  local hdr_bin="${WORK:-/tmp}/offline-gpt-hdr.bin"
+  rm -f -- "${hdr_bin}"
+  qemu-img dd -f qcow2 -O raw bs=4096 count=16 if="${image}" of="${hdr_bin}" >/dev/null 2>&1 || true
+  if [[ ! -s "${hdr_bin}" ]]; then
+    return 0
+  fi
+  python3 - "${hdr_bin}" <<'PY'
+import struct, sys
+from pathlib import Path
+data = Path(sys.argv[1]).read_bytes()
+sector_size = None
+for ss in (512, 4096):
+    if len(data) >= ss + 92 and data[ss:ss + 8] == b"EFI PART":
+        sector_size = ss
+        break
+if sector_size is None:
+    sys.exit(0)
+hdr = data[sector_size:sector_size + 92]
+part_lba = struct.unpack_from("<Q", hdr, 72)[0]
+num = struct.unpack_from("<I", hdr, 80)[0]
+entsz = struct.unpack_from("<I", hdr, 84)[0]
+if entsz < 56 or num == 0:
+    sys.exit(0)
+table_off = part_lba * sector_size
+if table_off >= len(data):
+    sys.exit(0)
+table = data[table_off:]
+for i in range(min(num, len(table) // entsz)):
+    e = table[i * entsz:(i + 1) * entsz]
+    if len(e) < 48 or e[:16] == bytes([0]) * 16:
+        continue
+    start_lba = struct.unpack_from("<Q", e, 32)[0]
+    end_lba = struct.unpack_from("<Q", e, 40)[0]
+    if end_lba >= start_lba:
+        print(start_lba * sector_size, (end_lba - start_lba + 1) * sector_size)
+PY
+  rm -f -- "${hdr_bin}"
+}
+
 evidence_on_disk() {
   local found=1 part log_live=0
   [[ "${DESKTOP_SEEN:-0}" -eq 1 ]] && log_live=1
@@ -1330,6 +1371,12 @@ elif kill -0 "${QEMU_PID}" 2>/dev/null; then
   fi
 fi
 
+if [[ "${LABEL}" == "baseline" && "${TIMED_OUT}" -eq 0 && -f "${QMP_EVENTS}" ]] && grep -q '^SHUTDOWN$' "${QMP_EVENTS}"; then
+  GUEST_SHUTDOWN=1
+  log_action "Baseline guest shut itself down after the test-only answer file scheduled shutdown; reading the baseline first-logon marker offline"
+elif [[ "${LABEL}" == "baseline" && "${TIMED_OUT}" -eq 1 ]]; then
+  log_action "Baseline did not shut itself down before the timeout; offline marker read follows the harness ACPI shutdown"
+fi
 if [[ "${CI_COMPLETION}" -eq 1 && "${TIMED_OUT}" -eq 0 && "${NO_BOOTABLE_DEVICE}" -eq 0 && -z "${GUEST_CRASH}" && "${REBOOT_INTO_MEDIA}" -eq 0 ]]; then
   sleep 1
   if [[ -f "${QMP_EVENTS}" ]] && grep -q '^SHUTDOWN$' "${QMP_EVENTS}"; then
@@ -1356,8 +1403,18 @@ SETUP_OK=0
 DRIVER_EVIDENCE=0
 
 sudo modprobe nbd max_part=8
+# Live polling can leave kernel NBD clients behind. A stale client makes later reads
+# fail with EIO even though the partition table is still listed. Disconnect every NBD
+# device before the authoritative offline attach.
+for stale_nbd in /dev/nbd[0-9]*; do
+  [[ "${stale_nbd}" =~ ^/dev/nbd[0-9]+$ ]] || continue
+  disconnect_live_nbd "${stale_nbd}"
+done
 NBD_DEV="/dev/nbd0"
-sudo qemu-nbd --read-only --connect="${NBD_DEV}" "${DISK_QCOW2}"
+OFFLINE_NBD_ERR=""
+if ! OFFLINE_NBD_ERR="$(sudo qemu-nbd --read-only --connect="${NBD_DEV}" "${DISK_QCOW2}" 2>&1)"; then
+  log_action "WARN: offline qemu-nbd connect failed on ${NBD_DEV}: ${OFFLINE_NBD_ERR}"
+fi
 sleep 2
 sudo partprobe "${NBD_DEV}" 2>/dev/null || true
 sudo udevadm settle 2>/dev/null || true
@@ -1447,6 +1504,79 @@ done
 sudo qemu-nbd --disconnect "${NBD_DEV}"
 NBD_DEV=""
 
+# If kernel partition nodes returned I/O errors, read each GPT partition through a
+# separate read-only qemu-nbd offset mapping of the qcow2 file.
+if [[ "${SETUP_OK}" -eq 0 && "${FIRSTLOGON_OK}" -eq 0 ]]; then
+  log_action "Offline kernel partition reads did not find the Windows partition; trying read-only qemu-nbd offset mappings"
+  if command -v dmesg >/dev/null 2>&1; then
+    offline_kernel="$(sudo dmesg 2>/dev/null | grep -i nbd | tail -n 20 || true)"
+    log_action "Offline kernel NBD diagnostics: ${offline_kernel:-none available}"
+  fi
+  offline_check="$(qemu-img check -f qcow2 "${DISK_QCOW2}" 2>&1 || true)"
+  log_action "Offline qcow2 check: ${offline_check}"
+  offline_idx=2
+  while IFS=" " read -r off_bytes size_bytes; do
+    [[ -n "${off_bytes}" && -n "${size_bytes}" ]] || continue
+    (( offline_idx <= 15 )) || break
+    part_nbd="/dev/nbd${offline_idx}"
+    offline_idx=$((offline_idx + 1))
+    disconnect_live_nbd "${part_nbd}"
+    if ! sudo qemu-nbd --read-only --format=qcow2 --offset="${off_bytes}" --connect="${part_nbd}" "${DISK_QCOW2}" >/dev/null 2>&1; then
+      log_action "WARN: offline offset attach failed for ${part_nbd} at byte ${off_bytes}"
+      continue
+    fi
+    # Identify the partition independently of kernel NBD to distinguish disk data from NBD read errors.
+    offline_sig="$(python3 - "${DISK_QCOW2}" "${off_bytes}" "${WORK}" <<'PY'
+import subprocess, sys
+from pathlib import Path
+image, off, work = sys.argv[1], int(sys.argv[2]), Path(sys.argv[3])
+out = work / "offline-partition-head.bin"
+try:
+    r = subprocess.run(["qemu-img", "dd", "-f", "qcow2", "-O", "raw", "bs=512",
+                        "skip=" + str(off // 512), "count=1", "if=" + image, "of=" + str(out)],
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+    data = out.read_bytes() if out.exists() else b""
+    oem = data[3:11]
+    kind = {b"-FVE-FS-": "BitLocker", b"NTFS    ": "NTFS", b"MSDOS5.0": "FAT",
+            b"MSWIN4.1": "FAT"}.get(oem, "empty" if data and not any(data) else "unknown")
+    if r.returncode or len(data) != 512:
+        print("userspace read failed: " + r.stderr.decode(errors="replace").strip())
+    else:
+        print("userspace signature=" + kind + " oem=" + repr(oem))
+except subprocess.TimeoutExpired:
+    print("userspace read timed out")
+finally:
+    out.unlink(missing_ok=True)
+PY
+)"
+    if offline_kernel_read="$(sudo dd if="${part_nbd}" of=/dev/null bs=512 count=1 iflag=direct 2>&1)"; then
+      offline_kernel_read="kernel read ok"
+    fi
+    log_action "Offline offset partition ${part_nbd}: byte ${off_bytes}, partition size ${size_bytes}; ${offline_sig}; ${offline_kernel_read}"
+    if mount_ntfs_ro "${part_nbd}" "${MNT_DIR}" 1; then
+      if sudo test -d "${MNT_DIR}/Windows/System32"; then
+        log_action "Identified Windows OS partition on ${part_nbd} via offline offset mapping (Windows/System32 present)"
+        SETUP_OK=1
+        copy_if "${MNT_DIR}/Win11MacOS/logs/setupcomplete.log" "setupcomplete.log" || true
+        copy_if "${MNT_DIR}/Win11MacOS/logs/first-logon.log" "first-logon.log" || true
+        copy_if "${MNT_DIR}/Win11MacOS/logs/trust-report.txt" "trust-report.txt" || true
+        copy_if "${MNT_DIR}/Windows/Temp/baseline-first-logon.marker" "baseline-first-logon.marker" || true
+        copy_if "${MNT_DIR}/Win11MacOS/state/first-logon.done" "first-logon.done" || true
+        copy_if "${MNT_DIR}/Win11MacOS/logs/agent-control-pip.log" "agent-control-pip.log" || true
+        [[ -f "${OUT_DIR}/logs/setupcomplete.log" ]] && SETUPCOMPLETE_OK=1
+        if [[ "${LABEL}" == "baseline" ]]; then
+          [[ -f "${OUT_DIR}/logs/baseline-first-logon.marker" ]] && FIRSTLOGON_OK=1
+        elif [[ -f "${OUT_DIR}/logs/first-logon.done" ]]; then
+          FIRSTLOGON_OK=1
+        fi
+      fi
+      umount_ntfs_ro "${MNT_DIR}"
+    fi
+    disconnect_live_nbd "${part_nbd}"
+    [[ "${SETUP_OK}" -eq 1 ]] && break
+  done < <(live_nbd_gpt_offsets_from_image "${DISK_QCOW2}" || true)
+fi
+
 # Offline evidence confirms Windows started even when periodic screenshots missed Setup.
 if [[ "${NO_BOOTABLE_DEVICE}" -eq 0 ]]; then
   if (( SETUP_OK == 1 || FIRSTLOGON_OK == 1 || SETUPCOMPLETE_OK == 1 )) || \
@@ -1514,6 +1644,12 @@ data = {
     "driver_loaded_evidence": bool(int(drv_ev)) if exp_drv else None,
     "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
 }
+if label == "baseline":
+    data["scope"] = (
+        "Stock Windows with a separate test-only answer ISO. "
+        "PASS means only that the baseline first-logon marker was read offline without a VM failure or timeout. "
+        "This run does not test kit customization."
+    )
 with open(out, "w", encoding="utf-8") as f:
     json.dump(data, f, indent=2)
     f.write("\n")

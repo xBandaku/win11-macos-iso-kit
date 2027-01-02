@@ -382,6 +382,27 @@ if (($existingHostKeys.Count -eq 0) -and (Test-Path -LiteralPath $sshKeygenExe))
         Write-WinMacOSLog -Message "ssh-keygen -A exited with code $($kgProc.ExitCode)." -Level 'WARN' -LogName $logName
     }
 }
+# Windows OpenSSH refuses its configuration when a host private key is readable by
+# anyone other than SYSTEM and Administrators. Restrict each private host key before validation.
+foreach ($hostKey in @(Get-ChildItem -LiteralPath $sshDir -Filter 'ssh_host_*_key' -File -ErrorAction SilentlyContinue)) {
+    try {
+        Assert-WinMacOSNoReparsePoint -Path $hostKey.FullName -ErrorAction Stop
+        $keyAcl = New-Object System.Security.AccessControl.FileSecurity
+        $keyAcl.SetAccessRuleProtection($true, $false)
+        $keyAdminSid = New-Object System.Security.Principal.SecurityIdentifier([System.Security.Principal.WellKnownSidType]::BuiltinAdministratorsSid, $null)
+        $keySystemSid = New-Object System.Security.Principal.SecurityIdentifier([System.Security.Principal.WellKnownSidType]::LocalSystemSid, $null)
+        $keyAcl.SetOwner($keyAdminSid)
+        $keyAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($keyAdminSid, 'FullControl', 'Allow')))
+        $keyAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($keySystemSid, 'FullControl', 'Allow')))
+        Set-Acl -LiteralPath $hostKey.FullName -AclObject $keyAcl -ErrorAction Stop
+    } catch {
+        Write-WinMacOSLog -Message ("Could not restrict host key ACL on " + $hostKey.Name + ': ' + $_.Exception.Message) -Level 'WARN' -LogName $logName
+    }
+}
+$existingHostKeys = @(Get-ChildItem -LiteralPath $sshDir -Filter 'ssh_host_*_key' -File -ErrorAction SilentlyContinue)
+if ($existingHostKeys.Count -eq 0) {
+    Write-WinMacOSLog -Message 'No SSH host private keys are present after ssh-keygen -A; sshd -t is expected to fail closed.' -Level 'WARN' -LogName $logName
+}
 
 $hardenedConfig = @"
 # Hardened OpenSSH Server configuration (Win11 macOS-Edition)
@@ -410,9 +431,30 @@ if (-not (Test-Path -LiteralPath $sshdExe)) {
     Invoke-WinMacOSOpenSshContainment -KitRoot $kitRoot -LogName $logName -ErrorAction Stop
     throw 'sshd.exe not found; cannot validate sshd_config'
 }
-$testProc = Start-Process -FilePath $sshdExe -ArgumentList @('-t', '-f', $sshdConfig) -NoNewWindow -Wait -PassThru
-if ($testProc.ExitCode -ne 0) {
-    Write-WinMacOSLog -Message 'sshd -t validation failed; keeping sshd Disabled and firewall rule off.' -Level 'ERROR' -LogName $logName
+$sshdTestTemp = [System.IO.Path]::GetTempPath()
+if (-not (Test-Path -LiteralPath $sshdTestTemp)) { New-Item -ItemType Directory -Path $sshdTestTemp -Force | Out-Null }
+$sshdTestOut = Join-Path $sshdTestTemp ('winmacos-sshd-t-' + [guid]::NewGuid().ToString('N') + '.out')
+$sshdTestErr = $sshdTestOut + '.err'
+$testProc = Start-Process -FilePath $sshdExe -ArgumentList @('-t', '-f', $sshdConfig) -NoNewWindow -PassThru -RedirectStandardOutput $sshdTestOut -RedirectStandardError $sshdTestErr
+# Cache the handle so Windows PowerShell 5.1 can report the exit code after the process ends.
+if ($testProc -is [System.Diagnostics.Process]) { try { $null = $testProc.Handle } catch {} }
+$sshdTestFinished = $true
+if ($testProc.PSObject.Methods['WaitForExit']) { $sshdTestFinished = $testProc.WaitForExit(60000) }
+if (-not $sshdTestFinished) {
+    try { $testProc.Kill() } catch {}
+    Write-WinMacOSLog -Message 'sshd -t did not finish within 60s; keeping sshd Disabled and firewall rule off.' -Level 'ERROR' -LogName $logName
+}
+try { if ($testProc.PSObject.Methods['WaitForExit']) { $testProc.WaitForExit() } } catch {}
+$sshdTestText = ''
+foreach ($f in @($sshdTestOut, $sshdTestErr)) {
+    try { if (Test-Path -LiteralPath $f) { $sshdTestText += [System.IO.File]::ReadAllText($f) } } catch {}
+    Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue
+}
+$sshdTestText = (($sshdTestText -split "`r?`n") | Where-Object { $_.Trim() } | ForEach-Object { $_.Trim() }) -join ' | '
+if ($sshdTestText.Length -gt 600) { $sshdTestText = $sshdTestText.Substring(0, 600) }
+$hostKeyCount = @(Get-ChildItem -LiteralPath $sshDir -Filter 'ssh_host_*_key' -File -ErrorAction SilentlyContinue).Count
+if (-not $sshdTestFinished -or $null -eq $testProc.ExitCode -or $testProc.ExitCode -ne 0) {
+    Write-WinMacOSLog -Message ("sshd -t validation failed (exit " + $testProc.ExitCode + ", host private keys present: " + $hostKeyCount + "); sshd output: " + $(if ($sshdTestText) { $sshdTestText } else { '(none)' }) + '; keeping sshd Disabled and firewall rule off.') -Level 'ERROR' -LogName $logName
     if (Test-Path -LiteralPath $backupSshd) {
         Copy-Item -LiteralPath $backupSshd -Destination $sshdConfig -Force
     }

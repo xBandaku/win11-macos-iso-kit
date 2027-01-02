@@ -216,7 +216,7 @@ function Set-NetFirewallRule {{ [CmdletBinding()]
 }}
 function Disable-NetFirewallRule {{ [CmdletBinding()] param([string]$Name) $script:state.fwEnabled = 'False' }}
 function Start-Process {{
-    param([string]$FilePath, [string[]]$ArgumentList, [switch]$NoNewWindow, [switch]$Wait, [switch]$PassThru)
+    param([string]$FilePath, [string[]]$ArgumentList, [switch]$NoNewWindow, [switch]$Wait, [switch]$PassThru, $RedirectStandardOutput, $RedirectStandardError)
     if ($FilePath -like '*sshd.exe') {{
         $script:state.order.Add('sshd_test')
         if ($killStep -eq 'sshd_test') {{ throw 'SIMULATED_KILL:sshd_test' }}
@@ -632,7 +632,7 @@ function global:Set-NetFirewallRule {{ [CmdletBinding()] param([string]$Name, [s
 function global:Disable-NetFirewallRule {{ [CmdletBinding()] param([string]$Name); $global:S.enabled = 'False' }}
 function global:New-NetFirewallRule {{ [CmdletBinding()] param([string]$Name, [string]$DisplayName, [string]$Enabled, [string]$Direction, [string]$Protocol, [string]$Action, [int]$LocalPort, [string]$Profile)
   $global:S.fw = $true; $global:S.profile = $Profile; $global:S.enabled = $Enabled }}
-function global:Start-Process {{ [CmdletBinding()] param([string]$FilePath, $ArgumentList, [switch]$NoNewWindow, [switch]$Wait, [switch]$PassThru, [string]$WindowStyle)
+function global:Start-Process {{ [CmdletBinding()] param([string]$FilePath, $ArgumentList, [switch]$NoNewWindow, [switch]$Wait, [switch]$PassThru, [string]$WindowStyle, $RedirectStandardOutput, $RedirectStandardError)
   if ($FilePath -like '*sshd.exe') {{ Kill-At 'sshd_test'; return [PSCustomObject]@{{ ExitCode = 0 }} }}
   if ($FilePath -like '*ssh-keygen.exe') {{ return [PSCustomObject]@{{ ExitCode = 0 }} }}
   $global:S.order.Add('reconcile_child')
@@ -665,6 +665,9 @@ function global:Unregister-ScheduledTask {{ [CmdletBinding()] param([string]$Tas
 $scriptPath = Join-Path $kit 'scripts/Enable-OpenSSH.ps1'
 $src = [IO.File]::ReadAllText($scriptPath)
 $src = $src.Replace('$authAcl = New-Object System.Security.AccessControl.FileSecurity', '$authAcl = New-Object PSObject')
+$src = $src.Replace('$keyAcl = New-Object System.Security.AccessControl.FileSecurity', '$keyAcl = New-Object PSObject')
+$src = [regex]::Replace($src, '(?m)^\s*\$keyAcl\.(SetAccessRuleProtection|AddAccessRule|SetOwner).*$', '')
+$src = [regex]::Replace($src, '(?m)^\s*\$(keyAdminSid|keySystemSid) = New-Object System\.Security\.Principal\.SecurityIdentifier.*$', '')
 $src = [regex]::Replace($src, '(?m)^\$authAcl\.(SetAccessRuleProtection|AddAccessRule).*$', '')
 $src = [regex]::Replace($src, '(?m)^\$(adminSid|systemSid) = New-Object System\.Security\.Principal\.SecurityIdentifier.*$', '')
 [IO.File]::WriteAllText($scriptPath, $src)
