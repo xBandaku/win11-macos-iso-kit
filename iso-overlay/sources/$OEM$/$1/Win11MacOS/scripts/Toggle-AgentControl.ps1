@@ -192,7 +192,9 @@ function Stop-AgentTasks {
     Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
         $_.CommandLine -and ($_.CommandLine -match 'agent_control' -or $_.CommandLine -match 'hud\.hud_app')
     } | ForEach-Object {
-        Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
+        $exe = [string]$_.ExecutablePath
+    $created = $_.CreationDate
+    Stop-WinMacOSVerifiedProcess -ProcessId $_.ProcessId -ExpectedPath $exe -ExpectedStartTime $created
     }
 }
 

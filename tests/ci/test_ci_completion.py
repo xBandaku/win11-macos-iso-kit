@@ -128,7 +128,7 @@ def test_ci_hook_is_absent_from_release_payload_builders_and_archive(tmp_path):
     target = payload / "file.ps1"
     target.write_text("normal")
     body = (
-        "set -eu\nKIT_ROOT=\"$1\"\n"
+        "set -eu\nKIT_ROOT=\"$1\"\nSCRIPT_DIR=" + repr(str(ROOT / "scripts")) + "\n"
         "die() { echo \"$*\" >&2; exit 1; }\n"
         "list_kit_files() { echo iso-overlay/file.ps1; }\n"
         + guard + "\nassert_no_ci_completion_hook\n"

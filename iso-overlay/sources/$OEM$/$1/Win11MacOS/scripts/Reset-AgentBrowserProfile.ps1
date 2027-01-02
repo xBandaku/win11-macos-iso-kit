@@ -39,7 +39,9 @@ Write-WinMacOSLog -Message "Resetting isolated agent browser profile: $profileDi
 Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
     $_.CommandLine -and $_.CommandLine -like "*WinMacOS-Agent\browser-profile*"
 } | ForEach-Object {
-    Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
+    $exe = [string]$_.ExecutablePath
+    $created = $_.CreationDate
+    Stop-WinMacOSVerifiedProcess -ProcessId $_.ProcessId -ExpectedPath $exe -ExpectedStartTime $created
 }
 
 Start-Sleep -Milliseconds 500

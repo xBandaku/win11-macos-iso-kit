@@ -532,9 +532,7 @@ if (-not $KeepAgentControl -or $RemoveAgentControl) {
 
 # 2. Stop UX apps (stopping Seelen restores native Windows taskbar)
 $appsToStop = @('seelen-ui', 'Flow.Launcher', 'PowerToys', 'PowerToys.FancyZones', 'AutoDarkModeApp', 'AutoDarkModeSvc', 'flameshot', 'AltAppSwitcher', 'QuickLook', 'ModernFlyoutsHost')
-foreach ($procName in $appsToStop) {
-    Get-Process -Name $procName -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-}
+Stop-WinMacOSProcessesByName -Names $appsToStop
 
 $state = Read-BackupState
 $extrasRestoreFailures = [int]$script:firstLogonUninstallFailures
@@ -796,7 +794,7 @@ if (-not $script:deferUserDeletes) {
 
 # 6. Restart Explorer
 try {
-    Stop-Process -Name explorer -Force -ErrorAction SilentlyContinue
+    Stop-WinMacOSProcessesByName -Names @('explorer')
     Start-Sleep -Seconds 2
     Start-Process explorer.exe
 } catch {}

@@ -810,6 +810,7 @@ try {
             }
         }
         Assert-WinMacOSFirstLogonCanContinue -Step 'installing Agent Control'
+        [AppDomain]::CurrentDomain.SetData('Win11MacOS.AgentPipHashVerification', $null)
         try {
             & (Join-Path $scriptsDir 'Install-AgentControl.ps1')
         } catch {
@@ -1126,6 +1127,17 @@ try {
         $agentReportFailed = $true
         $agentReportReason = 'could not inspect install-failed marker: ' + $_.Exception.Message
     }
+    $agentPipEvidence = [AppDomain]::CurrentDomain.GetData('Win11MacOS.AgentPipHashVerification')
+    $agentReportResult = 'NOT VERIFIED (no successful hash-locked pip installation recorded)'
+    if (-not $agentReportFailed -and $agentPipEvidence -is [System.Collections.IDictionary] -and $agentPipEvidence['Result'] -eq 'FAIL') {
+        $agentReportFailed = $true
+        $agentReportReason = 'hash-locked pip installation failed'
+    }
+    if ($agentReportFailed) {
+        $agentReportResult = 'FAIL (' + $agentReportReason + '; see logs\agent-install.log and logs\agent-control-pip.log)'
+    } elseif ($agentPipEvidence -is [System.Collections.IDictionary] -and $agentPipEvidence['Result'] -eq 'PASS') {
+        $agentReportResult = 'PASS (hash-locked installation completed)'
+    }
     $trustEntries.Add([PSCustomObject]@{
         Name      = 'Agent Control (hash-locked pip installation)'
         Source    = 'https://pypi.org/simple (requirements.lock, pip.lock, build-requirements.lock)'
@@ -1134,7 +1146,7 @@ try {
         HashCheck = 'required (--require-hashes)'
         Policy    = 'hash-locked'
         Signer    = 'not applicable'
-        Result    = if ($agentReportFailed) { 'FAIL (' + $agentReportReason + '; see logs\agent-install.log and logs\agent-control-pip.log)' } else { 'PASS (hash-locked installation completed)' }
+        Result    = $agentReportResult
     })
 
     try {

@@ -11,6 +11,7 @@ $ErrorActionPreference = 'Stop'
 $env:PYTHONDONTWRITEBYTECODE = '1'
 
 $kitRoot = 'C:\Win11MacOS'
+[AppDomain]::CurrentDomain.SetData('Win11MacOS.AgentPipHashVerification', $null)
 $scriptsDir = Join-Path $kitRoot 'scripts'
 $agentRoot = Join-Path $kitRoot 'agent-control'
 $venvDir = Join-Path $agentRoot 'venv'
@@ -394,15 +395,22 @@ function Assert-WinMacOSPythonVersion {
     param(
         [Parameter(Mandatory = $true)][string]$Executable,
         [AllowEmptyCollection()][AllowEmptyString()][string[]]$LauncherArguments = @(),
-        [Parameter(Mandatory = $true)][string]$Description
+        [Parameter(Mandatory = $true)][string]$Description,
+        [switch]$Bounded
     )
     # The venv executable is checked through the base interpreter it redirects to.
     if (-not (Test-WinMacOSExecutableInVenv -ExecutablePath $Executable)) {
         Assert-WinMacOSPythonTrustedLocation -Path $Executable -Description $Description
     }
     $global:LASTEXITCODE = 1
-    $reported = @(& $Executable @LauncherArguments -I -c 'import sys;print(sys.version_info[:2])')
-    $probeExit = $LASTEXITCODE
+    if ($Bounded) {
+        $probe = Invoke-WinMacOSBoundedPythonProbe -Executable $Executable -Arguments (@($LauncherArguments | Where-Object { $_ -ne '' }) + @('-I', '-c', 'import sys;print(sys.version_info[:2])')) -Description "$Description (version)"
+        $reported = @($probe.Output)
+        $probeExit = $probe.ExitCode
+    } else {
+        $reported = @(& $Executable @LauncherArguments -I -c 'import sys;print(sys.version_info[:2])')
+        $probeExit = $LASTEXITCODE
+    }
     if ($probeExit -ne 0) {
         throw "$Description Python version check failed (exit code $probeExit): $Executable"
     }
@@ -412,8 +420,15 @@ function Assert-WinMacOSPythonVersion {
     }
 
     $global:LASTEXITCODE = 1
-    $details = @(& $Executable @LauncherArguments -I -c 'import sys;print(sys.version.split()[0]);print(sys._base_executable);print(sys.base_prefix)')
-    if ($LASTEXITCODE -ne 0 -or $details.Count -ne 3) {
+    if ($Bounded) {
+        $probe = Invoke-WinMacOSBoundedPythonProbe -Executable $Executable -Arguments (@($LauncherArguments | Where-Object { $_ -ne '' }) + @('-I', '-c', 'import sys;print(sys.version.split()[0]);print(sys._base_executable);print(sys.base_prefix)')) -Description "$Description (base interpreter)"
+        $details = @($probe.Output)
+        $detailsExit = $probe.ExitCode
+    } else {
+        $details = @(& $Executable @LauncherArguments -I -c 'import sys;print(sys.version.split()[0]);print(sys._base_executable);print(sys.base_prefix)')
+        $detailsExit = $LASTEXITCODE
+    }
+    if ($detailsExit -ne 0 -or $details.Count -ne 3) {
         throw "$Description could not report its Python patch version and base interpreter: $Executable"
     }
     $patchVersion = ([string]$details[0]).Trim()
@@ -468,7 +483,26 @@ function Stop-WinMacOSVenvProcesses {
             -not [string]::Equals($originalPath, [System.IO.Path]::GetFullPath($runningPath), [System.StringComparison]::OrdinalIgnoreCase)) {
             throw "Process $processId executable could not be verified; refusing to stop it"
         }
-        Stop-Process -Id $processId -Force -ErrorAction SilentlyContinue
+        try { $null = $running.Handle } catch {}
+        $started = $null
+        try { $started = $running.StartTime } catch {}
+        if ($null -ne $originalTime -and $null -ne $originalTime.Value -and $null -ne $started) {
+            try {
+                if ([math]::Abs(($started - [datetime]$originalTime.Value).TotalSeconds) -gt 2) {
+                    throw "Process $processId start time changed before stopping; refusing to stop it"
+                }
+            } catch [System.Management.Automation.RuntimeException] {
+                throw
+            } catch {}
+        }
+        try {
+            if ($running.PSObject.Methods['Kill']) {
+                if (-not $running.HasExited) { $running.Kill() }
+            } else {
+                Stop-Process -InputObject $running -Force -ErrorAction SilentlyContinue
+            }
+        } catch {}
+        try { [void]$running.WaitForExit(5000) } catch {}
         if (Get-Process -Id $processId -ErrorAction SilentlyContinue) {
             Wait-Process -Id $processId -Timeout 10 -ErrorAction SilentlyContinue
         }
@@ -652,16 +686,23 @@ $pipLockFile = Join-Path $agentRoot 'pip.lock'
 $buildLockFile = Join-Path $agentRoot 'build-requirements.lock'
 
 function Stop-WinMacOSPipProcessTree {
-    param([Parameter(Mandatory = $true)][int]$ProcessId)
-    # Kill only the pip child and its descendants (for example sdist build subprocesses).
-    $taskkill = Join-Path $env:SystemRoot 'System32\taskkill.exe'
-    if (Test-Path -LiteralPath $taskkill) {
-        & $taskkill /PID $ProcessId /T /F 2>&1 | Out-Null
-    }
+    param([Parameter(Mandatory = $true)][object]$Process)
+    # Kill only the child held since launch and its descendants (for example sdist build subprocesses).
+    # Do not look the process up again by PID, which Windows can reuse after the child exits.
+    $alreadyExited = $false
+    try { $alreadyExited = [bool]$Process.HasExited } catch {}
     try {
-        $proc = Get-Process -Id $ProcessId -ErrorAction SilentlyContinue
-        if ($proc) { $proc.Kill() }
-    } catch {}
+        if (-not $alreadyExited) {
+            $taskkill = Join-Path $env:SystemRoot 'System32\taskkill.exe'
+            if (Test-Path -LiteralPath $taskkill) {
+                & $taskkill /PID $Process.Id /T /F 2>&1 | Out-Null
+            }
+        }
+    } finally {
+        try {
+            if (-not $Process.HasExited) { $Process.Kill() }
+        } catch {}
+    }
 }
 
 function Write-WinMacOSPipLog {
@@ -672,8 +713,73 @@ function Write-WinMacOSPipLog {
         Assert-WinMacOSNoReparsePoint -Path $logDir -ErrorAction Stop
         $pipLog = Join-Path $logDir 'agent-control-pip.log'
         if (Test-Path -LiteralPath $pipLog) { Assert-WinMacOSNoReparsePoint -Path $pipLog -ErrorAction Stop }
-        [System.IO.File]::AppendAllText($pipLog, $Text, (New-Object System.Text.UTF8Encoding($false)))
+        Write-WinMacOSHandleRelativeText -Directory $kitRoot -CreateChildDirectory 'logs' -FileName 'agent-control-pip.log' -Content $Text -Append -ErrorAction Stop
     } catch {}
+}
+
+function Invoke-WinMacOSBoundedPythonProbe {
+    param(
+        [Parameter(Mandatory = $true)][string]$Executable,
+        [Parameter(Mandatory = $true)][string[]]$Arguments,
+        [Parameter(Mandatory = $true)][string]$Description
+    )
+    $probeTimeoutSec = 60
+    $probeOut = $null
+    $probeErr = $null
+    $probeProc = $null
+    $probeFailure = $null
+    $probeCode = $null
+    $probeLines = @()
+    $stamp = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+    try {
+        $probeTemp = [System.IO.Path]::GetTempPath()
+        if (-not (Test-Path -LiteralPath $probeTemp)) { New-Item -ItemType Directory -Path $probeTemp -Force | Out-Null }
+        $probeOut = Join-Path $probeTemp ('winmacos-python-probe-' + [guid]::NewGuid().ToString('N') + '.out')
+        $probeErr = $probeOut + '.err'
+        $probeQuoted = foreach ($arg in $Arguments) {
+            if ($arg -match '[\s"]') { '"' + ($arg -replace '"', '\"') + '"' } else { $arg }
+        }
+        Write-WinMacOSPipLog -Text ("[$stamp] START $Description : $Executable $($probeQuoted -join ' ')" + [char]10)
+        $probeProc = Start-Process -FilePath $Executable -ArgumentList ($probeQuoted -join ' ') -NoNewWindow -PassThru -RedirectStandardOutput $probeOut -RedirectStandardError $probeErr -ErrorAction Stop
+        # Windows PowerShell 5.1 returns a null ExitCode unless the handle is cached before exit.
+        if ($probeProc -is [System.Diagnostics.Process]) { try { $null = $probeProc.Handle } catch {} }
+        if (-not $probeProc.WaitForExit($probeTimeoutSec * 1000)) {
+            Stop-WinMacOSPipProcessTree -Process $probeProc
+            try { [void]$probeProc.WaitForExit(10000) } catch {}
+            $probeFailure = "timed out after $probeTimeoutSec s; killed Python probe process tree PID $($probeProc.Id)"
+        } else {
+            $probeProc.WaitForExit()
+            $probeCode = $probeProc.ExitCode
+            if ($null -eq $probeCode) { $probeFailure = 'exit code unavailable' }
+        }
+    }
+    catch {
+        $probeFailure = $_.Exception.Message
+        if ($null -ne $probeProc) {
+            try { if (-not $probeProc.HasExited) { Stop-WinMacOSPipProcessTree -Process $probeProc } } catch {}
+        }
+    }
+    finally {
+        $probeText = ''
+        $probeErrors = ''
+        try { if ($probeOut -and (Test-Path -LiteralPath $probeOut)) { $probeText = [System.IO.File]::ReadAllText($probeOut) } } catch {}
+        finally { if ($probeOut) { Remove-Item -LiteralPath $probeOut -Force -ErrorAction SilentlyContinue } }
+        try { if ($probeErr -and (Test-Path -LiteralPath $probeErr)) { $probeErrors = [System.IO.File]::ReadAllText($probeErr) } } catch {}
+        finally { if ($probeErr) { Remove-Item -LiteralPath $probeErr -Force -ErrorAction SilentlyContinue } }
+        Write-WinMacOSPipLog -Text ("--- $Description stdout ---" + [char]10 + $probeText + [char]10 + "--- $Description stderr ---" + [char]10 + $probeErrors + [char]10)
+        $stamp = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+        $probeResult = "exit code $probeCode"
+        if ($probeFailure) { $probeResult = $probeFailure }
+        Write-WinMacOSPipLog -Text ("[$stamp] END $Description : $probeResult" + [char]10)
+    }
+    if ($probeFailure) { throw "$Description Python version check failed ($probeFailure)" }
+    if ($probeText.Length -gt 0) {
+        $probeList = New-Object System.Collections.Generic.List[string]
+        foreach ($line in @($probeText -split "`r?`n")) { $probeList.Add([string]$line) }
+        if ($probeList.Count -gt 0 -and $probeList[$probeList.Count - 1] -eq '') { $probeList.RemoveAt($probeList.Count - 1) }
+        $probeLines = $probeList.ToArray()
+    }
+    return [PSCustomObject]@{ Output = @($probeLines); ExitCode = $probeCode }
 }
 
 function Invoke-WinMacOSLockedPip {
@@ -687,6 +793,8 @@ function Invoke-WinMacOSLockedPip {
     $previousConfig = [System.Environment]::GetEnvironmentVariable('PIP_CONFIG_FILE', 'Process')
     $savedEnvironment = @{}
     $stamp = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+    $outFile = $null
+    $errFile = $null
     try {
         $environmentNames = @([System.Environment]::GetEnvironmentVariables('Process').Keys | ForEach-Object { [string]$_ })
         foreach ($environmentName in $environmentNames) {
@@ -715,7 +823,7 @@ function Invoke-WinMacOSLockedPip {
         # Windows PowerShell 5.1 returns a null ExitCode unless the handle is cached before exit.
         if ($proc -is [System.Diagnostics.Process]) { try { $null = $proc.Handle } catch {} }
         if (-not $proc.WaitForExit($pipStepTimeoutSec * 1000)) {
-            Stop-WinMacOSPipProcessTree -ProcessId $proc.Id
+            Stop-WinMacOSPipProcessTree -Process $proc
             try { [void]$proc.WaitForExit(10000) } catch {}
             $failure = "timed out after $pipStepTimeoutSec s; killed pip process tree PID $($proc.Id)"
         } else {
@@ -723,12 +831,6 @@ function Invoke-WinMacOSLockedPip {
             if ($proc.ExitCode -ne 0) {
                 $failure = "exit code $($proc.ExitCode)"
             }
-        }
-        foreach ($pair in @(@('stdout', $outFile), @('stderr', $errFile))) {
-            $text = ''
-            try { if (Test-Path -LiteralPath $pair[1]) { $text = [System.IO.File]::ReadAllText($pair[1]) } } catch {}
-            Write-WinMacOSPipLog -Text ("--- $Step $($pair[0]) ---" + [char]10 + $text + [char]10)
-            Remove-Item -LiteralPath $pair[1] -Force -ErrorAction SilentlyContinue
         }
         $stamp = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
         Write-WinMacOSPipLog -Text ("[$stamp] END $Step : " + $(if ($failure) { $failure } else { 'exit code 0' }) + [char]10)
@@ -738,6 +840,20 @@ function Invoke-WinMacOSLockedPip {
         Write-WinMacOSPipLog -Text ("[$stamp] ERROR $Step : $failure" + [char]10)
     }
     finally {
+        try {
+            foreach ($pair in @(@('stdout', $outFile), @('stderr', $errFile))) {
+                if (-not $pair[1]) { continue }
+                try {
+                    if (Test-Path -LiteralPath $pair[1]) {
+                        $text = [System.IO.File]::ReadAllText($pair[1])
+                        Write-WinMacOSPipLog -Text ("--- $Step $($pair[0]) ---" + [char]10 + $text + [char]10)
+                    }
+                } catch {}
+                finally {
+                    Remove-Item -LiteralPath $pair[1] -Force -ErrorAction SilentlyContinue
+                }
+            }
+        } finally {
         foreach ($environmentName in @($savedEnvironment.Keys)) {
             [System.Environment]::SetEnvironmentVariable($environmentName, [string]$savedEnvironment[$environmentName], 'Process')
         }
@@ -747,12 +863,14 @@ function Invoke-WinMacOSLockedPip {
         else {
             [System.Environment]::SetEnvironmentVariable('PIP_CONFIG_FILE', $previousConfig, 'Process')
         }
+        }
     }
     if ($failure) {
         throw "$Step failed ($failure)"
     }
 }
 
+[AppDomain]::CurrentDomain.SetData('Win11MacOS.AgentPipHashVerification', $null)
 try {
     foreach ($lock in @($pipLockFile, $buildLockFile, $reqFile)) {
         if (-not (Test-Path -LiteralPath $lock -PathType Leaf)) {
@@ -764,7 +882,7 @@ try {
     }
 
     Write-WinMacOSLog -Message 'Installing hash-locked agent-control requirements...' -LogName $logName
-    Assert-WinMacOSPythonVersion -Executable $venvPython -Description 'Virtual environment before package installation'
+    Assert-WinMacOSPythonVersion -Executable $venvPython -Description 'Virtual environment before package installation' -Bounded
     Invoke-WinMacOSLockedPip -Step 'Pinned pip installation' -PipArguments @(
         '--isolated', 'install', '--no-cache-dir', '--index-url', 'https://pypi.org/simple', '--upgrade', '--require-hashes', '--only-binary=:all:',
         '--no-deps', '-r', $pipLockFile, '--quiet'
@@ -780,8 +898,22 @@ try {
         '--no-build-isolation', '-r', $reqFile, '--quiet'
     )
     Invoke-WinMacOSLockedPip -Step 'Installed dependency check' -PipArguments @('--isolated', 'check')
+    $lockEvidence = [ordered]@{}
+    foreach ($lock in @($pipLockFile, $buildLockFile, $reqFile)) {
+        $lockEvidence[[IO.Path]::GetFileName($lock)] = (Get-FileHash -LiteralPath $lock -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+    }
+    [AppDomain]::CurrentDomain.SetData('Win11MacOS.AgentPipHashVerification', @{
+        Result = 'PASS'
+        Index = 'https://pypi.org/simple'
+        RequireHashes = $true
+        Locks = $lockEvidence
+    })
 }
 catch {
+    [AppDomain]::CurrentDomain.SetData('Win11MacOS.AgentPipHashVerification', @{
+        Result = 'FAIL'
+        Detail = $_.Exception.Message
+    })
     $packageFailure = 'Agent Control installation failed: ' + $_.Exception.Message + '. No unverified fallback installation was attempted.'
     $stopFailures = Get-WinMacOSAgentInstallStopFailures
     if ($stopFailures) { $packageFailure += ' ' + $stopFailures }

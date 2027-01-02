@@ -78,7 +78,11 @@ cleanup() {
     sudo umount "${DISLOCKER_DIR}" 2>/dev/null
   fi
   if [[ -n "${NBD_DEV}" ]]; then
-    sudo qemu-nbd --disconnect "${NBD_DEV}" 2>/dev/null
+    if declare -F disconnect_live_nbd >/dev/null 2>&1; then
+      disconnect_live_nbd "${NBD_DEV}"
+    else
+      sudo qemu-nbd --disconnect "${NBD_DEV}" 2>/dev/null || true
+    fi
   fi
   if [[ -n "${QEMU_PID}" ]] && kill -0 "${QEMU_PID}" 2>/dev/null; then
     kill "${QEMU_PID}" 2>/dev/null
@@ -619,12 +623,37 @@ live_nbd_readable_parts() {
 
 
 disconnect_live_nbd() {
-  local dev="$1"
+  local dev="$1" size
   if command -v nbd-client >/dev/null 2>&1; then
     sudo nbd-client -d "${dev}" >/dev/null 2>&1 || true
   fi
   sudo qemu-nbd --disconnect "${dev}" >/dev/null 2>&1 || true
+  if [[ -b "${dev}" ]]; then
+    sudo blockdev --flushbufs "${dev}" >/dev/null 2>&1 || true
+    sudo partprobe "${dev}" >/dev/null 2>&1 || true
+  fi
+  sudo udevadm settle >/dev/null 2>&1 || true
+  local settled=0
+  for _settle in 1 2 3 4 5 6 7 8 9 10; do
+    size="$(cat "/sys/class/block/${dev##*/}/size" 2>/dev/null || echo 0)"
+    if [[ "${size}" == "0" && ! -e "/sys/class/block/${dev##*/}/pid" ]] && ! compgen -G "${dev}p[0-9]*" >/dev/null; then
+      settled=1
+      break
+    fi
+    if [[ "${_settle}" == "3" && -b "${dev}" ]]; then
+      if [[ "${size}" != "0" ]]; then
+        sudo qemu-nbd --disconnect "${dev}" >/dev/null 2>&1 || true
+      fi
+      sudo blockdev --rereadpt "${dev}" >/dev/null 2>&1 || true
+      sudo udevadm settle --timeout=5 >/dev/null 2>&1 || true
+    fi
+    sleep 0.2
+  done
+  if [[ "${settled}" -eq 0 ]]; then
+    echo "WARN: NBD device ${dev} still has a size or partition nodes after disconnect: size=${size:-unknown}" >&2
+  fi
 }
+
 
 connect_live_nbd() {
   local dev="$1" log_live="${2:-0}" err=""
@@ -822,7 +851,28 @@ live_nbd_gpt_offsets_from_image() {
   local image="$1"
   local hdr_bin="${WORK:-/tmp}/offline-gpt-hdr.bin"
   rm -f -- "${hdr_bin}"
-  qemu-img dd -f qcow2 -O raw bs=4096 count=16 if="${image}" of="${hdr_bin}" >/dev/null 2>&1 || true
+  if ! qemu-io -r -f qcow2 -c "read -v 0 65536" "${image}" > "${hdr_bin}.txt" 2> "${hdr_bin}.err"; then
+    echo "WARN: qemu-io could not read GPT header from ${image}: $(cat "${hdr_bin}.err" 2>/dev/null || true)" >&2
+  fi
+  rm -f -- "${hdr_bin}.err"
+  python3 - "${hdr_bin}.txt" "${hdr_bin}" <<'PY' || true
+import sys
+from pathlib import Path
+src, dst = Path(sys.argv[1]), Path(sys.argv[2])
+data = bytearray()
+if src.exists():
+    for line in src.read_text(errors="replace").splitlines():
+        if ":" not in line:
+            continue
+        for tok in line.split(":", 1)[1].split():
+            if len(tok) == 2:
+                try:
+                    data.append(int(tok, 16))
+                except ValueError:
+                    pass
+dst.write_bytes(bytes(data))
+PY
+  rm -f -- "${hdr_bin}.txt"
   if [[ ! -s "${hdr_bin}" ]]; then
     return 0
   fi
@@ -1004,6 +1054,24 @@ drive_disk_page() {
     return 0
   fi
   DISK_ATTEMPTS=$((DISK_ATTEMPTS + 1))
+  disk_json="$(python3 "${SCRIPT_DIR}/detect-setup-screen.py" "${png}" 2>/dev/null || true)"
+  disk_xy="$(python3 -c 'import json,sys
+try:
+    d=json.loads(sys.argv[1]).get("disk_targets") or {}
+except Exception:
+    d={}
+disk=d.get("disk") or []
+nxt=d.get("next") or []
+if len(disk)==2 and len(nxt)==2:
+    print(int(disk[0]), int(disk[1]), int(nxt[0]), int(nxt[1]))
+' "${disk_json}" 2>/dev/null || true)"
+  if [[ "${DISK_ATTEMPTS}" -le 5 && -n "${disk_xy}" ]]; then
+    read -r disk_ax disk_ay next_ax next_ay <<< "${disk_xy}"
+    log_action "Disk page attempt ${DISK_ATTEMPTS}: mouse-click Disk 0 (${disk_ax},${disk_ay}), then Next (${next_ax},${next_ay})"
+    qmp click "${disk_ax}" "${disk_ay}" || log_action "WARN: QMP click Disk 0 failed"
+    sleep 1
+    qmp click "${next_ax}" "${next_ay}" || log_action "WARN: QMP click Next failed"
+  else
   case $(( (DISK_ATTEMPTS - 1) % 3 )) in
     0)
       log_action "Disk page attempt ${DISK_ATTEMPTS}: select Disk 0 (up ret), then Next (alt-n)"
@@ -1022,6 +1090,7 @@ drive_disk_page() {
       qmp send-key-seq tab tab tab tab ret || log_action "WARN: send-key-seq tab ret failed"
       ;;
   esac
+  fi
   sleep 8
   shot_name="disk-attempt-$(printf '%02d' "${DISK_ATTEMPTS}")"
   snapshot "${shot_name}"
@@ -1031,7 +1100,19 @@ drive_disk_page() {
   fi
   after="$(screen_of "${OUT_DIR}/screenshots/${shot_name}.png")"
   log_action "After attempt ${DISK_ATTEMPTS}: screen=${after%% *}"
-  if [[ "${after%% *}" != "disk-page" && "${after%% *}" != "setup-error" ]]; then
+  if [[ "${after%% *}" == "other" || "${after%% *}" == "black-screen" || -z "${after%% *}" ]]; then
+    sleep 2
+    snapshot "${shot_name}"
+    if [[ -s "${OUT_DIR}/screenshots/${shot_name}.png" ]]; then
+      after="$(screen_of "${OUT_DIR}/screenshots/${shot_name}.png")"
+    else
+      after="disk-page 0"
+    fi
+    log_action "Recheck after disk attempt ${DISK_ATTEMPTS}: screen=${after%% *}"
+  fi
+  if [[ "${after%% *}" == "black-screen" || -z "${after%% *}" ]]; then
+    log_action "Disk page transition not confirmed after attempt ${DISK_ATTEMPTS}"
+  elif [[ "${after%% *}" != "disk-page" && "${after%% *}" != "setup-error" ]]; then
     DISK_PAGE_ADVANCED=1
     log_action "Disk page no longer showing after attempt ${DISK_ATTEMPTS}"
   elif [[ "${after%% *}" == "setup-error" ]]; then
@@ -1215,6 +1296,23 @@ NEXT_SHOT=$((T0 + 20))
 NEXT_EVIDENCE=$((T0 + 300))
 LAST_KEY=0
 
+
+sample_host_resources() {
+  local now cpu io alloc
+  now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  cpu="$(ps -p "${QEMU_PID}" -o pcpu= 2>/dev/null | tr -d ' ' || true)"
+  io="$(awk '/^(read_bytes|write_bytes):/ {printf "%s=%s ", $1, $2}' "/proc/${QEMU_PID}/io" 2>/dev/null || true)"
+  alloc="$(qemu-img info -f qcow2 --output=json "${DISK_QCOW2}" 2>/dev/null | python3 -c 'import json,sys
+try:
+    d=json.load(sys.stdin)
+    print(d.get("actual-size", ""))
+except Exception:
+    print("")
+' || true)"
+  printf '%s cpu_pct=%s %sqcow2_actual_size=%s\n' "${now}" "${cpu:-unknown}" "${io}" "${alloc:-unknown}" >> "${OUT_DIR}/host-samples.log"
+}
+
+NEXT_HOST_SAMPLE=0
 while kill -0 "${QEMU_PID}" 2>/dev/null; do
   NOW="$(date +%s)"
   if (( NOW >= DEADLINE )); then
@@ -1237,6 +1335,11 @@ while kill -0 "${QEMU_PID}" 2>/dev/null; do
       LIVE_POLL_STOPPED=1
       log_action "Stopping live polling: free disk space is ${FREE_KB} KiB, below the 3 GiB guard. Post-shutdown reads remain authoritative."
     fi
+  fi
+
+  if (( NOW >= NEXT_HOST_SAMPLE )); then
+    sample_host_resources
+    NEXT_HOST_SAMPLE=$((NOW + 30))
   fi
 
   if [[ "${LIVE_POLL_STOPPED:-0}" -eq 0 ]] && (( NOW >= NEXT_SHOT )); then
@@ -1308,6 +1411,10 @@ while kill -0 "${QEMU_PID}" 2>/dev/null; do
   fi
   sleep 1
 done
+
+if [[ -n "${QEMU_PID}" ]] && kill -0 "${QEMU_PID}" 2>/dev/null; then
+  sample_host_resources
+fi
 
 # Final screendump before stopping (wake display first if needed).
 if [[ "${NO_BOOTABLE_DEVICE}" -eq 1 ]]; then
@@ -1429,12 +1536,54 @@ copy_if() {  # copy_if <src> <dest-name>
   return 1
 }
 
+# Collect persisted Setup logs even when Windows/System32 is incomplete.
+# WinPE X: is a RAM disk; only logs persisted to the guest disk survive shutdown.
+collect_offline_setup_logs() {
+  local part="$1" rel dest status
+  while IFS='|' read -r rel dest; do
+    if [[ ! -s "${OUT_DIR}/logs/${dest}" ]]; then
+      copy_if "${MNT_DIR}/${rel}" "${dest}" || true
+    fi
+  done <<'LIST'
+$WINDOWS.~BT/Sources/Panther/setupact.log|winpe-setupact.log
+$WINDOWS.~BT/Sources/Panther/setuperr.log|winpe-setuperr.log
+$WINDOWS.~BT/NewOS/Windows/Panther/setupact.log|newos-panther-setupact.log
+$WINDOWS.~BT/NewOS/Windows/Panther/setuperr.log|newos-panther-setuperr.log
+$WINDOWS.~BT/Panther/setupact.log|bt-panther-setupact.log
+$WINDOWS.~BT/Panther/setuperr.log|bt-panther-setuperr.log
+Windows/Panther/setupact.log|windows-panther-setupact.log
+Windows/Panther/setuperr.log|windows-panther-setuperr.log
+LIST
+  status=""
+  for dest in winpe-setupact.log winpe-setuperr.log windows-panther-setupact.log windows-panther-setuperr.log; do
+    if [[ -s "${OUT_DIR}/logs/${dest}" ]]; then status+=" ${dest}=present"; else status+=" ${dest}=missing"; fi
+  done
+  log_action "Offline Setup logs after reading ${part}:${status}"
+}
+
+image_gpt="$(live_nbd_gpt_offsets_from_image "${DISK_QCOW2}" || true)"
+if [[ -z "${image_gpt}" ]]; then
+  log_action "Offline image has no GPT partitions; ignoring any stale NBD partition nodes left from a previous disk"
+fi
 for part in "${NBD_DEV}p"*; do
   [[ -b "${part}" ]] || continue
+  part_start="$(cat "/sys/class/block/${part##*/}/start" 2>/dev/null || true)"
+  part_size="$(cat "/sys/class/block/${part##*/}/size" 2>/dev/null || true)"
+  part_current=0
+  if [[ "${part_start}" =~ ^[0-9]+$ && "${part_size}" =~ ^[0-9]+$ ]]; then
+    while read -r expected_start expected_size; do
+      if [[ -n "${expected_start}" && $((10#${part_start} * 512)) -eq "${expected_start}" && $((10#${part_size} * 512)) -eq "${expected_size}" ]]; then
+        part_current=1
+      fi
+    done <<< "${image_gpt}"
+  fi
+  if [[ "${part_current}" -eq 0 ]]; then
+    log_action "Ignoring stale partition node ${part}"
+    continue
+  fi
   if mount_ntfs_ro "${part}" "${MNT_DIR}" 1; then
     # WinPE / Setup staging logs (present while Setup is running or if left behind).
-    copy_if "${MNT_DIR}/\$WINDOWS.~BT/Sources/Panther/setupact.log" "winpe-setupact.log" || true
-    copy_if "${MNT_DIR}/\$WINDOWS.~BT/Sources/Panther/setuperr.log" "winpe-setuperr.log" || true
+    collect_offline_setup_logs "${part}"
     if sudo test -d "${MNT_DIR}/Windows/System32"; then
       log_action "Identified Windows OS partition on ${part} (Windows/System32 present)"
       SETUP_OK=1
@@ -1501,7 +1650,7 @@ for part in "${NBD_DEV}p"*; do
   fi
 done
 
-sudo qemu-nbd --disconnect "${NBD_DEV}"
+disconnect_live_nbd "${NBD_DEV}"
 NBD_DEV=""
 
 # If kernel partition nodes returned I/O errors, read each GPT partition through a
@@ -1532,10 +1681,19 @@ from pathlib import Path
 image, off, work = sys.argv[1], int(sys.argv[2]), Path(sys.argv[3])
 out = work / "offline-partition-head.bin"
 try:
-    r = subprocess.run(["qemu-img", "dd", "-f", "qcow2", "-O", "raw", "bs=512",
-                        "skip=" + str(off // 512), "count=1", "if=" + image, "of=" + str(out)],
+    r = subprocess.run(["qemu-io", "-r", "-f", "qcow2", "-c", "read -v " + str(off) + " 512", image],
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
-    data = out.read_bytes() if out.exists() else b""
+    data = bytearray()
+    for line in r.stdout.decode(errors="replace").splitlines():
+        if ":" not in line:
+            continue
+        for tok in line.split(":", 1)[1].split():
+            if len(tok) == 2:
+                try:
+                    data.append(int(tok, 16))
+                except ValueError:
+                    pass
+    data = bytes(data[:512])
     oem = data[3:11]
     kind = {b"-FVE-FS-": "BitLocker", b"NTFS    ": "NTFS", b"MSDOS5.0": "FAT",
             b"MSWIN4.1": "FAT"}.get(oem, "empty" if data and not any(data) else "unknown")
@@ -1549,11 +1707,12 @@ finally:
     out.unlink(missing_ok=True)
 PY
 )"
-    if offline_kernel_read="$(sudo dd if="${part_nbd}" of=/dev/null bs=512 count=1 iflag=direct 2>&1)"; then
+    if offline_kernel_read="$(sudo dd if="${part_nbd}" of=/dev/null bs=512 count=1 2>&1)"; then
       offline_kernel_read="kernel read ok"
     fi
     log_action "Offline offset partition ${part_nbd}: byte ${off_bytes}, partition size ${size_bytes}; ${offline_sig}; ${offline_kernel_read}"
     if mount_ntfs_ro "${part_nbd}" "${MNT_DIR}" 1; then
+      collect_offline_setup_logs "${part_nbd}"
       if sudo test -d "${MNT_DIR}/Windows/System32"; then
         log_action "Identified Windows OS partition on ${part_nbd} via offline offset mapping (Windows/System32 present)"
         SETUP_OK=1

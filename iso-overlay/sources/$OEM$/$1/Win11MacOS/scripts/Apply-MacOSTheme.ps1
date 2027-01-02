@@ -226,9 +226,7 @@ if (-not $existingState -or $ForceSnapshot -or $extrasOnlyState) {
 
 # --- 2. Stop UX apps before staging configs ---
 $appsToStop = @('seelen-ui', 'Flow.Launcher', 'PowerToys', 'PowerToys.FancyZones', 'AutoDarkModeApp', 'AutoDarkModeSvc', 'flameshot', 'AltAppSwitcher')
-foreach ($procName in $appsToStop) {
-    Get-Process -Name $procName -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-}
+Stop-WinMacOSProcessesByName -Names $appsToStop
 
 # --- 3. Stage Frontend configs ---
 function Copy-StagedConfig {
@@ -520,7 +518,7 @@ try {
 
 # --- 8. Restart Explorer and launch UX apps ---
 try {
-    Stop-Process -Name explorer -Force -ErrorAction SilentlyContinue
+    Stop-WinMacOSProcessesByName -Names @('explorer')
     Start-Sleep -Seconds 2
     Start-Process explorer.exe
 } catch {}

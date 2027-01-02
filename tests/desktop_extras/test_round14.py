@@ -31,6 +31,7 @@ COMMON_FUNCTIONS = [
     "Test-WinMacOSOpenSshHardened",
     "Invoke-WinMacOSOpenSshContainment",
     "Write-WinMacOSTrustReport",
+    "Get-WinMacOSAgentPathState",
 ]
 
 

@@ -201,7 +201,10 @@ def lockcheck_installer_uses_hashed_locks_and_fails_closed():
     block = text[text.index("$reqFile = "):text.index("# 2. Generate 256-bit")]
     assert "$null = $proc.Handle" in block
     assert "$proc.ExitCode -ne 0" in block and "WaitForExit($pipStepTimeoutSec * 1000)" in block
-    assert "Stop-WinMacOSPipProcessTree -ProcessId $proc.Id" in block
+    assert "Stop-WinMacOSPipProcessTree -Process $proc" in block
+    _stop = _lock_ps_function(_LOCK_INSTALLER.read_text(encoding="utf-8"), "Stop-WinMacOSPipProcessTree")
+    assert "$Process.Kill()" in _stop
+    assert "Get-Process" not in _stop
     assert "Required hash lock file is missing" in block
     failure = block[block.rindex("catch {"):]
     assert "Write-WinMacOSLog" in failure and "-Level 'ERROR'" in failure
@@ -478,12 +481,12 @@ def lockcheck_processes_match_executable_paths():
     assert "Test-WinMacOSExecutableInVenv -ExecutablePath $liveRaw" in stop
     assert "Test-WinMacOSExecutableInVenv -ExecutablePath $runningPath" in stop
     assert "$runningPath = [string]$running.Path" in stop
-    _lock_before(stop, "Test-WinMacOSExecutableInVenv -ExecutablePath $runningPath", "Stop-Process",
+    _lock_before(stop, "Test-WinMacOSExecutableInVenv -ExecutablePath $runningPath", "$running.Kill()",
                  "verify the live executable before stopping a process")
     assert "CreationDate" in stop
     assert not re.search(r"(?i)\.CommandLine\b|\.IndexOf\s*\(|\$agentModule\b", code), \
         "processes must not be selected by command-line matching"
-    assert len(re.findall(r"(?m)^\s*Stop-Process\b", code)) == 1
+    assert "$running.Kill()" in code
     assert not re.search(r"(?im)^\s*(?:Stop-Process\s+-Name|taskkill|tskill)\b", code)
     reset = _lock_ps_function(code, "Reset-WinMacOSAgentVenv")
     _lock_before(reset, "Stop-WinMacOSVenvProcesses", "Remove-WinMacOSSafeItem", "stop verified processes before deletion")
@@ -1276,7 +1279,7 @@ def main() -> int:
         "Write-Host" in reset_refusal and "normal (non-admin) PowerShell window" in reset_refusal
         and "exit 1" in reset_refusal
         and all(reset_branch < reset_text.find(x) for x in (
-            "Import-Module", "Write-WinMacOSLog", "Stop-Process",
+            "Import-Module", "Write-WinMacOSLog", "Stop-WinMacOSVerifiedProcess",
             "Remove-WinMacOSSafeItem", "New-Item",
         )),
         "Reset-AgentBrowserProfile.ps1 must refuse elevated execution before making any change",

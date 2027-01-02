@@ -33,41 +33,55 @@ class PendingApproval:
             self.event.set()
 
 
+def _same_process(proc: psutil.Process, exe: str, created: float) -> bool:
+    try:
+        if abs(proc.create_time() - created) > 0.01:
+            return False
+        current = proc.exe()
+    except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+        return False
+    if not exe or not current:
+        return False
+    if os.path.normcase(os.path.abspath(current)) != os.path.normcase(os.path.abspath(exe)):
+        return False
+    return True
+
+
 def kill_process_tree(pid: int) -> None:
-    """Terminate a process and all its descendants cross-platform."""
+    """Terminate a process and its descendants through held process objects."""
     if pid <= 0:
         return
-    if sys.platform == "win32":
-        try:
-            subprocess.run(
-                ["taskkill", "/T", "/F", "/PID", str(pid)],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=10,
-                check=False,
-            )
-        except Exception:
-            pass
-    else:
-        try:
-            os.killpg(os.getpgid(pid), signal.SIGKILL)
-        except Exception:
-            pass
     try:
         parent = psutil.Process(pid)
+        created = parent.create_time()
+        try:
+            exe = parent.exe()
+        except (psutil.AccessDenied, psutil.ZombieProcess):
+            exe = ""
         children = parent.children(recursive=True)
-        for child in children:
+    except psutil.NoSuchProcess:
+        return
+    except Exception:
+        return
+    held = []
+    for child in children:
+        try:
+            held.append((child, child.exe(), child.create_time()))
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            continue
+    for child, child_exe, child_created in held:
+        if _same_process(child, child_exe, child_created):
             try:
                 child.kill()
             except psutil.NoSuchProcess:
                 pass
+    if _same_process(parent, exe, created):
         try:
             parent.kill()
         except psutil.NoSuchProcess:
             pass
-        psutil.wait_procs(children + [parent], timeout=3)
-    except psutil.NoSuchProcess:
-        pass
+    try:
+        psutil.wait_procs([item[0] for item in held] + [parent], timeout=3)
     except Exception:
         pass
 

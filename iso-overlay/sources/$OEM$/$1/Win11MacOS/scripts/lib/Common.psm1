@@ -2647,14 +2647,61 @@ function Write-WinMacOSTrustReport {
                 $signatureCheckVal = 'not performed (explicit hash-only policy)'
             }
 
-            if ($hashCheckVal -like 'FAIL*' -or $signatureCheckVal -like 'FAIL*') {
+            if ($fields.Policy -eq 'hash-locked' -and $fields.Name -eq 'Agent Control (hash-locked pip installation)') {
+                $pipEvidence = [AppDomain]::CurrentDomain.GetData('Win11MacOS.AgentPipHashVerification')
+                $pipAgent = Join-Path $script:KitRoot 'agent-control'
+                $pipMarkerState = Get-WinMacOSAgentPathState -Path (Join-Path $pipAgent 'install-failed')
+                $pipSuccessState = Get-WinMacOSAgentPathState -Path (Join-Path $pipAgent 'install-succeeded')
+                if ($resultVal -like 'FAIL*') {
+                    $hashCheckVal = 'FAIL (Agent Control installation failed)'
+                } elseif ($pipMarkerState -ne 'Missing') {
+                    $hashCheckVal = 'FAIL (Agent Control installation failed or incomplete)'
+                    $resultVal = 'FAIL (Agent Control installation failed or incomplete)'
+                } elseif ($pipEvidence -is [System.Collections.IDictionary] -and $pipEvidence['Result'] -eq 'FAIL') {
+                    $hashCheckVal = 'FAIL (hash-locked pip installation failed)'
+                    $resultVal = 'FAIL (hash-locked pip installation failed)'
+                } elseif ($pipEvidence -is [System.Collections.IDictionary] -and $pipEvidence['Result'] -eq 'PASS' -and
+                          $pipEvidence['RequireHashes'] -eq $true -and $pipEvidence['Index'] -eq 'https://pypi.org/simple' -and
+                          $pipEvidence['Locks'] -is [System.Collections.IDictionary]) {
+                    $locksMatch = ($pipEvidence['Locks'].Count -eq 3)
+                    foreach ($lockName in @('pip.lock', 'build-requirements.lock', 'requirements.lock')) {
+                        try {
+                            $lockPath = Join-Path $pipAgent $lockName
+                            Assert-WinMacOSTrustReportPath -Path $lockPath
+                            $lockHash = (Get-FileHash -LiteralPath $lockPath -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+                            if (-not $pipEvidence['Locks'].Contains($lockName) -or [string]$pipEvidence['Locks'][$lockName] -ne $lockHash) {
+                                $locksMatch = $false
+                            }
+                        } catch { $locksMatch = $false }
+                    }
+                    if (-not $locksMatch) {
+                        $hashCheckVal = 'FAIL (lock files differ from the hash-locked pip installation)'
+                        $resultVal = 'FAIL (lock files differ from the hash-locked pip installation)'
+                    } elseif ($pipSuccessState -ne 'File') {
+                        $hashCheckVal = 'FAIL (Agent Control installation success record is missing or linked)'
+                        $resultVal = 'FAIL (Agent Control installation success record is missing or linked)'
+                    } else {
+                        $hashCheckVal = 'PASS (pip --require-hashes; three lock files; pip check)'
+                        $signatureCheckVal = 'not performed (hash-locked pip policy)'
+                        if ($resultVal -eq '') { $resultVal = 'PASS' }
+                    }
+                }
+            }
+
+            if ($hashCheckVal -like 'FAIL*' -and $fields.Policy -eq 'hash-locked' -and
+                $fields.Name -eq 'Agent Control (hash-locked pip installation)' -and $resultVal -like 'FAIL*') {
+                # Preserve the specific Agent Control failure.
+            } elseif ($hashCheckVal -like 'FAIL*' -or $signatureCheckVal -like 'FAIL*') {
                 $resultVal = 'FAIL (verification failed)'
             } elseif ($resultVal -like 'PASS*' -or $resultVal -eq '') {
-                if ($hashCheckVal -ne 'PASS') {
+                if ($hashCheckVal -ne 'PASS' -and
+                    -not ($fields.Policy -eq 'hash-locked' -and $fields.Name -eq 'Agent Control (hash-locked pip installation)' -and
+                          $hashCheckVal -eq 'PASS (pip --require-hashes; three lock files; pip check)')) {
                     $resultVal = 'NOT VERIFIED (no successful hash check recorded)'
                 } elseif ($fields.Policy -eq 'require-valid' -and $signatureCheckVal -ne 'PASS') {
                     $resultVal = 'NOT VERIFIED (no successful signature check recorded)'
-                } elseif ($fields.Policy -notin @('require-valid', 'hash-only')) {
+                } elseif ($fields.Policy -notin @('require-valid', 'hash-only') -and
+                          -not ($fields.Policy -eq 'hash-locked' -and $fields.Name -eq 'Agent Control (hash-locked pip installation)')) {
                     $resultVal = 'NOT VERIFIED (unknown signature policy)'
                 } elseif ($resultVal -eq '') {
                     $resultVal = 'PASS'
@@ -4527,6 +4574,62 @@ function Initialize-WinMacOSFirstLogonDirectories {
     return $false
 }
 
+
+function Stop-WinMacOSVerifiedProcess {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][int]$ProcessId,
+        [string]$ExpectedPath = '',
+        [object]$ExpectedStartTime = $null,
+        [object]$Process = $null
+    )
+    if ($ProcessId -le 0 -or $ProcessId -eq $PID) { return $false }
+    if (-not $ExpectedPath -or $null -eq $ExpectedStartTime) { return $false }
+    $proc = $Process
+    try {
+        if ($null -eq $proc) { $proc = Get-Process -Id $ProcessId -ErrorAction Stop }
+        if ([int]$proc.Id -ne $ProcessId) { return $false }
+        # Accessing Handle caches the OS handle on the Process object.
+        $held = $proc.Handle
+        if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT -and $null -eq $held) { return $false }
+        if ($proc.HasExited) { return $false }
+        $path = [string]$proc.Path
+        if (-not $path) { return $false }
+        if (-not [string]::Equals([IO.Path]::GetFullPath($path), [IO.Path]::GetFullPath($ExpectedPath), [StringComparison]::OrdinalIgnoreCase)) {
+            return $false
+        }
+        $started = ([datetime]$proc.StartTime).ToUniversalTime()
+        $expected = ([datetime]$ExpectedStartTime).ToUniversalTime()
+        if ([math]::Abs(($started - $expected).TotalSeconds) -gt 2) { return $false }
+        $proc.Kill()
+        [void]$proc.WaitForExit(5000)
+        return $true
+    } catch {
+        return $false
+    }
+}
+
+function Stop-WinMacOSProcessesByName {
+    [CmdletBinding()]
+    param([Parameter(Mandatory = $true)][string[]]$Names)
+    foreach ($name in $Names) {
+        foreach ($proc in @(Get-Process -Name $name -ErrorAction SilentlyContinue)) {
+            $path = ''
+            $started = $null
+            try { $null = $proc.Handle } catch {}
+            try { $path = [string]$proc.Path } catch {}
+            try { $started = $proc.StartTime } catch {}
+            if (-not $path -or $null -eq $started) { continue }
+            if ($name -eq 'explorer') {
+                $windowsExplorer = [IO.Path]::Combine([string]$env:SystemRoot, 'explorer.exe')
+                if (-not [string]::Equals([IO.Path]::GetFullPath($path), [IO.Path]::GetFullPath($windowsExplorer), [StringComparison]::OrdinalIgnoreCase)) { continue }
+            }
+            [void](Stop-WinMacOSVerifiedProcess -ProcessId $proc.Id -ExpectedPath $path -ExpectedStartTime $started -Process $proc)
+        }
+    }
+}
+
+
 Export-ModuleMember -Function @(
     'Initialize-WinMacOSDirectories',
     'Write-WinMacOSLog',
@@ -4598,5 +4701,7 @@ Export-ModuleMember -Function @(
     'Initialize-WinMacOSFirstLogonDirectories',
     'New-WinMacOSSecureMutex',
     'Get-WinMacOSOpenSshObservedState',
-    'Remove-WinMacOSLeftoverWingetTasks'
+    'Remove-WinMacOSLeftoverWingetTasks',
+    'Stop-WinMacOSVerifiedProcess',
+    'Stop-WinMacOSProcessesByName'
 )

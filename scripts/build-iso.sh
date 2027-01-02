@@ -892,6 +892,10 @@ merge_overlay() {
   [[ -d "${OVERLAY_DIR}" ]] || die "overlay directory not found: ${OVERLAY_DIR}"
   ov_unattend="${OVERLAY_DIR}/autounattend.xml"
   [[ -f "${ov_unattend}" ]] || die "overlay is missing autounattend.xml: ${ov_unattend}"
+  if [[ -L "${ov_unattend}" ]]; then
+    die "overlay autounattend.xml is a symbolic link; refusing to copy it"
+  fi
+  python3 "${SCRIPT_DIR}/check-baseline-release.py" --root "${KIT_ROOT}" || die "Test-only baseline answer file guard failed"
   ov_oem="${OVERLAY_DIR}/sources/\$OEM\$"
   [[ -d "${ov_oem}" ]] || die "overlay is missing sources/\$OEM\$/: ${ov_oem}"
 

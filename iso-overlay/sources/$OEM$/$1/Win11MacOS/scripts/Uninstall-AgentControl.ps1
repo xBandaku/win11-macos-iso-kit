@@ -56,7 +56,9 @@ foreach ($tn in @('Win11MacOS Agent HUD', 'Win11MacOS Agent Control', 'Win11MacO
 Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
     $_.CommandLine -and ($_.CommandLine -match 'agent_control' -or $_.CommandLine -match 'hud\.hud_app')
 } | ForEach-Object {
-    Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
+    $exe = [string]$_.ExecutablePath
+    $created = $_.CreationDate
+    Stop-WinMacOSVerifiedProcess -ProcessId $_.ProcessId -ExpectedPath $exe -ExpectedStartTime $created
 }
 
 Remove-NetFirewallRule -Name 'Win11MacOS-AgentControl-LAN' -ErrorAction SilentlyContinue

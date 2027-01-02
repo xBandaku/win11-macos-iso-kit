@@ -541,7 +541,9 @@ write_checksums() {
 
 # CI completion hooks are generated only in temporary VM test media.
 assert_no_ci_completion_hook() {
-  local f abs ci_marker_a ci_marker_b
+  local f abs ci_marker_a ci_marker_b baseline_name baseline_base
+  baseline_name='baseline-'
+  baseline_name="${baseline_name}autounattend.xml"
   ci_marker_a='WINMACOS_CI_ONLY_'
   ci_marker_a="${ci_marker_a}COMPLETION_HOOK_V1"
   ci_marker_b='WinMacOS-CI-'
@@ -561,7 +563,12 @@ assert_no_ci_completion_hook() {
         [[ "$f" == tests/ci/* ]] || die "CI-only completion file outside tests/ci: $f"
         ;;
     esac
+    baseline_base="$(basename -- "$f" | tr '[:upper:]' '[:lower:]')"
+    if [[ "$baseline_base" == "$baseline_name" ]]; then
+      [[ "$f" == "tests/ci/fixtures/$baseline_name" ]] || die "Test-only baseline answer file outside tests/ci/fixtures: $f"
+    fi
   done < <(list_kit_files "$KIT_ROOT")
+  python3 "${SCRIPT_DIR:-${KIT_ROOT}/scripts}/check-baseline-release.py" --root "${KIT_ROOT}" || die "Test-only baseline answer file guard failed"
 }
 
 build_zip() {

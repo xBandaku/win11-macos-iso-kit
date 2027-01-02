@@ -331,6 +331,51 @@ def windows_stage_detected(screen: str, text: str) -> bool:
     ))
 
 
+
+def find_disk_page_targets(path: Path) -> dict:
+    """Locate the Disk 0 row and the Next button on the Setup disk page as usb-tablet abs coords."""
+    w, h = _image_dims(path)
+    disk = None
+    nxt = None
+    with tempfile.TemporaryDirectory() as td:
+        up = Path(td) / "disk-up.png"
+        subprocess.run(
+            ["ffmpeg", "-loglevel", "error", "-y", "-i", str(path),
+             "-vf", "scale=iw*2:ih*2,format=gray", str(up)],
+            capture_output=True, check=True, timeout=60,
+        )
+        tsv = subprocess.run(
+            ["tesseract", str(up), "stdout", "--psm", "11", "tsv"],
+            capture_output=True, text=True, timeout=60, check=False,
+        ).stdout or ""
+        words = []
+        for row in csv.DictReader(io.StringIO(tsv), delimiter="	"):
+            txt = (row.get("text") or "").strip()
+            if not txt:
+                continue
+            try:
+                x = (int(row["left"]) + int(row["width"]) / 2.0) / 2.0
+                y = (int(row["top"]) + int(row["height"]) / 2.0) / 2.0
+            except (KeyError, ValueError):
+                continue
+            words.append((txt.lower(), x, y))
+        for i, (txt, x, y) in enumerate(words):
+            if txt == "disk" and i + 1 < len(words) and words[i + 1][0].startswith("0"):
+                disk = _to_abs(x, y, w, h)
+                break
+            if txt in ("disk", "disk0") and disk is None and y < h * 0.75:
+                disk = _to_abs(x, y, w, h)
+        for txt, x, y in words:
+            if txt == "next" and y > h * 0.65 and x > w * 0.45:
+                nxt = _to_abs(x, y, w, h)
+                break
+    if disk is None:
+        disk = _to_abs(w * 0.27, h * 0.50, w, h)
+    if nxt is None:
+        nxt = _to_abs(w * 0.705, h * 0.795, w, h)
+    return {"disk": disk, "next": nxt}
+
+
 def main() -> int:
     if len(sys.argv) != 2:
         print("usage: detect-setup-screen.py <screendump>", file=sys.stderr)
@@ -361,6 +406,11 @@ def main() -> int:
     out["ocr"] = text.strip()[:2000]
     if tb_text:
         out["taskbar_ocr"] = tb_text[:400]
+    if out["screen"] == "disk-page":
+        try:
+            out["disk_targets"] = find_disk_page_targets(path)
+        except Exception as exc:
+            out["disk_targets"] = {"disk": None, "next": None, "error": str(exc)}
     if out["screen"] == "oobe-privacy":
         try:
             out["oobe_targets"] = find_oobe_privacy_targets(path)

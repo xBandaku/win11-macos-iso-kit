@@ -16,10 +16,10 @@ SAFE = [("lib/Common.psm1", n) for n in (
     "Test-WinMacOSPathWithinRoot", "Assert-WinMacOSSafeDeletePath", "Remove-WinMacOSLinkOnly",
     "Remove-WinMacOSSafeChildren", "Remove-WinMacOSSafeItem", "Test-WinMacOSSafeDeleteHandleMode",
 )]
-FUNCTIONS = SAFE + [(INSTALL, n) for n in (
+FUNCTIONS = SAFE + [("lib/Common.psm1", "Write-WinMacOSHandleRelativeText")] + [(INSTALL, n) for n in (
     "Test-WinMacOSExecutableInVenv", "Get-WinMacOSInstallTasks", "Disable-WinMacOSInstallTask",
     "Save-WinMacOSInstallHotCorners", "Assert-WinMacOSPythonVersion", "Get-WinMacOSInstallPython",
-    "Get-WinMacOSVenvProcesses", "Stop-WinMacOSVenvProcesses", "Invoke-WinMacOSLockedPip", "Stop-WinMacOSPipProcessTree", "Write-WinMacOSPipLog",
+    "Get-WinMacOSVenvProcesses", "Stop-WinMacOSVenvProcesses", "Invoke-WinMacOSLockedPip", "Stop-WinMacOSPipProcessTree", "Write-WinMacOSPipLog", "Invoke-WinMacOSBoundedPythonProbe",
     "Assert-WinMacOSPythonTrustedLocation", "Set-WinMacOSAgentInstallMarker",
     "Get-WinMacOSVenvEntryState", "Get-WinMacOSAgentInstallStopFailures",
     "Assert-WinMacOSAgentVenvNotLinked", "Reset-WinMacOSAgentVenv",
@@ -142,7 +142,8 @@ function Get-Process {
     }
 }
 function Stop-Process {
-    [CmdletBinding()] param([int]$Id, [switch]$Force)
+    [CmdletBinding()] param([int]$Id, [object]$InputObject, [switch]$Force)
+    if ($InputObject -and -not $Id) { $Id = [int]$InputObject.Id }
     Record ('stop-process:' + $Id)
     if ($scenario -ne 'process-stuck') { $script:alive[$Id] = $false }
 }
@@ -605,5 +606,5 @@ catch { $failed = $true }
 $result = @{failed=$failed; config=$env:PIP_CONFIG_FILE; index=$env:PIP_INDEX_URL}
 [IO.File]::WriteAllText($env:QA_RESULT, (ConvertTo-Json -InputObject $result))
 """.replace("@FAILURE@", failure)
-    result = run_ps(tmp_path, [(INSTALL, "Invoke-WinMacOSLockedPip"), (INSTALL, "Stop-WinMacOSPipProcessTree"), (INSTALL, "Write-WinMacOSPipLog"), (INSTALL, "Get-WinMacOSVenvEntryState")], body)
+    result = run_ps(tmp_path, [(INSTALL, "Invoke-WinMacOSLockedPip"), (INSTALL, "Stop-WinMacOSPipProcessTree"), (INSTALL, "Write-WinMacOSPipLog"), ("lib/Common.psm1", "Write-WinMacOSHandleRelativeText"), ("lib/Common.psm1", "Test-WinMacOSSafeDeleteHandleMode"), (INSTALL, "Get-WinMacOSVenvEntryState")], body)
     assert result == {"failed": failure == "throw", "config": "original-config", "index": "original-index"}

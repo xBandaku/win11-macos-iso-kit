@@ -275,16 +275,24 @@ function Write-WinMacOSLog { [CmdletBinding()] param($Message,$Level,$LogName) R
 function Get-CimInstance {
     [CmdletBinding()] param([Parameter(Position=0)]$ClassName)
     Record-TestEvent 'processes'
-    [PSCustomObject]@{ProcessId=999999; CommandLine='browser WinMacOS-Agent\browser-profile'}
+    [PSCustomObject]@{ProcessId=999999; CommandLine='browser WinMacOS-Agent\browser-profile'; ExecutablePath='C:\Browser\browser.exe'; CreationDate=[datetime]'2026-01-01'}
 }
-function Stop-Process { [CmdletBinding()] param($Id,[switch]$Force) Record-TestEvent 'stop-process' }
+function Stop-Process { [CmdletBinding()] param($Id,[switch]$Force) Record-TestEvent 'unexpected-stop-process-by-id' }
+function Stop-WinMacOSVerifiedProcess {
+    [CmdletBinding()] param([int]$ProcessId,[string]$ExpectedPath,[object]$ExpectedStartTime)
+    if ($ProcessId -eq 999999 -and $ExpectedPath -eq 'C:\Browser\browser.exe' -and $ExpectedStartTime -eq [datetime]'2026-01-01') {
+        Record-TestEvent 'stop-process'
+    } else {
+        Record-TestEvent 'unexpected-unverified-stop'
+    }
+}
 function Start-Sleep { [CmdletBinding()] param($Milliseconds) }
 function Join-Path {
     param([Parameter(Position=0)][string]$Path, [Parameter(Position=1)][string]$ChildPath)
     Microsoft.PowerShell.Management\Join-Path -Path $Path -ChildPath $ChildPath.Replace('\', '/')
 }
 Export-ModuleMember -Function @(
-    'Write-WinMacOSLog','Get-CimInstance','Stop-Process','Start-Sleep',
+    'Write-WinMacOSLog','Get-CimInstance','Stop-Process','Stop-WinMacOSVerifiedProcess','Start-Sleep',
     'Remove-WinMacOSSafeItem','Join-Path'
 )
 '@)

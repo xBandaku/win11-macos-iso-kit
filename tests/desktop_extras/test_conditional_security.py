@@ -318,6 +318,7 @@ Save-TestResult @{
 """
 
 REPORT_FUNCTIONS = [("lib/Common.psm1", n) for n in (
+    "Get-WinMacOSAgentPathState",
     "Write-WinMacOSAtomicText", "Get-WinMacOSTrustRecords", "Test-FileSha256",
     "Set-WinMacOSCursorVerification", "Get-WinMacOSCursorVerification",
     "Assert-WinMacOSTrustReportPath", "Write-WinMacOSCheckedTrustFile", "Write-WinMacOSTrustReport",

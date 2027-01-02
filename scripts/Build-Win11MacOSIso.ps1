@@ -309,6 +309,48 @@ function Merge-Overlay {
     param([string]$Work, [string]$Overlay)
     $unattend = Join-Path $Overlay 'autounattend.xml'
     if (-not (Test-Path -LiteralPath $unattend -PathType Leaf)) { throw "Overlay is missing autounattend.xml: $unattend" }
+    $unattendItem = Get-Item -LiteralPath $unattend -Force
+    if ($unattendItem.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Overlay autounattend.xml is a reparse point; refusing to copy it.' }
+    $kitRootForGuard = Split-Path -Parent $PSScriptRoot
+    $baselineName = 'baseline-' + 'autounattend.xml'
+    $signature = ('qa-test-only-' + 'baseline').ToLowerInvariant()
+    $marker = ('baseline-first-' + 'logon.marker').ToLowerInvariant()
+    $shutdownNote = ('first logon reached;' + ' shutting down').ToLowerInvariant()
+    $shutdownCmd = [regex]::new('shutdown(?:[.]exe)?["'']?\s+["'']?/s\b', [Text.RegularExpressions.RegexOptions]::IgnoreCase)
+    $answerNames = @('autounattend.xml', 'unattend.xml', $baselineName)
+    $findings = New-Object System.Collections.Generic.List[string]
+    foreach ($item in @(Get-ChildItem -LiteralPath $kitRootForGuard -Recurse -Force -ErrorAction SilentlyContinue)) {
+        $rel = $item.FullName.Substring($kitRootForGuard.Length).TrimStart('\', '/').Replace('\', '/')
+        if ($rel -match '(^|/)(\.git|__pycache__|\.pytest_cache|artifacts|iso-cache|node_modules|\.venv)(/|$)') { continue }
+        if ($rel -eq 'tests/fixtures/real-boot' -or $rel.StartsWith('tests/fixtures/real-boot/')) { continue }
+        $base = $item.Name.ToLowerInvariant()
+        $isLink = [bool]($item.Attributes -band [IO.FileAttributes]::ReparsePoint)
+        if ($isLink) {
+            if ($answerNames -contains $base) { $findings.Add("${rel}: symlinked answer file") }
+            else { $findings.Add("${rel}: symlink or reparse point") }
+            continue
+        }
+        if ($item.PSIsContainer) { continue }
+        if ($base -eq $baselineName -and $rel -ne ('tests/ci/fixtures/' + $baselineName)) {
+            $findings.Add("${rel}: test-only baseline answer file outside tests/ci/fixtures")
+        }
+        if ($rel.StartsWith('tests/ci/') -or $rel -eq 'checksums.sha256') { continue }
+        $bytes = [IO.File]::ReadAllBytes($item.FullName)
+        if ($bytes.Length -ge 2 -and $bytes[0] -eq 0xFF -and $bytes[1] -eq 0xFE) { $text = [Text.Encoding]::Unicode.GetString($bytes, 2, $bytes.Length - 2) }
+        elseif ($bytes.Length -ge 2 -and $bytes[0] -eq 0xFE -and $bytes[1] -eq 0xFF) { $text = [Text.Encoding]::BigEndianUnicode.GetString($bytes, 2, $bytes.Length - 2) }
+        elseif ($bytes.Length -ge 2 -and ($bytes[1] -eq 0 -or $bytes[0] -eq 0)) { $text = [Text.Encoding]::Unicode.GetString($bytes) }
+        else { $text = [Text.Encoding]::UTF8.GetString($bytes) }
+        $low = $text.ToLowerInvariant()
+        if ($low.Contains($baselineName) -or $low.Contains($signature) -or $low.Contains($marker) -or $low.Contains($shutdownNote)) {
+            $findings.Add("${rel}: test-only baseline content outside tests/ci")
+        }
+        if ($rel.StartsWith('iso-overlay/') -and $shutdownCmd.IsMatch($low)) {
+            $findings.Add("${rel}: test-only baseline shutdown command in release answer file")
+        }
+    }
+    if ($findings.Count -gt 0) {
+        throw ('Test-only baseline answer file guard failed: ' + ($findings -join '; '))
+    }
     $overlayOem = Join-Path $Overlay 'sources\$OEM$'
     if (-not (Test-Path -LiteralPath $overlayOem -PathType Container)) { throw "Overlay is missing sources\`$OEM`$: $overlayOem" }
 

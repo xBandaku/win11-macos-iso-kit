@@ -12,6 +12,7 @@ PSF = "CN=Python Software Foundation, O=Python Software Foundation, L=Beaverton,
 PYTHON_SOURCE = r"HKLM:\\SOFTWARE\\Python\\PythonCore\\3.12\\InstallPath"
 
 FUNCS = [("lib/Common.psm1", n) for n in (
+    "Get-WinMacOSAgentPathState",
     "Get-WinMacOSTrustRecords", "Get-WinMacOSDownloadPins", "Test-WinMacOSSameTrustPath",
     "New-WinMacOSVerificationException", "Test-WinMacOSAuthenticodeSignature",
     "Assert-WinMacOSTrustReportPath", "Write-WinMacOSCheckedTrustFile", "Write-WinMacOSTrustReport",

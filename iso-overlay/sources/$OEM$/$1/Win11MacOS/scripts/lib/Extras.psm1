@@ -1135,8 +1135,12 @@ function Stop-XProcess {
     foreach ($n in $Names) {
         foreach ($p in @(Get-Process -Name $n -ErrorAction SilentlyContinue)) {
             try {
-                Stop-Process -Id $p.Id -Force -ErrorAction Stop
-                $p.WaitForExit(3000) | Out-Null
+                $null = $p.Handle
+                $path = ''
+                $started = $null
+                try { $path = [string]$p.Path } catch {}
+                try { $started = $p.StartTime } catch {}
+                Stop-WinMacOSVerifiedProcess -ProcessId $p.Id -ExpectedPath $path -ExpectedStartTime $started -Process $p
             } catch {
                 Write-XLog -Message ("Could not stop " + $n + ": " + $_) -Level 'WARN'
             }
@@ -1891,8 +1895,12 @@ function Stop-XPowerToys {
         foreach ($p in @($running | Sort-Object { if ($_.ProcessName -eq 'PowerToys') { 0 } else { 1 } })) {
             try {
                 if (-not $p.HasExited) {
-                    Stop-Process -Id $p.Id -Force -ErrorAction Stop
-                    $p.WaitForExit(3000) | Out-Null
+                    $null = $p.Handle
+                    $path = ''
+                    $started = $null
+                    try { $path = [string]$p.Path } catch {}
+                    try { $started = $p.StartTime } catch {}
+                    Stop-WinMacOSVerifiedProcess -ProcessId $p.Id -ExpectedPath $path -ExpectedStartTime $started -Process $p
                 }
             } catch {
                 if (-not $p.HasExited) {
@@ -2185,7 +2193,9 @@ function Stop-XHotCorners {
         $_.Name -in @('pythonw.exe', 'python.exe') -and $_.CommandLine -and
         $_.CommandLine.IndexOf($scriptPath, [System.StringComparison]::OrdinalIgnoreCase) -ge 0
     })) {
-        Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
+        $exe = [string]$p.ExecutablePath
+        $created = $p.CreationDate
+        Stop-WinMacOSVerifiedProcess -ProcessId $p.ProcessId -ExpectedPath $exe -ExpectedStartTime $created
     }
 }
 

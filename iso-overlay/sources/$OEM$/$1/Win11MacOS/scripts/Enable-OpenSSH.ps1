@@ -435,20 +435,44 @@ $sshdTestTemp = [System.IO.Path]::GetTempPath()
 if (-not (Test-Path -LiteralPath $sshdTestTemp)) { New-Item -ItemType Directory -Path $sshdTestTemp -Force | Out-Null }
 $sshdTestOut = Join-Path $sshdTestTemp ('winmacos-sshd-t-' + [guid]::NewGuid().ToString('N') + '.out')
 $sshdTestErr = $sshdTestOut + '.err'
-$testProc = Start-Process -FilePath $sshdExe -ArgumentList @('-t', '-f', $sshdConfig) -NoNewWindow -PassThru -RedirectStandardOutput $sshdTestOut -RedirectStandardError $sshdTestErr
-# Cache the handle so Windows PowerShell 5.1 can report the exit code after the process ends.
-if ($testProc -is [System.Diagnostics.Process]) { try { $null = $testProc.Handle } catch {} }
-$sshdTestFinished = $true
-if ($testProc.PSObject.Methods['WaitForExit']) { $sshdTestFinished = $testProc.WaitForExit(60000) }
-if (-not $sshdTestFinished) {
-    try { $testProc.Kill() } catch {}
-    Write-WinMacOSLog -Message 'sshd -t did not finish within 60s; keeping sshd Disabled and firewall rule off.' -Level 'ERROR' -LogName $logName
-}
-try { if ($testProc.PSObject.Methods['WaitForExit']) { $testProc.WaitForExit() } } catch {}
 $sshdTestText = ''
-foreach ($f in @($sshdTestOut, $sshdTestErr)) {
-    try { if (Test-Path -LiteralPath $f) { $sshdTestText += [System.IO.File]::ReadAllText($f) } } catch {}
-    Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue
+$sshdTestFinished = $false
+try {
+    try {
+        $testProc = Start-Process -FilePath $sshdExe -ArgumentList @('-t', '-f', $sshdConfig) -NoNewWindow -PassThru -RedirectStandardOutput $sshdTestOut -RedirectStandardError $sshdTestErr
+        # Cache the handle so Windows PowerShell 5.1 can report the exit code after the process ends.
+        if ($testProc -is [System.Diagnostics.Process]) { try { $null = $testProc.Handle } catch {} }
+        $sshdTestFinished = $true
+        if ($testProc.PSObject.Methods['WaitForExit']) { $sshdTestFinished = $testProc.WaitForExit(60000) }
+        if (-not $sshdTestFinished) {
+            try { $testProc.Kill() } catch {}
+            Write-WinMacOSLog -Message 'sshd -t did not finish within 60s; keeping sshd Disabled and firewall rule off.' -Level 'ERROR' -LogName $logName
+        }
+        if ($testProc.PSObject.Methods['WaitForExit']) {
+            $sshdTestExited = $false
+            try { $sshdTestExited = [bool]$testProc.WaitForExit(10000) } catch {}
+            if (-not $sshdTestExited) {
+                $sshdTestFinished = $false
+                try { Write-WinMacOSLog -Message 'sshd -t did not exit within 10s after stopping or waiting; keeping sshd Disabled and firewall rule off.' -Level 'ERROR' -LogName $logName } catch {}
+            }
+        }
+    } finally {
+        foreach ($f in @($sshdTestOut, $sshdTestErr)) {
+            try { if (Test-Path -LiteralPath $f) { $sshdTestText += [System.IO.File]::ReadAllText($f) } } catch {}
+            finally { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }
+        }
+    }
+} catch {
+    $sshdStartError = $_.Exception.Message
+    try { Write-WinMacOSLog -Message ("Could not run sshd -t validation: $sshdStartError; keeping sshd Disabled and firewall rule off.") -Level 'ERROR' -LogName $logName } catch {}
+    try {
+        if (Test-Path -LiteralPath $backupSshd) {
+            Copy-Item -LiteralPath $backupSshd -Destination $sshdConfig -Force -ErrorAction Stop
+        }
+    } finally {
+        Invoke-WinMacOSOpenSshContainment -KitRoot $kitRoot -LogName $logName -ErrorAction Stop
+    }
+    throw "sshd_config validation failed: $sshdStartError"
 }
 $sshdTestText = (($sshdTestText -split "`r?`n") | Where-Object { $_.Trim() } | ForEach-Object { $_.Trim() }) -join ' | '
 if ($sshdTestText.Length -gt 600) { $sshdTestText = $sshdTestText.Substring(0, 600) }
